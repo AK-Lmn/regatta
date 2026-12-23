@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { listDir, readFile, writeFile } from './files'
@@ -137,5 +137,48 @@ describe('writeFile', () => {
 
   it('needs the parent folder to exist already', async () => {
     await expect(writeFile(root, 'nowhere/file.txt', 'x', root)).rejects.toThrow()
+  })
+
+  it('refuses to save over a change made on disk since the file was opened', async () => {
+    writeFileSync(join(root, 'shared.txt'), 'one\ntwo\n')
+    const opened = await readFile(root, 'shared.txt')
+    writeFileSync(join(root, 'shared.txt'), 'one\ntwo\nadded by an agent\n')
+    const edited = 'one edited\ntwo\n'
+    expect(await writeFile(root, 'shared.txt', edited, root, opened.content)).toBe('changed')
+    expect(readFileSync(join(root, 'shared.txt'), 'utf8')).toBe('one\ntwo\nadded by an agent\n')
+
+    // Saving anyway is the user's choice: without the opened text there is nothing to compare.
+    expect(await writeFile(root, 'shared.txt', edited, root)).toBe('saved')
+    expect(readFileSync(join(root, 'shared.txt'), 'utf8')).toBe(edited)
+  })
+
+  it('saves twice in a row, and saves a file that is already gone', async () => {
+    writeFileSync(join(root, 'twice.txt'), 'a')
+    expect(await writeFile(root, 'twice.txt', 'ab', root, 'a')).toBe('saved')
+    expect(await writeFile(root, 'twice.txt', 'abc', root, 'ab')).toBe('saved')
+    rmSync(join(root, 'twice.txt'))
+    expect(await writeFile(root, 'twice.txt', 'abcd', root, 'abc')).toBe('saved')
+    expect(readFileSync(join(root, 'twice.txt'), 'utf8')).toBe('abcd')
+  })
+})
+
+describe('text that is not UTF-8', () => {
+  it('is not opened for editing, because saving would replace the bytes it cannot read', async () => {
+    const latin1 = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a])
+    writeFileSync(join(root, 'old.csv'), latin1)
+    const opened = await readFile(root, 'old.csv')
+    expect(opened.binary).toBe(true)
+    expect(opened.content).toBe('')
+    await expect(writeFile(root, 'old.csv', 'caf\uFFFD\nnew line\n', root, opened.content)).resolves.toBe('changed')
+    expect(readFileSync(join(root, 'old.csv')).equals(latin1)).toBe(true)
+  })
+
+  it('keeps a byte order mark and accented UTF-8 text as they are', async () => {
+    const bytes = Buffer.from('\uFEFFcafé\n', 'utf8')
+    writeFileSync(join(root, 'bom.txt'), bytes)
+    const opened = await readFile(root, 'bom.txt')
+    expect(opened.binary).toBe(false)
+    await writeFile(root, 'bom.txt', opened.content, root, opened.content)
+    expect(readFileSync(join(root, 'bom.txt')).equals(bytes)).toBe(true)
   })
 })

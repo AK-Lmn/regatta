@@ -1,6 +1,7 @@
 // Backend for the Files panel.
 // Every path is relative to the workspace root and must stay inside it.
 
+import { isUtf8 } from 'node:buffer'
 import { promises as fs } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import type { FileContent, FileEntry } from '../shared/types'
@@ -133,7 +134,8 @@ export async function readFile(root: string, path: string): Promise<FileContent>
   }
   const bytes = await fs.readFile(abs)
   const head = bytes.subarray(0, Math.min(bytes.length, SNIFF_BYTES))
-  if (head.includes(0)) {
+  // Text in another encoding is not opened either: the bytes that are not UTF-8 would be replaced on save.
+  if (head.includes(0) || !isUtf8(bytes)) {
     return { path: rel, root: from, content: '', size: stat.size, binary: true, tooLarge: false }
   }
   return { path: rel, root: from, content: bytes.toString('utf8'), size: stat.size, binary: false, tooLarge: false }
@@ -141,11 +143,32 @@ export async function readFile(root: string, path: string): Promise<FileContent>
 
 /**
  * Saves a text file. `openedIn` is the `root` the file was read from: after a switch to another
- * project the same relative path is a different file, so the save is refused.
+ * project the same relative path is a different file, so the save is refused. `opened` is the text the
+ * editor started from: when the file holds something else by now, nothing is written and the answer is
+ * 'changed'. Without it the file is replaced whatever it holds.
  */
-export async function writeFile(root: string, path: string, content: string, openedIn: string): Promise<void> {
+export async function writeFile(
+  root: string,
+  path: string,
+  content: string,
+  openedIn: string,
+  opened?: string
+): Promise<'saved' | 'changed'> {
   if (resolve(openedIn) !== resolve(root)) {
     throw new Error('Not saved: another project is open now. Copy your edits, then open the file again in this project.')
   }
-  await fs.writeFile(await resolveForWrite(root, path), content, 'utf8')
+  const target = await resolveForWrite(root, path)
+  if (opened !== undefined && (await changedSince(target, opened))) return 'changed'
+  await fs.writeFile(target, content, 'utf8')
+  return 'saved'
+}
+
+/** True when the file holds something other than `opened`. A file that is gone has nothing to lose. */
+async function changedSince(abs: string, opened: string): Promise<boolean> {
+  try {
+    return !(await fs.readFile(abs)).equals(Buffer.from(opened, 'utf8'))
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw err
+  }
 }
