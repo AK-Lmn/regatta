@@ -1,6 +1,6 @@
 // A save that dies half way (full disk, crash) must leave the file that was there before.
 
-import { chmodSync, lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -21,6 +21,8 @@ vi.mock('node:fs', async (original) => {
 
 const { loadConversations, loadTeammates, saveConversation, saveTeammates } = await import('./chat/store')
 const { SettingsStore } = await import('./settings')
+const { FlowEngine } = await import('./flows/engine')
+const { SpotFixEngine } = await import('./spotfix')
 
 let dir = ''
 beforeEach(() => {
@@ -74,6 +76,61 @@ describe('a save on a full disk', () => {
     expect(() => new SettingsStore(dir).setPrefs({ quietAfterSec: 20 })).toThrow(/ENOSPC/)
     disk.full = false
     expect(new SettingsStore(dir).workspace('/nowhere').root).toBe(dir)
+  })
+
+  it('keeps the saved flows on disk and in memory when an update or removal fails', () => {
+    const deps = {
+      dataDir: dir, root: () => dir, env: () => ({}), agents: () => [],
+      run: vi.fn(), emitFlows: vi.fn(), emitRun: vi.fn()
+    }
+    const engine = new FlowEngine(deps)
+    const flow = engine.save({
+      id: '', name: 'First', brief: '', trigger: 'manual', isolate: false, steps: [], createdAt: 0, updatedAt: 0
+    })
+    const before = readFileSync(join(dir, 'flows.json'), 'utf8')
+    deps.emitFlows.mockClear()
+    disk.full = true
+    expect(() => engine.save({ ...flow, name: 'Second' })).toThrow(/ENOSPC/)
+    expect(() => engine.remove(flow.id)).toThrow(/ENOSPC/)
+    disk.full = false
+    expect(readFileSync(join(dir, 'flows.json'), 'utf8')).toBe(before)
+    expect(engine.list()).toEqual([flow])
+    expect(new FlowEngine(deps).list()).toEqual([flow])
+    expect(deps.emitFlows).not.toHaveBeenCalled()
+    expect(readdirSync(dir)).toEqual(['flows.json'])
+    engine.remove(flow.id)
+    expect(new FlowEngine(deps).list()).toEqual([])
+  })
+
+  it('keeps the Spot Fix index and its referenced screenshot when a removal fails', () => {
+    const deps = {
+      dataDir: dir, root: () => dir, env: () => ({}), agents: () => [], run: vi.fn(),
+      checkpoints: { start: vi.fn(), end: vi.fn(), list: vi.fn(), rollback: vi.fn() },
+      detectChecks: () => [], runChecks: vi.fn(), emit: vi.fn()
+    }
+    const id = '00000000-0000-4000-8000-000000000001'
+    const folder = join(dir, 'spotfix', id)
+    const index = join(dir, 'spotfix', 'index.json')
+    const screenshot = join(folder, 'before.png')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(screenshot, 'fixture')
+    writeFileSync(index, JSON.stringify([{
+      id, cwd: dir, agent: 'fake', pick: { url: 'http://localhost' },
+      status: 'review', hasBefore: true, createdAt: 1, updatedAt: 1
+    }]))
+    const engine = new SpotFixEngine(deps)
+    expect(engine.list().map((fix) => fix.id)).toEqual([id])
+    const before = readFileSync(index, 'utf8')
+    disk.full = true
+    expect(() => engine.remove(id)).toThrow(/ENOSPC/)
+    disk.full = false
+    expect(readFileSync(index, 'utf8')).toBe(before)
+    expect(readFileSync(screenshot, 'utf8')).toBe('fixture')
+    expect(engine.list().map((fix) => fix.id)).toEqual([id])
+    expect(readdirSync(join(dir, 'spotfix')).sort()).toEqual([id, 'index.json'])
+    engine.remove(id)
+    expect(new SpotFixEngine(deps).list()).toEqual([])
+    expect(readdirSync(join(dir, 'spotfix'))).toEqual(['index.json'])
   })
 })
 

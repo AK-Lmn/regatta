@@ -16,6 +16,7 @@ import { MAX_STEPS, fillPrompt } from '../../shared/flows'
 import type { Flow, FlowRun, StepRun } from '../../shared/flows'
 import type { MergeResult } from '../../shared/ipc'
 import type { AgentKind, DetectedAgent } from '../../shared/types'
+import { writeFileAtomic } from '../atomic'
 import { worktreesDir as defaultWorktreesDir } from '../git'
 import { runShell, tail } from '../heats/checks'
 import {
@@ -241,9 +242,10 @@ export class FlowEngine {
       createdAt: found >= 0 ? this.flowList[found]!.createdAt : flow.createdAt || now,
       updatedAt: now
     }
-    if (found >= 0) this.flowList[found] = next
-    else this.flowList.push(next)
-    this.writeFlows()
+    const flows = [...this.flowList]
+    if (found >= 0) flows[found] = next
+    else flows.push(next)
+    this.writeFlows(flows)
     this.deps.emitFlows(this.list())
     return clone(next)
   }
@@ -258,8 +260,7 @@ export class FlowEngine {
     if ((this.starting.get(id) ?? 0) > 0 || this.runList.some((run) => run.flowId === id && this.mustKeep(run))) {
       throw new Error('This flow has a run that is still running or still holds a worktree; discard or merge it first.')
     }
-    this.flowList.splice(found, 1)
-    this.writeFlows()
+    this.writeFlows(this.flowList.filter((_, index) => index !== found))
     this.deps.emitFlows(this.list())
   }
 
@@ -1175,9 +1176,10 @@ export class FlowEngine {
     return join(this.deps.dataDir, 'flow-runs')
   }
 
-  private writeFlows(): void {
+  private writeFlows(flows: Flow[]): void {
     mkdirSync(this.deps.dataDir, { recursive: true })
-    writeFileSync(this.flowsFile(), JSON.stringify(this.flowList, null, 2))
+    writeFileAtomic(this.flowsFile(), JSON.stringify(flows, null, 2))
+    this.flowList = flows
   }
 
   private readFlows(): Flow[] {

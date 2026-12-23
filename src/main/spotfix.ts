@@ -14,6 +14,7 @@ import type { CheckResult, CheckSpec } from '../shared/heats'
 import { isLocalUrl, SPOTFIX_AGENTS } from '../shared/spotfix'
 import type { SpotFix, SpotFixCheck, SpotFixRequest, SpotFixRound, SpotFixStatus } from '../shared/spotfix'
 import type { AgentKind, DetectedAgent } from '../shared/types'
+import { writeFileAtomic } from './atomic'
 import type { RunHandle, RunOptions, RunResult } from './heats/runner'
 import { related } from './paths'
 
@@ -260,14 +261,24 @@ export class SpotFixEngine {
     }
   }
 
-  private writeIndex(): void {
+  private writeIndex(removedId?: string): void {
     // The newest KEEP_RECORDS survive, but a record with a live round or check pass never does: its
     // runtime, screenshots and undo history have to stay together (finding 7, round 2).
-    const keep = this.order.filter((id, i) => {
+    const keep = this.order.filter((id) => id !== removedId).filter((id, i) => {
       if (i < KEEP_RECORDS) return true
       const fix = this.records.get(id)
       return fix !== undefined && (fix.status === 'running' || fix.status === 'checking')
     })
+    const list = keep.map((id) => this.records.get(id)).filter((f): f is SpotFix => Boolean(f))
+    try {
+      mkdirSync(join(this.deps.dataDir, 'spotfix'), { recursive: true })
+      writeFileAtomic(this.indexFile(), `${JSON.stringify(list, null, 2)}\n`)
+    } catch (err) {
+      // Let the user retry a failed removal. Background updates still work in memory.
+      if (removedId !== undefined) throw err
+      return
+    }
+    // Clean up only after the saved index no longer references these records.
     const evicted = this.order.filter((id) => !keep.includes(id))
     this.order = keep
     for (const id of [...this.records.keys()]) {
@@ -281,13 +292,6 @@ export class SpotFixEngine {
       } catch {
         // Nothing more to do for a folder that is already gone.
       }
-    }
-    const list = keep.map((id) => this.records.get(id)).filter((f): f is SpotFix => Boolean(f))
-    try {
-      mkdirSync(join(this.deps.dataDir, 'spotfix'), { recursive: true })
-      writeFileSync(this.indexFile(), `${JSON.stringify(list, null, 2)}\n`, 'utf8')
-    } catch {
-      // The on-memory list still works; the file is best effort.
     }
   }
 
@@ -748,15 +752,7 @@ export class SpotFixEngine {
     if (fix.status === 'running' || fix.status === 'checking') {
       throw new Error('Stop the Spot fix before removing it.')
     }
-    this.records.delete(id)
-    this.order = this.order.filter((x) => x !== id)
-    this.runtimes.delete(id)
-    try {
-      rmSync(this.folder(id), { recursive: true, force: true })
-    } catch {
-      // Nothing more to do for a folder that is already gone.
-    }
-    this.writeIndex()
+    this.writeIndex(id)
   }
 
   /** A saved screenshot as a PNG data URL, or null when there is none. Only a known record's own two files. */
