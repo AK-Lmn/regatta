@@ -10,6 +10,8 @@ export default async function files() {
   mkdirSync(join(project, 'docs'))
   writeFileSync(join(project, 'notes.txt'), 'hello')
   writeFileSync(join(project, 'docs', 'guide.md'), '# Guide\nline two\nline three\n')
+  writeFileSync(join(project, 'windows.txt'), 'windows\r\nline two\r\nline three\r\n')
+  writeFileSync(join(project, 'unix.txt'), 'unix\nline two\nline three\n')
 
   const t = await launch('files', { cwd: project })
   const { win } = t
@@ -165,6 +167,21 @@ export default async function files() {
     await win.waitForTimeout(300)
     t.check('it saves once and asks nothing', (await win.locator('[data-testid=files-overwrite-dialog]').count()) === 0)
     t.check('the text is on disk', readFileSync(join(project, 'notes.txt'), 'utf8') === 'pressed twice')
+  })
+
+  await t.step('saving an edit preserves CRLF and LF', async () => {
+    for (const [path, ending] of [['windows.txt', '\r\n'], ['unix.txt', '\n']]) {
+      const firstLine = path.replace('.txt', '')
+      const original = `${firstLine}\nline two\nline three\n`
+      await win.evaluate((path) => window.__regattaOpenFile(path, 2), path)
+      await win.waitForFunction(({ editor, original }) => document.querySelector(editor)?.value === original, { editor, original }, { timeout: 5000 })
+      t.check(`${path} opens without unsaved edits`, (await win.locator('[data-testid=file-dirty]').count()) === 0)
+      const changed = original.replace('line two', 'line changed')
+      await edit(changed)
+      await win.click('[data-testid=file-save]')
+      await win.waitForSelector('[data-testid=file-dirty]', { state: 'detached', timeout: 5000 })
+      t.check(`only the edited line changes in ${path}`, readFileSync(join(project, path), 'utf8') === changed.replaceAll('\n', ending))
+    }
   })
 
   const results = await t.close()

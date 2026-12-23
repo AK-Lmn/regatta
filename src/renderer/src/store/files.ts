@@ -15,7 +15,9 @@ interface OpenRequest {
 interface FilesState {
   /** The open file as it was last read or saved, or null while the tree shows. */
   file: FileContent | null
-  /** What the editor holds. It differs from `file.content` while there are unsaved edits. */
+  /** The line ending detected when opening the file, kept across saves. */
+  lineEnding: string
+  /** What the editor holds, with line endings normalized to LF as in a textarea. */
   draft: string
   setFile: (file: FileContent | null) => void
   setDraft: (draft: string) => void
@@ -26,15 +28,23 @@ interface FilesState {
   requestDone: () => void
 }
 
+function editorText(content: string): string {
+  return content.replace(/\r\n?/g, '\n')
+}
+
 /** True when the open file has edits that are not on disk. */
 export function hasUnsavedEdits({ file, draft }: Pick<FilesState, 'file' | 'draft'>): boolean {
-  return file !== null && draft !== file.content
+  return file !== null && draft !== editorText(file.content)
 }
 
 export const useFiles = create<FilesState>((set) => ({
   file: null,
+  lineEnding: '\n',
   draft: '',
-  setFile: (file) => set({ file, draft: file?.content ?? '' }),
+  setFile: (file) => {
+    const content = file?.content ?? ''
+    set({ file, draft: editorText(content), lineEnding: content.match(/\r\n|\r|\n/)?.[0] ?? '\n' })
+  },
   setDraft: (draft) => set({ draft }),
   openRequest: null,
   requestOpen: (path, line = 1) => {
