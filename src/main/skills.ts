@@ -2,7 +2,7 @@
 
 import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, realpathSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { ImportableSkill, Skill } from '../shared/chat'
 
 /** Claude Code keeps one skill per folder as SKILL.md. */
@@ -111,12 +111,13 @@ export class SkillStore {
 
     const taken = (candidate: string): boolean =>
       this.skills.some((s) => s.name.toLowerCase() === candidate.toLowerCase())
-    let name = read.name || basename(match.path)
+    const baseName = read.name || basename(dirname(match.path))
+    let name = baseName
     if (taken(name)) {
-      name = `${name} (Claude Code)`
+      name = `${baseName} (Claude Code)`
       let n = 2
       while (taken(name)) {
-        name = `${read.name || basename(match.path)} (Claude Code) ${n}`
+        name = `${baseName} (Claude Code) ${n}`
         n += 1
       }
     }

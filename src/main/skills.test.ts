@@ -226,4 +226,18 @@ describe('import', () => {
     expect(third[3]!.name).toBe('Alpha (Claude Code) 3')
     expect(existsSync(join(home, '.claude', 'skills', 'alpha-skill', 'SKILL.md'))).toBe(true)
   })
+
+  it('uses the folder name when front matter omits name, including collision suffixes', async () => {
+    const { store, home } = setup()
+    writeSkillFile(home, 'release', 'Just a body, no front matter.\n')
+    const found = await store.importable()
+    expect(found[0]!.name).toBe('release')
+
+    const first = await store.import(found[0]!.path)
+    expect(first[0]!.name).toBe('release')
+    const second = await store.import(found[0]!.path)
+    expect(second[1]!.name).toBe('release (Claude Code)')
+    const third = await store.import(found[0]!.path)
+    expect(third[2]!.name).toBe('release (Claude Code) 2')
+  })
 })
