@@ -102,10 +102,10 @@ async function searchRg(rg: string, root: string, query: SearchQuery, env: Recor
 
 async function searchGitGrep(root: string, query: SearchQuery, env: Record<string, string>): Promise<SearchResult> {
   const limit = query.limit ?? DEFAULT_LIMIT
-  const args = ['grep', '-n', '--column', '-I']
+  const args = ['grep', '-n', '--column', '-I', '--untracked', '--exclude-standard']
   if (!query.regex) args.push('-F')
   if (!query.caseSensitive) args.push('-i')
-  args.push('-e', query.text)
+  args.push('-e', query.text, '--', ':(exclude,glob)**/node_modules/**')
   const out = await runTool('git', args, root, withoutRepoRouting(env))
   const matches: SearchMatch[] = []
   for (const line of out.split('\n')) {
