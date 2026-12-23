@@ -3,7 +3,7 @@
 
 import * as nodeFs from 'node:fs'
 import * as nodeFsPromises from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { AGENT_ORDER } from '../shared/agents'
 import type { AgentKind, SessionInfo } from '../shared/types'
@@ -334,52 +334,66 @@ interface LimitsReading {
 }
 
 /**
- * Codex rollout files under the current month, one run per file. The last token count in a file is
- * that session's total. Lines carrying rate limits are kept, and the newest valid one wins.
+ * Codex rollout files across every month covering the 14-day chart window, one run per file in
+ * the current month. Days from an earlier month contribute to the chart window (and live limits)
+ * without inflating the current month's run count or token total. The last token count in a file
+ * is that session's total.
  */
 async function codexTotals(codexHome: string, now: number): Promise<{ totals: Totals; readings: LimitsReading[] }> {
   const totals = makeTotals()
   const readings: LimitsReading[] = []
+  const windowKeys = new Set(recentDays(now, DAILY_DAYS))
   const today = new Date(now)
-  const year = String(today.getFullYear())
-  const month = String(today.getMonth() + 1).padStart(2, '0')
-  const monthDir = join(codexHome, 'sessions', year, month)
+  const currentYear = String(today.getFullYear())
+  const currentMonth = String(today.getMonth() + 1).padStart(2, '0')
+  const currentPrefix = `${currentYear}-${currentMonth}`
 
-  let dayNames: string[]
-  try {
-    const entries = await nodeFsPromises.readdir(monthDir, { withFileTypes: true })
-    dayNames = entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort()
-  } catch {
-    return { totals, readings }
-  }
+  const monthPrefixes = new Set<string>([currentPrefix])
+  for (const key of windowKeys) monthPrefixes.add(key.slice(0, 7))
 
-  const currentPaths = new Set<string>()
-  for (const dayName of dayNames) {
-    const key = `${year}-${month}-${dayName.padStart(2, '0')}`
-    let files: string[]
+  for (const monthPrefix of [...monthPrefixes].sort()) {
+    const [year, month] = monthPrefix.split('-') as [string, string]
+    const isCurrentMonth = monthPrefix === currentPrefix
+    const monthDir = join(codexHome, 'sessions', year, month)
+
+    let dayNames: string[]
     try {
-      files = (await nodeFsPromises.readdir(join(monthDir, dayName)))
-        .filter((name) => name.startsWith('rollout-') && name.endsWith('.jsonl'))
+      const entries = await nodeFsPromises.readdir(monthDir, { withFileTypes: true })
+      dayNames = entries
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
         .sort()
     } catch {
       continue
     }
-    for (const name of files) {
-      const full = join(monthDir, dayName, name)
-      currentPaths.add(full)
-      const cached = await readCodexFileCached(full)
-      if (!cached.ok) continue
-      totals.runs += 1
-      addTokens(totals.days, key, cached.sessionTokens)
-      for (const reading of cached.readings) readings.push({ ...reading })
+
+    const currentPaths = new Set<string>()
+    for (const dayName of dayNames) {
+      const key = `${year}-${month}-${dayName.padStart(2, '0')}`
+      if (!isCurrentMonth && !windowKeys.has(key)) continue
+      let files: string[]
+      try {
+        files = (await nodeFsPromises.readdir(join(monthDir, dayName)))
+          .filter((name) => name.startsWith('rollout-') && name.endsWith('.jsonl'))
+          .sort()
+      } catch {
+        continue
+      }
+      for (const name of files) {
+        const full = join(monthDir, dayName, name)
+        currentPaths.add(full)
+        const cached = await readCodexFileCached(full)
+        if (!cached.ok) continue
+        if (isCurrentMonth) totals.runs += 1
+        addTokens(totals.days, key, cached.sessionTokens)
+        for (const reading of cached.readings) readings.push({ ...reading })
+      }
     }
-  }
-  // Files that are gone drop out of the cache.
-  for (const key of [...usageFileCache.keys()]) {
-    if (key.startsWith(`${monthDir}/`) && !currentPaths.has(key)) usageFileCache.delete(key)
+    // Files that are gone drop out of the cache.
+    const dirPrefix = `${monthDir}${sep}`
+    for (const key of [...usageFileCache.keys()]) {
+      if (key.startsWith(dirPrefix) && !currentPaths.has(key)) usageFileCache.delete(key)
+    }
   }
   return { totals, readings }
 }
@@ -425,7 +439,9 @@ export async function readUsage(deps: UsageDeps): Promise<UsageSummary> {
       codex.totals.runs += saved.totals.runs
       for (const [key, tokens] of saved.totals.days) addTokens(codex.totals.days, key, tokens)
     }
-    if (codex.totals.runs > 0) agents.push(toAgentUsage('codex', codex.totals, now))
+    if (codex.totals.runs > 0 || codex.totals.days.size > 0) {
+      agents.push(toAgentUsage('codex', codex.totals, now))
+    }
     let newest: LimitsReading | null = null
     for (const reading of codex.readings) {
       if (!newest || reading.seenAt >= newest.seenAt) newest = reading

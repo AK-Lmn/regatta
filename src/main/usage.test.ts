@@ -149,6 +149,70 @@ describe('readUsage', () => {
     expect(codex!.tokensMonth).toBe(460)
   })
 
+  it('includes previous month Codex days in the 14-day chart on the 1st while counting runs and tokensMonth for the current month only', async () => {
+    const home = tempHome()
+    const octFirst = new Date(2026, 9, 1, 12, 0, 0).getTime()
+    // Inside the 14-day window (2026-09-18..2026-10-01).
+    rollout('2026-09', '29', 'rollout-sep29.jsonl', [
+      { timestamp: iso(new Date(2026, 8, 29, 12, 0, 0).getTime()), payload: { info: { total_token_usage: { input_tokens: 700, output_tokens: 300 } } } }
+    ], home)
+    rollout('2026-09', '30', 'rollout-sep30.jsonl', [
+      { timestamp: iso(new Date(2026, 8, 30, 12, 0, 0).getTime()), payload: { info: { total_token_usage: { input_tokens: 1500, output_tokens: 500 } } } }
+    ], home)
+    // Outside the 14-day window.
+    rollout('2026-09', '10', 'rollout-old.jsonl', [
+      { timestamp: iso(new Date(2026, 8, 10, 12, 0, 0).getTime()), payload: { info: { total_token_usage: { input_tokens: 99999, output_tokens: 0 } } } }
+    ], home)
+    rollout('2026-10', '01', 'rollout-oct01.jsonl', [
+      { timestamp: iso(octFirst - HOUR), payload: { info: { total_token_usage: { input_tokens: 200, output_tokens: 100 } } } }
+    ], home)
+
+    const summary = await readUsage(deps({ home: () => home, now: () => octFirst }))
+    const codex = summary.agents.find((a) => a.agent === 'codex')
+    expect(codex).toBeDefined()
+    expect(codex!.runs).toBe(1)
+    expect(codex!.tokensToday).toBe(300)
+    expect(codex!.tokensMonth).toBe(300)
+    expect(codex!.daily).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 2000, 300])
+  })
+
+  it('still shows the 14-day Codex chart on the 1st before any run has occurred in the new month', async () => {
+    const home = tempHome()
+    const octFirst = new Date(2026, 9, 1, 12, 0, 0).getTime()
+    rollout('2026-09', '29', 'rollout-sep29.jsonl', [
+      { timestamp: iso(new Date(2026, 8, 29, 12, 0, 0).getTime()), payload: { info: { total_token_usage: { input_tokens: 1000, output_tokens: 0 } } } }
+    ], home)
+    rollout('2026-09', '30', 'rollout-sep30.jsonl', [
+      { timestamp: iso(new Date(2026, 8, 30, 12, 0, 0).getTime()), payload: { info: { total_token_usage: { input_tokens: 2000, output_tokens: 0 } } } }
+    ], home)
+
+    const summary = await readUsage(deps({ home: () => home, now: () => octFirst }))
+    const codex = summary.agents.find((a) => a.agent === 'codex')
+    expect(codex).toBeDefined()
+    expect(codex!.runs).toBe(0)
+    expect(codex!.tokensToday).toBe(0)
+    expect(codex!.tokensMonth).toBe(0)
+    expect(codex!.daily).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 2000, 0])
+  })
+
+  it('handles December-to-January year rollover in the 14-day Codex chart', async () => {
+    const home = tempHome()
+    const janFirst = new Date(2027, 0, 1, 12, 0, 0).getTime()
+    rollout('2026-12', '31', 'rollout-dec31.jsonl', [
+      { timestamp: iso(new Date(2026, 11, 31, 12, 0, 0).getTime()), payload: { info: { total_token_usage: { input_tokens: 400, output_tokens: 50 } } } }
+    ], home)
+    rollout('2027-01', '01', 'rollout-jan01.jsonl', [
+      { timestamp: iso(janFirst - HOUR), payload: { info: { total_token_usage: { input_tokens: 150, output_tokens: 25 } } } }
+    ], home)
+
+    const summary = await readUsage(deps({ home: () => home, now: () => janFirst }))
+    const codex = summary.agents.find((a) => a.agent === 'codex')
+    expect(codex).toBeDefined()
+    expect(codex!.runs).toBe(1)
+    expect(codex!.tokensMonth).toBe(175)
+    expect(codex!.daily.slice(-2)).toEqual([450, 175])
+  })
+
   it('adds the Codex tokens of saved sign-ins, which keep their files in their own folder (sol-loop S13)', async () => {
     const home = tempHome()
     const saved = join(tempHome(), 'codex', 'work')
