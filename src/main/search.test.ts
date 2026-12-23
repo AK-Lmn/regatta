@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -19,23 +19,24 @@ afterAll(() => {
 })
 
 /** Hides rg so the git grep or node fallback engine is picked. */
-const noRgEnv = { ...cleanEnv(process.env), PATH: '/nonexistent' }
+const noRgEnv = {
+  ...Object.fromEntries(Object.entries(cleanEnv(process.env)).filter(([key]) => key.toUpperCase() !== 'PATH')),
+  PATH: '/nonexistent'
+}
 
-function gitBinDir(): string | null {
+function toolPath(tool: string): string | null {
   try {
-    return dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())
+    return execFileSync(process.platform === 'win32' ? 'where.exe' : 'which', [tool], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim().split(/\r?\n/)[0] || null
   } catch {
     return null
   }
 }
 
-function rgPath(): string | null {
-  try {
-    return execFileSync('which', ['rg'], { encoding: 'utf8' }).trim()
-  } catch {
-    return null
-  }
-}
+const gitPath = toolPath('git')
+const rgPath = toolPath('rg')
 
 describe('runSearch: node fallback', () => {
   it('finds literal text with regex characters and skips node_modules', async () => {
@@ -99,9 +100,14 @@ describe('runSearch: node fallback', () => {
 })
 
 describe('runSearch: git grep', () => {
-  const gitDir = gitBinDir()
+  describe('with git on PATH and rg hidden', () => {
+    function gitOnlyEnv(): Record<string, string> {
+      if (!gitPath) throw new Error('Git is required for the git-grep tests')
+      const bin = makeRoot()
+      symlinkSync(gitPath, join(bin, process.platform === 'win32' ? 'git.exe' : 'git'), 'file')
+      return { ...noRgEnv, PATH: bin }
+    }
 
-  describe.skipIf(gitDir === null)('with git on PATH and rg hidden', () => {
     it('searches a git repository', async () => {
       const root = makeRoot()
       execFileSync('git', ['init', '-q'], { cwd: root })
@@ -109,11 +115,28 @@ describe('runSearch: git grep', () => {
       writeFileSync(join(root, 'src', 'app.ts'), 'const answer = 42\n')
       execFileSync('git', ['add', '-A'], { cwd: root })
       execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=test', '-c', 'commit.gpgsign=false', 'commit', '-m', 'init'], { cwd: root })
-      const result = await runSearch(root, { text: 'answer' }, { ...cleanEnv(process.env), PATH: gitDir as string })
+      const result = await runSearch(root, { text: 'answer' }, gitOnlyEnv())
       expect(result.engine).toBe('git-grep')
       expect(result.truncated).toBe(false)
       expect(result.matches).toHaveLength(1)
       expect(result.matches[0]).toEqual({ path: 'src/app.ts', line: 1, column: 7, text: 'const answer = 42' })
+    })
+
+    it('finds untracked files but skips ignored files and node_modules', async () => {
+      const root = makeRoot()
+      execFileSync('git', ['init', '-q'], { cwd: root })
+      writeFileSync(join(root, '.gitignore'), 'ignored.ts\n')
+      writeFileSync(join(root, 'new.ts'), 'const needle = 1\n')
+      writeFileSync(join(root, 'ignored.ts'), 'const needle = 2\n')
+      for (const dir of ['node_modules', join('src', 'node_modules')]) {
+        mkdirSync(join(root, dir), { recursive: true })
+        writeFileSync(join(root, dir, 'dependency.ts'), 'const needle = 3\n')
+      }
+
+      const result = await runSearch(root, { text: 'needle', limit: 1 }, gitOnlyEnv())
+      expect(result.engine).toBe('git-grep')
+      expect(result.truncated).toBe(false)
+      expect(result.matches).toEqual([{ path: 'new.ts', line: 1, column: 7, text: 'const needle = 1' }])
     })
 
     it('strips git routing variables from the environment before running git grep', async () => {
@@ -129,8 +152,7 @@ describe('runSearch: git grep', () => {
         execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=test', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd: dir })
       }
       const env = {
-        ...cleanEnv(process.env),
-        PATH: gitDir as string,
+        ...gitOnlyEnv(),
         GIT_DIR: join(decoy, '.git'),
         GIT_WORK_TREE: decoy
       }
@@ -142,11 +164,11 @@ describe('runSearch: git grep', () => {
 })
 
 describe('runSearch: rg', () => {
-  describe.skipIf(rgPath() === null)('with rg on PATH', () => {
+  describe.skipIf(rgPath === null)('with rg on PATH', () => {
     it('uses rg in a plain folder', async () => {
       const root = makeRoot()
       writeFileSync(join(root, 'a.txt'), 'needle in rg land\n')
-      const result = await runSearch(root, { text: 'needle' }, cleanEnv(process.env))
+      const result = await runSearch(root, { text: 'needle' }, { ...noRgEnv, PATH: dirname(rgPath!) })
       expect(result.engine).toBe('rg')
       expect(result.matches).toHaveLength(1)
       expect(result.matches[0]).toEqual({ path: 'a.txt', line: 1, column: 1, text: 'needle in rg land' })
