@@ -24,7 +24,7 @@ let writing = false
 export function FilesPanel(): React.JSX.Element {
   const tree = useFileTree()
   const request = useFiles((s) => s.openRequest)
-  const { file, draft, setFile, setDraft, requestDone } = useFiles()
+  const { file, draft, lineEnding, setFile, setDraft, requestDone } = useFiles()
   const [line, setLine] = useState<number | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -84,25 +84,26 @@ export function FilesPanel(): React.JSX.Element {
   )
 
   const save = useCallback(async (overwrite = false) => {
-    if (!file || writing) return
+    if (!file || writing || !hasUnsavedEdits({ file, draft })) return
     writing = true
     setSaving(true)
     setError(null)
     try {
-      const result = await bridge.invoke('files:write', file.path, draft, file.root, overwrite ? undefined : file.content)
+      const content = draft.replaceAll('\n', lineEnding)
+      const result = await bridge.invoke('files:write', file.path, content, file.root, overwrite ? undefined : file.content)
       if (result === 'changed') {
         // The question is about the file that was being saved, so only ask while that one is still open.
         if (useFiles.getState().file === file) setQuestion({ kind: 'overwrite', of: file })
       }
       // Only the saved text is marked as saved: whatever was typed meanwhile stays an unsaved edit.
-      else useFiles.setState((s) => (s.file === file ? { file: { ...file, content: draft } } : s))
+      else useFiles.setState((s) => (s.file === file ? { file: { ...file, content } } : s))
     } catch (err) {
       setError(errorMessage(err))
     } finally {
       writing = false
       setSaving(false)
     }
-  }, [file, draft])
+  }, [file, draft, lineEnding])
 
   const message = error ?? tree.error
 

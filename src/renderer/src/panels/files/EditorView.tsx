@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef } from 'react'
 import { ArrowLeft } from 'lucide-react'
 import type { FileContent } from '@shared/types'
 import { Button, IconButton, Kbd } from '../../components/ui'
+import { hasUnsavedEdits } from '../../store/files'
 
 /** Must match the line height of the textarea and the gutter, so numbers line up with text. */
 const LINE_HEIGHT = 18
@@ -25,7 +26,7 @@ export function EditorView({ file, value, line, saving, onChange, onSave, onLine
   const area = useRef<HTMLTextAreaElement>(null)
   const gutter = useRef<HTMLDivElement>(null)
   const lines = value.split('\n')
-  const dirty = value !== file.content
+  const dirty = hasUnsavedEdits({ file, draft: value })
 
   // The gutter scrolls with the text.
   const syncScroll = (): void => {
