@@ -16,6 +16,7 @@ import {
   branchesWithPrefix,
   branchTip,
   captureTarget,
+  checksEditedBetween,
   commitAll,
   commitCount,
   countTestsAt,
@@ -859,6 +860,7 @@ export class HeatEngine {
         if (stopped()) return stopLane()
         lane.tests = await countTestsAt(heat.root, committed)
         lane.testsEdited = await testsEditedBetween(heat.root, base, committed)
+        lane.checksEdited = await checksEditedBetween(heat.root, runtime.prefix, heat.checks, base, committed)
       } finally {
         await this.releaseTemporary(runtime, checkOwn)
         if (!runtime.held.has(checkPath) && !pathTaken(checkPath)) runtime.checkTrees.delete(checkPath)

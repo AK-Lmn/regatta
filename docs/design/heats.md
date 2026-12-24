@@ -50,7 +50,8 @@ Test files: paths matching `*.test.*`, `*.spec.*`, `*_test.*`, `test_*.py`, or i
 `tests/`, `__tests__/`, `spec/`. Test cases: occurrences of `it(`, `test(`, `def test_`, `func Test`.
 Assertions: `expect(`, `assert`. Skipped: `describe.skip`, `describe.only` (it leaves out the rest),
 `xdescribe(`, `fdescribe(`, `pytest.mark.skip`, `unittest.skip`. Counting is done on the file text at `base`
-and in the lane. A lane that edited a test file without removing anything passes, and the gate names the file.
+and in the lane. A lane that edited a test file without removing anything passes, and the gate names the file. The same
+goes for a lane that edited the package.json script a check runs: the checks gate says so.
 
 **Decision:** eligible lanes pass every gate. None eligible: "No lane passed every gate" with each
 lane's first failed gate. Otherwise sort eligible lanes by agent time. If the second fastest

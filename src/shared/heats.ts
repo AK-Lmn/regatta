@@ -71,6 +71,8 @@ export interface LaneState {
   tests: TestCounts | null
   /** Test files of the base commit whose content the lane changed. */
   testsEdited?: string[]
+  /** Checks whose package.json script the lane changed, so they did not run what the baseline ran. */
+  checksEdited?: string[]
   gates: GateResult[]
   error: string | null
 }
@@ -162,7 +164,7 @@ const SECONDS = (ms: number | null): string => (ms === null ? '?' : `${Math.roun
 
 /** Evaluates the five gates for one finished lane. */
 export function evaluateGates(
-  lane: Pick<LaneState, 'exitCode' | 'timedOut' | 'refused' | 'diff' | 'checks' | 'tests' | 'testsEdited'>,
+  lane: Pick<LaneState, 'exitCode' | 'timedOut' | 'refused' | 'diff' | 'checks' | 'tests' | 'testsEdited' | 'checksEdited'>,
   checks: CheckSpec[],
   baseline: CheckResult[],
   baselineTests: TestCounts | null
@@ -185,6 +187,8 @@ export function evaluateGates(
   const failedRequired = required.filter((c) => !result(c.name)?.passed).map((c) => c.name)
   // Results are matched to checks by name, so a repeated name could hide a failure behind a pass.
   const repeated = duplicateNames(checks)
+  const rewritten = lane.checksEdited ?? []
+  const scripts = rewritten.length === 0 ? '' : `, but it edited the ${rewritten.length === 1 ? 'script' : 'scripts'} that ${rewritten.join(', ')} ${rewritten.length === 1 ? 'runs' : 'run'}`
   gates.push({
     id: 'checks',
     passed: failedRequired.length === 0 && repeated.length === 0,
@@ -192,7 +196,7 @@ export function evaluateGates(
       repeated.length > 0
         ? `check names repeat: ${repeated.join(', ')}`
         : failedRequired.length === 0
-          ? 'required checks pass'
+          ? `required checks pass${scripts}`
           : `failing: ${failedRequired.join(', ')}`
   })
 

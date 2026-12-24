@@ -147,6 +147,27 @@ describe('a lane that changed the tests', () => {
   }, 60000)
 })
 
+describe('a lane that changed what a check runs', () => {
+  const NPM: CheckSpec[] = [{ name: 'test', command: 'npm test', kind: 'required' }]
+  const PACKAGE = { name: 'shop', scripts: { test: 'test -f NEVER.txt', build: 'true' } }
+
+  it('has that said on the checks it passes', async () => {
+    const repo = repoWith({ 'package.json': JSON.stringify(PACKAGE) })
+    const { lane } = await race(
+      repo,
+      (cwd) => put(cwd, { 'package.json': JSON.stringify({ ...PACKAGE, scripts: { ...PACKAGE.scripts, test: 'true' } }) }),
+      NPM
+    )
+    expect(gate(lane, 'checks')).toEqual({ id: 'checks', passed: true, detail: 'required checks pass, but it edited the script that test runs' })
+  }, 60000)
+
+  it('says nothing about another change to package.json', async () => {
+    const repo = repoWith({ 'package.json': JSON.stringify({ ...PACKAGE, scripts: { test: 'true' } }) })
+    const { lane } = await race(repo, (cwd) => put(cwd, { 'package.json': JSON.stringify({ version: '2.0.0', scripts: { test: 'true', lint: 'true' } }) }), NPM)
+    expect(gate(lane, 'checks').detail).toBe('required checks pass')
+  }, 60000)
+})
+
 describe('a measurement of a running lane that failed', () => {
   it('leaves no error on a lane that was then measured, checked and passed', async () => {
     const { heat, lane } = await race(repoWith({}), async (cwd, opts) => {

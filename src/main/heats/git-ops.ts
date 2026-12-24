@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { createHash, randomBytes } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { countTests, isTestFile } from '../../shared/heats'
-import type { TestCounts } from '../../shared/heats'
+import type { CheckSpec, TestCounts } from '../../shared/heats'
 import { processesInside } from './procgroup'
 import { withoutRepoRouting } from '../env'
 
@@ -1145,6 +1145,28 @@ export async function countTestsAt(cwd: string, rev: string): Promise<TestCounts
 export async function testsEditedBetween(cwd: string, from: string, to: string): Promise<string[]> {
   const out = await git(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--no-renames', '--diff-filter=MT', '--name-only', '-z', from, to], cwd)
   return splitLines(out, '\0').filter(isTestFile)
+}
+
+/**
+ * The checks that run a package.json script (`npm test`, `pnpm run lint`) which `to` has changed. `prefix` is
+ * where the project sits below the top of the repository.
+ */
+export async function checksEditedBetween(cwd: string, prefix: string, checks: CheckSpec[], from: string, to: string): Promise<string[]> {
+  const scriptsAt = async (rev: string): Promise<Record<string, unknown>> => {
+    const text = await tryGit(['show', `${rev}:${prefix ? `${prefix.replace(/\/+$/, '')}/` : ''}package.json`], cwd)
+    try {
+      return (JSON.parse(text ?? '{}') as { scripts?: Record<string, unknown> }).scripts ?? {}
+    } catch {
+      return {}
+    }
+  }
+  const [before, after] = await Promise.all([scriptsAt(from), scriptsAt(to)])
+  return checks
+    .filter((check) => {
+      const script = /^\s*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([\w:.-]+)/.exec(check.command)?.[1]
+      return script !== undefined && before[script] !== undefined && before[script] !== after[script]
+    })
+    .map((check) => check.name)
 }
 
 /** Runs at most `limit` of `fn` at a time and keeps the order of the results. */
