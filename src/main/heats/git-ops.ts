@@ -1141,6 +1141,12 @@ export async function countTestsAt(cwd: string, rev: string): Promise<TestCounts
   return counts
 }
 
+/** The test files of `from` whose content is different in `to`. */
+export async function testsEditedBetween(cwd: string, from: string, to: string): Promise<string[]> {
+  const out = await git(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--no-renames', '--diff-filter=MT', '--name-only', '-z', from, to], cwd)
+  return splitLines(out, '\0').filter(isTestFile)
+}
+
 /** Runs at most `limit` of `fn` at a time and keeps the order of the results. */
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length)

@@ -39,6 +39,8 @@ export interface NightTaskRun {
   checks: CheckResult[]
   gates: GateResult[]
   tests: TestCounts | null
+  /** Test files of the base commit whose content the run changed. */
+  testsEdited?: string[]
   /** Why it failed or what was merged. */
   note: string
   /** Latest diff sampler error when a live measurement failed, or null when clear. */

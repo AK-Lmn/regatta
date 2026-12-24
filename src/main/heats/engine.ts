@@ -35,6 +35,7 @@ import {
   mergeIntoCurrentBranch,
   removeOwnedWorktree,
   sameWorktree,
+  testsEditedBetween,
   trashOwnedWorktree,
   tryGit,
   worktreeIdentity
@@ -857,6 +858,7 @@ export class HeatEngine {
         }
         if (stopped()) return stopLane()
         lane.tests = await countTestsAt(heat.root, committed)
+        lane.testsEdited = await testsEditedBetween(heat.root, base, committed)
       } finally {
         await this.releaseTemporary(runtime, checkOwn)
         if (!runtime.held.has(checkPath) && !pathTaken(checkPath)) runtime.checkTrees.delete(checkPath)

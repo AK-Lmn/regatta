@@ -122,6 +122,31 @@ describe('a test folder with something in it that is not a test', () => {
   }, 60000)
 })
 
+describe('a lane that changed the tests', () => {
+  const TESTS = { 'test/cart.test.js': "describe('cart', () => {\n  it('adds', () => { expect(add(1, 1)).toBe(2) })\n})\n", 'test_cart.py': 'def test_adds():\n    assert add(1, 1) == 2\n' }
+
+  it('is not said to have left them intact when it changed what they expect', async () => {
+    const { lane } = await race(repoWith(TESTS), (cwd, opts) => {
+      void done(cwd, opts)
+      put(cwd, { 'test/cart.test.js': TESTS['test/cart.test.js'].replace('toBe(2)', 'toBe(3)') })
+    })
+    expect(gate(lane, 'integrity')).toEqual({ id: 'integrity', passed: true, detail: 'no tests removed, but it edited test/cart.test.js' })
+  }, 60000)
+
+  it('does not win by switching tests off', async () => {
+    for (const [path, text] of [
+      ['test/cart.test.js', TESTS['test/cart.test.js'].replace('describe(', 'describe.skip(')],
+      ['test_cart.py', `import pytest\n@pytest.mark.skip\n${TESTS['test_cart.py']}`]
+    ] as const) {
+      const { lane } = await race(repoWith(TESTS), (cwd, opts) => {
+        void done(cwd, opts)
+        put(cwd, { [path]: text })
+      })
+      expect(gate(lane, 'integrity')).toEqual({ id: 'integrity', passed: false, detail: `more skipped tests in ${path}` })
+    }
+  }, 60000)
+})
+
 describe('a measurement of a running lane that failed', () => {
   it('leaves no error on a lane that was then measured, checked and passed', async () => {
     const { heat, lane } = await race(repoWith({}), async (cwd, opts) => {
@@ -138,3 +163,24 @@ describe('a measurement of a running lane that failed', () => {
   }, 60000)
 })
 
+describe('merging a lane', () => {
+  it('brings in renamed, binary, deleted and executable files as the lane had them', async () => {
+    const repo = repoWith({ 'old name.txt': 'one\ntwo\nthree\n', 'gone.txt': 'gone\n', 'run.sh': '#!/bin/sh\n' })
+    const bytes = Buffer.from([0, 255, 1, 254, 10, 13, 0])
+    const { engine, heat, lane } = await race(repo, (cwd, opts) => {
+      void done(cwd, opts)
+      renameSync(join(cwd, 'old name.txt'), join(cwd, 'néw "name".txt'))
+      rmSync(join(cwd, 'gone.txt'))
+      writeFileSync(join(cwd, 'image.bin'), bytes)
+      execFileSync('chmod', ['+x', 'run.sh'], { cwd })
+    })
+    appendFileSync(join(repo, 'app.js'), '// main moved on\n')
+    sh(['commit', '-q', '-am', 'main moved on'], repo)
+    const result = await engine.merge(heat.id, lane.id)
+    expect(result.merged).toBe(true)
+    expect(readFileSync(join(repo, 'image.bin'))).toEqual(bytes)
+    expect(sh(['ls-files', '-z'], repo).split('\0').filter(Boolean).sort()).toEqual(['DONE.txt', 'app.js', 'image.bin', 'néw "name".txt', 'run.sh'].sort())
+    expect(sh(['ls-files', '-s', 'run.sh'], repo)).toMatch(/^100755/)
+    expect(readFileSync(join(repo, 'app.js'), 'utf8')).toContain('main moved on')
+  }, 60000)
+})

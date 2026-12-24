@@ -58,6 +58,7 @@ import {
   MergeRefused,
   provideModules,
   removeOwnedWorktree,
+  testsEditedBetween,
   trashOwnedWorktree,
   worktreeIdentity
 } from '../heats/git-ops'
@@ -1198,6 +1199,7 @@ export class NightWatch {
         checksProblem = 'a check left programs running that could not be stopped, so the result cannot be trusted'
       }
       run.tests = await countTestsAt(root, committed)
+      run.testsEdited = await testsEditedBetween(root, own.base, committed)
     } finally {
       await this.releaseTemporary(runtime, run, checkOwn)
     }
@@ -1211,7 +1213,7 @@ export class NightWatch {
 
   private gates(run: NightTaskRun, baseline: Baseline, timedOut: boolean, checksProblem: string | null): GateResult[] {
     const gates = evaluateGates(
-      { exitCode: run.exitCode, timedOut, refused: run.refused, diff: run.diff, checks: run.checks, tests: run.tests },
+      { exitCode: run.exitCode, timedOut, refused: run.refused, diff: run.diff, checks: run.checks, tests: run.tests, testsEdited: run.testsEdited },
       run.checkSpecs,
       baselineFor(baseline, run.checkSpecs),
       baseline.tests

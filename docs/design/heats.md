@@ -44,11 +44,13 @@ project's own checks decide which change to keep. Nothing reaches the user's bra
 | changed | the lane changed at least one file |
 | checks | every required check passes in the lane |
 | no-regressions | every guard check that passed at baseline still passes |
-| integrity | no test file was deleted, and no test file has fewer test cases or assertions than at baseline |
+| integrity | no test file was deleted, and no test file has fewer test cases or assertions, or more skipped tests, than at baseline |
 
 Test files: paths matching `*.test.*`, `*.spec.*`, `*_test.*`, `test_*.py`, or inside `test/`,
 `tests/`, `__tests__/`, `spec/`. Test cases: occurrences of `it(`, `test(`, `def test_`, `func Test`.
-Assertions: `expect(`, `assert`. Counting is done on the file text at `base` and in the lane.
+Assertions: `expect(`, `assert`. Skipped: `describe.skip`, `describe.only` (it leaves out the rest),
+`xdescribe(`, `fdescribe(`, `pytest.mark.skip`, `unittest.skip`. Counting is done on the file text at `base`
+and in the lane. A lane that edited a test file without removing anything passes, and the gate names the file.
 
 **Decision:** eligible lanes pass every gate. None eligible: "No lane passed every gate" with each
 lane's first failed gate. Otherwise sort eligible lanes by agent time. If the second fastest
