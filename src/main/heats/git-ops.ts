@@ -556,9 +556,47 @@ export async function branchCheckedOut(cwd: string, branch: string): Promise<boo
   return (await registeredWorktrees(cwd)).some((entry) => entry.branch === branch)
 }
 
-/** Adds a worktree of `root` on a new branch at `base`. */
+/**
+ * Creates a branch only when it is still free, in one git ref update. Returns false when another
+ * actor won the race; anything else throws, and then the branch is left alone because ownership is unsure.
+ */
+export async function createBranchIfFree(root: string, branch: string, base: string): Promise<boolean> {
+  try {
+    await git(['update-ref', `refs/heads/${branch}`, base, ''], root)
+    return true
+  } catch (err) {
+    if (await branchExists(root, branch).catch(() => false)) return false
+    throw err
+  }
+}
+
+const CREATED_BRANCH_HERE = 'regattaCreatedBranchHere'
+
+function markWorktreeAddError(err: unknown, createdBranch: boolean): Error {
+  const failure = err instanceof Error ? err : new Error(String(err))
+  Object.defineProperty(failure, CREATED_BRANCH_HERE, { value: createdBranch, configurable: true })
+  return failure
+}
+
+/** True when the error came from `addWorktree` after that call itself created the branch. */
+export function worktreeAddCreatedBranch(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as Record<string, unknown>)[CREATED_BRANCH_HERE] === true
+}
+
+/** Adds a worktree of `root` on a new branch at `base`. The branch is first created atomically, so it is never someone else's. */
 export async function addWorktree(root: string, path: string, branch: string, base: string): Promise<void> {
-  await git(['worktree', 'add', '-b', branch, path, base], root, { allowHooks: true })
+  let created = false
+  try {
+    created = await createBranchIfFree(root, branch, base)
+    if (!created) throw new Error(`a branch named '${branch}' already exists`)
+  } catch (err) {
+    throw markWorktreeAddError(err, false)
+  }
+  try {
+    await git(['worktree', 'add', path, branch], root, { allowHooks: true })
+  } catch (err) {
+    throw markWorktreeAddError(err, true)
+  }
 }
 
 /** Adds a detached worktree of `root` at `base`, used for the baseline. */

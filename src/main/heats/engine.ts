@@ -39,6 +39,7 @@ import {
   testsEditedBetween,
   trashOwnedWorktree,
   tryGit,
+  worktreeAddCreatedBranch,
   worktreeIdentity
 } from './git-ops'
 import type { CapturedTarget, DiffStat, ModulesClone, OwnedWorktree } from './git-ops'
@@ -1079,14 +1080,14 @@ export class HeatEngine {
           } catch {
             // Git removed it, or it holds something: either way it is no longer a folder we made empty.
           }
-          // `git worktree add` can fail after it made the worktree and the branch: a hook of the user's
-          // (post-checkout) that writes a file and exits with an error leaves both registered. What is
+          // `git worktree add` can fail after it made the worktree: a hook of the user's
+          // (post-checkout) that writes a file and exits with an error leaves it registered. What is
           // there now is ours to deal with, not to forget: the folder with its identity if that can be read
-          // (otherwise it is unproven and never removed), and the branch if it exists. Removal still asks
-          // for a pristine worktree, so a file the hook wrote keeps it.
+          // (otherwise it is unproven and never removed), and the branch only when this call created it.
+          // Removal still asks for a pristine worktree, so a file the hook wrote keeps it.
           const there = pathTaken(path)
-          const made = branch ? await branchExists(root, branch).catch(() => false) : false
-          if (there || made) claim({ worktree: path, branch: branch ?? '', identity: there ? worktreeIdentity(path) : null, base })
+          const made = branch ? worktreeAddCreatedBranch(err) && (await branchExists(root, branch).catch(() => false)) : false
+          if (there || made) claim({ worktree: path, branch: made ? (branch ?? '') : '', identity: there ? worktreeIdentity(path) : null, base })
           throw err
         }
         claim({ worktree: path, branch: branch ?? '', identity: worktreeIdentity(path), base })

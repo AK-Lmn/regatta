@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, rmdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { withoutRepoRouting } from './env'
-import { deleteOwnedBranch, GIT_TIMEOUT_MS, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
+import { createBranchIfFree, deleteOwnedBranch, GIT_TIMEOUT_MS, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
 import { withRepoLock } from './heats/repo-lock'
 import type { GitChange, GitStatus, WorktreeInfo } from '../shared/types'
 
@@ -136,7 +136,7 @@ async function branchExists(root: string, branch: string): Promise<boolean> {
  * trash with whatever the hook wrote, and a branch without a folder is deleted. Returns what was done.
  * Only for a folder this call made itself, under the repository lock: any other one is somebody's work.
  */
-async function clearFailedWorktree(root: string, path: string, branch: string, base: string): Promise<string> {
+async function clearFailedWorktree(root: string, path: string, branch: string, base: string, branchCreated: boolean): Promise<string> {
   try {
     rmdirSync(path)
   } catch {
@@ -144,7 +144,10 @@ async function clearFailedWorktree(root: string, path: string, branch: string, b
   }
   const retired = await trashOwnedWorktree({ root, path, branch, identity: worktreeIdentity(path), dir: worktreesDir() })
   if (retired.status === 'trashed') return "The worktree git had made was moved to Regatta's trash (Settings > Storage)."
-  if (retired.status === 'gone') return (await deleteOwnedBranch(root, branch, base)).reason ?? ''
+  if (retired.status === 'gone') {
+    if (!branchCreated) return `Branch ${branch} was left alone: Regatta did not create it.`
+    return (await deleteOwnedBranch(root, branch, base)).reason ?? ''
+  }
   return retired.reason ?? ''
 }
 
@@ -157,31 +160,57 @@ export async function createWorktree(root: string, name: string): Promise<Worktr
 
 async function addPaneWorktree(root: string, folder: string): Promise<WorktreeInfo> {
   const parent = await repoWorktreesDir(root)
-
-  // A name already taken gets -2, -3 and so on, for the branch and the folder together.
-  let slug = folder
-  let branch = `regatta/${slug}`
-  for (let n = 2; await branchExists(root, branch) || existsSync(join(parent, slug)); n++) {
-    slug = `${folder}-${n}`
-    branch = `regatta/${slug}`
-  }
-
-  const path = join(parent, slug)
   mkdirSync(parent, { recursive: true })
   const base = (await git(['rev-parse', 'HEAD'], root)).trim()
-  // Fails when anything is there by now, so the folder is this call's own from here on. Git fills an empty one.
-  mkdirSync(path)
-  try {
-    await git(['worktree', 'add', '-b', branch, path, base], root, undefined, ADD_TIMEOUT_MS)
-  } catch (err) {
-    const said = err instanceof Error ? err.message : String(err)
-    // What went wrong first is what the person needs to know, also when clearing up fails.
-    const cleared = await clearFailedWorktree(root, path, branch, base).catch(() => `${path} may have been left behind.`)
-    throw new Error(cleared ? `${said.replace(/\.$/, '')}. ${cleared}` : said)
+
+  // A name already taken gets -2, -3 and so on, for the branch and the folder together. The branch is
+  // created atomically before git fills the folder, so cleanup can never mistake somebody else's for it.
+  for (let n = 1; n <= 50; n++) {
+    const slug = n === 1 ? folder : `${folder}-${n}`
+    const branch = `regatta/${slug}`
+    const path = join(parent, slug)
+    if ((await branchExists(root, branch)) || existsSync(path)) continue
+    try {
+      // Fails when anything is there by now, so the folder is this call's own from here on. Git fills an empty one.
+      mkdirSync(path)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue
+      throw err
+    }
+
+    let created = false
+    try {
+      created = await createBranchIfFree(root, branch, base)
+    } catch (err) {
+      try {
+        rmdirSync(path)
+      } catch {
+        // Best effort only: the folder is still empty unless somebody else changed it.
+      }
+      throw err
+    }
+    if (!created) {
+      try {
+        rmdirSync(path)
+      } catch {
+        // Best effort only: the folder is still empty unless somebody else changed it.
+      }
+      continue
+    }
+
+    try {
+      await git(['worktree', 'add', path, branch], root, undefined, ADD_TIMEOUT_MS)
+    } catch (err) {
+      const said = err instanceof Error ? err.message : String(err)
+      // What went wrong first is what the person needs to know, also when clearing up fails.
+      const cleared = await clearFailedWorktree(root, path, branch, base, true).catch(() => `${path} may have been left behind.`)
+      throw new Error(cleared ? `${said.replace(/\.$/, '')}. ${cleared}` : said)
+    }
+    const prefix = (await git(['rev-parse', '--show-prefix'], root)).replace(/\r?\n$/, '')
+    const cwd = join(path, prefix)
+    // A project folder git does not track yet is not in the new worktree.
+    mkdirSync(cwd, { recursive: true })
+    return { path, cwd: resolve(cwd), branch }
   }
-  const prefix = (await git(['rev-parse', '--show-prefix'], root)).replace(/\r?\n$/, '')
-  const cwd = join(path, prefix)
-  // A project folder git does not track yet is not in the new worktree.
-  mkdirSync(cwd, { recursive: true })
-  return { path, cwd: resolve(cwd), branch }
+  throw new Error(`Could not find a free worktree name for ${folder}.`)
 }

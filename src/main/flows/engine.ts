@@ -41,6 +41,7 @@ import {
   removeOwnedWorktree,
   sameWorktree,
   trashOwnedWorktree,
+  worktreeAddCreatedBranch,
   worktreeIdentity
 } from '../heats/git-ops'
 import type { CapturedTarget, DiffStat, ModulesClone } from '../heats/git-ops'
@@ -969,12 +970,12 @@ export class FlowEngine {
         } catch {
           // Git removed it, or it holds something: either way it is no longer a folder we made empty.
         }
-        // The branch did not exist a moment ago (looked at above, under the lock), so one that is there now is git's.
+        // The branch is adopted only when the failed add created it itself; one somebody else won first is left alone.
         const folder = await lstat(path).then(
           () => true,
           () => false
         )
-        const made = branch !== null && (await branchExists(root, branch).catch(() => false))
+        const made = branch !== null && worktreeAddCreatedBranch(err) && (await branchExists(root, branch).catch(() => false))
         if (!folder && !made) throw err
         return { identity: folder ? worktreeIdentity(path) : null, left: { detail: gitDetail(err), folder, branch: made } }
       }
