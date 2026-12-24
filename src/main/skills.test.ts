@@ -158,6 +158,30 @@ describe('importable', () => {
     expect(found[0]!.path).toBe(join(home, '.claude', 'skills', 'alpha-skill', 'SKILL.md'))
   })
 
+  it('reads folded, literal and single-line front matter descriptions', async () => {
+    const { store, home } = setup()
+    writeSkillFile(
+      home,
+      'folded',
+      '---\nname: Folded\ndescription: >\n  Reads a change\n  and lists what is wrong.\n---\nBody.\n'
+    )
+    writeSkillFile(
+      home,
+      'literal',
+      '---\nname: Literal\ndescription: |\n  Reads a change\n  and lists what is wrong.\n---\nBody.\n'
+    )
+    writeSkillFile(
+      home,
+      'single',
+      '---\nname: Single\ndescription: Reads a change.\n---\nBody.\n'
+    )
+    const found = await store.importable()
+    const byName = Object.fromEntries(found.map((s) => [s.name, s.description]))
+    expect(byName['Folded']).toBe('Reads a change and lists what is wrong.')
+    expect(byName['Literal']).toBe('Reads a change\nand lists what is wrong.')
+    expect(byName['Single']).toBe('Reads a change.')
+  })
+
   it('falls back to the folder name when there is no front matter', async () => {
     const { store, home } = setup()
     writeSkillFile(home, 'plain', 'Just a body, no front matter.\n')
@@ -196,6 +220,24 @@ describe('import', () => {
     expect(after[0]!.name).toBe('Alpha helper')
     expect(after[0]!.description).toBe('Does alpha things')
     expect(after[0]!.instructions).toBe('Body of alpha.')
+  })
+
+  it('imports folded and literal multiline descriptions without keeping the indicator', async () => {
+    const { store, home } = setup()
+    const foldedFile = writeSkillFile(
+      home,
+      'review',
+      '---\nname: review\ndescription: >-\n  Reads a change\n  and lists what is wrong.\n\n  Focuses on bugs.\n---\nBody.\n'
+    )
+    const literalFile = writeSkillFile(
+      home,
+      'checklist',
+      '---\nname: checklist\ndescription: |\n  First step.\n  Second step.\n---\nBody.\n'
+    )
+    const afterFolded = await store.import(foldedFile)
+    expect(afterFolded[0]!.description).toBe('Reads a change and lists what is wrong.\nFocuses on bugs.')
+    const afterLiteral = await store.import(literalFile)
+    expect(afterLiteral[1]!.description).toBe('First step.\nSecond step.')
   })
 
   it('refuses any path Regatta did not find, including tricks and files outside the skills folder', async () => {
