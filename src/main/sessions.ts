@@ -449,11 +449,12 @@ export class SessionManager {
     const s = this.sessions.get(id)
     if (!s?.pty) return
     // Ctrl-C passes straight through and cancels a submit that is still waiting for its checkpoint.
-    const interrupt = data.includes('\x03')
+    const interruptAt = data.lastIndexOf('\x03')
+    const interrupt = interruptAt !== -1
     if (interrupt) this.cancelQueued(s)
     let submitted = ''
     // Keys and paste marks are left out of the label only. The terminal gets the data as it is.
-    for (const ch of typedText(s.heldKey, data, Date.now())) {
+    for (const ch of typedText(s.heldKey, data.slice(interruptAt + 1), Date.now())) {
       if (ch === '\r' || ch === '\n') {
         if (s.typed.trim()) s.lastPrompt = submitted = s.typed.trim().slice(0, 200)
         s.typed = ''
