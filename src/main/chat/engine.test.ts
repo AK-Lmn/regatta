@@ -613,6 +613,19 @@ describe('a streaming reply', () => {
     expect(byId(h, conversation.id).pending).toBeNull()
   })
 
+  it('keeps a letter whole when its bytes arrive in two pieces', async () => {
+    const script = stubScript('split', [
+      "const bytes = Buffer.from('caf\u00e9\\n')",
+      'process.stdout.write(bytes.subarray(0, 4))',
+      'setTimeout(() => process.stdout.write(bytes.subarray(4)), 150)'
+    ])
+    const h = harness({ agents: [testAgent({ args: [script] })] })
+    const conversation = h.engine.create({ agent: 'fake' })
+    await h.engine.send(conversation.id, 'hello')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['caf\u00e9'])
+  })
+
   it('keeps the tokens of two turns', async () => {
     const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })
     const conversation = h.engine.create({ agent: 'claude' })

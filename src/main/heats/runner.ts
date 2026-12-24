@@ -337,9 +337,12 @@ export function runAgent(opts: RunOptions): RunHandle {
       if (cleaned) onActivity(cleaned)
     }
 
+    // Decoded by the stream, which keeps a letter whole when its bytes arrive in two chunks.
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
     let stdoutBuffer = ''
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuffer += chunk.toString('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      stdoutBuffer += chunk
       let newlineIndex
       while ((newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
         const line = stdoutBuffer.slice(0, newlineIndex)
@@ -349,8 +352,8 @@ export function runAgent(opts: RunOptions): RunHandle {
     })
 
     let stderrBuffer = ''
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuffer += chunk.toString('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+      stderrBuffer += chunk
       let newlineIndex
       while ((newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
         const line = stderrBuffer.slice(0, newlineIndex)

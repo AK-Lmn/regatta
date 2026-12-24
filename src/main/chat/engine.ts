@@ -324,14 +324,17 @@ export class ChatEngine {
         resolveTurn()
       }
 
-      child.stdout?.on('data', (chunk: Buffer) => {
-        const parts = (outBuffer + chunk.toString('utf8')).split('\n')
+      // Decoded by the stream, which keeps a letter whole when its bytes arrive in two chunks.
+      child.stdout?.setEncoding('utf8')
+      child.stderr?.setEncoding('utf8')
+      child.stdout?.on('data', (chunk: string) => {
+        const parts = (outBuffer + chunk).split('\n')
         outBuffer = parts.pop() ?? ''
         for (const part of parts) this.handleLine(turn, conversation, part.replace(/\r$/, ''))
       })
       // Standard error is only kept for the message the conversation ends with.
-      child.stderr?.on('data', (chunk: Buffer) => {
-        const parts = (errBuffer + chunk.toString('utf8')).split('\n')
+      child.stderr?.on('data', (chunk: string) => {
+        const parts = (errBuffer + chunk).split('\n')
         errBuffer = parts.pop() ?? ''
         for (const part of parts) turn.stderr.push(part.replace(/\r$/, ''))
         if (turn.stderr.length > 5) turn.stderr = turn.stderr.slice(-5)

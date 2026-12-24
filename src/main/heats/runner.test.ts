@@ -454,6 +454,23 @@ describe('runAgent with fake agent', () => {
     await rm(tempDir, { recursive: true, force: true })
   })
 
+  it('keeps a letter whole when its bytes arrive in two pieces', async () => {
+    const activities: string[] = []
+    const { done } = runAgent({
+      agent: 'fake',
+      command: '/bin/sh',
+      baseArgs: ['-c', "printf 'caf\\303'; sleep 0.2; printf '\\251\\n'"],
+      prompt: '',
+      cwd: tempDir,
+      env: {},
+      allowCommands: false,
+      onActivity: (a) => activities.push(a),
+      onTokens: () => {}
+    })
+    await done
+    expect(activities).toEqual(['caf\u00e9'])
+  })
+
   it('runs good scenario and reports activity, tokens, and exit 0', async () => {
     const activities: string[] = []
     let reportedTokens: number | null = null
