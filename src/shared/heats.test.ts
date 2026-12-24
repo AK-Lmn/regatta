@@ -33,6 +33,13 @@ describe('test file rules', () => {
     expect(countTests("it('a', () => { expect(1).toBe(1) })\ntest('b', () => { expect(2) })", 'a.test.js')).toEqual({ cases: 2, assertions: 2 })
     expect(countTests('def test_one():\n    assert x\n', 'test_one.py')).toEqual({ cases: 1, assertions: 1 })
   })
+  it('sees the tests after a regular expression that holds a quote, a backtick or a comment sign', () => {
+    const test = "it('a', () => { expect(1).toBe(1) })\n"
+    for (const line of ['const r = /`/', 'const r = /[/*]/', `s.replace(/["'\`]/g, '')`, 'const half = a / b / c']) {
+      expect(countTests(`${line}\n${test}${test}`, 'a.test.ts'), line).toEqual({ cases: 2, assertions: 2 })
+    }
+    expect(countTests(`/* open ${test}`, 'a.test.ts')).toEqual({ cases: 0, assertions: 0 })
+  })
 })
 
 describe('gates', () => {
