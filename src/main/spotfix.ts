@@ -468,7 +468,12 @@ export class SpotFixEngine {
       this.finish(fix, 'stopped')
       return
     }
-    if (result && result.exitCode !== 0 && result.exitCode !== null) {
+    if (result?.refused) {
+      round.error = result.refused
+    } else if (result && result.exitCode === null) {
+      // No exit code: it was killed from outside, or never started.
+      round.error = `${nameOf(fix.agent)} ended before it was finished.`
+    } else if (result && result.exitCode !== 0) {
       round.error = `${nameOf(fix.agent)} exited with code ${result.exitCode}.`
     }
     if (round.files.length === 0 && !round.error) {
