@@ -40,6 +40,7 @@ interface Session {
   screenTimer: NodeJS.Timeout | null
   /** What the user is typing on the current line, and the last line they submitted. */
   typed: string
+  inputEscape: 'esc' | 'sequence' | null
   lastPrompt: string
   /** A checkpoint step is open (or its start is in flight) for this session. */
   stepOpen: boolean
@@ -166,6 +167,7 @@ export class SessionManager {
       flushTimer: null,
       screenTimer: null,
       typed: '',
+      inputEscape: null,
       lastPrompt: '',
       stepOpen: false,
       hookCapable: agent.kind === 'claude' && agent.signals === 'hooks',
@@ -414,6 +416,7 @@ export class SessionManager {
     s.epoch++
     s.inputQueue.length = 0
     s.typed = ''
+    s.inputEscape = null
   }
 
   private async drain(s: Session): Promise<void> {
@@ -448,7 +451,21 @@ export class SessionManager {
     const interrupt = data.includes('\x03')
     if (interrupt) this.cancelQueued(s)
     let submitted = ''
+    // CSI and SS3 key sequences can span writes. Filter only the label, never the PTY data.
     for (const ch of data) {
+      if (ch === '\x1b') {
+        s.inputEscape = 'esc'
+        continue
+      }
+      if (s.inputEscape === 'esc' && (ch === '[' || ch === 'O')) {
+        s.inputEscape = 'sequence'
+        continue
+      }
+      if (s.inputEscape === 'sequence' && ch >= ' ' && ch <= '~') {
+        if (ch >= '@') s.inputEscape = null
+        continue
+      }
+      s.inputEscape = null
       if (ch === '\r' || ch === '\n') {
         if (s.typed.trim()) s.lastPrompt = submitted = s.typed.trim().slice(0, 200)
         s.typed = ''
