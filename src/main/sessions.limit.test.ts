@@ -188,12 +188,13 @@ describe('one planned continue per limit', () => {
     await vi.advanceTimersByTimeAsync(wait + 100)
     expect(pane.written).toEqual(['continue', '\r'])
     expect(limit()).toBeNull()
+    await print('Working again.\r\n')
+    expect(limit()).toBeNull()
 
-    if (limit()) relay.resumeLater(id)
+    expect(() => relay.resumeLater(id)).toThrow()
     await vi.advanceTimersByTimeAsync(200)
     expect(pane.written).toEqual(['continue', '\r'])
   })
-
 
   it('writes nothing when the pane is closed before the reset', async () => {
     const { id, manager, relay, limit, print, pane } = await setup()
