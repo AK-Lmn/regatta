@@ -146,6 +146,19 @@ describe('codex commands and write requests', () => {
 
   it('still asks after a command that the sandbox refused', () => {
     expect(command({ command: 'touch a.txt', aggregated_output: 'touch: a.txt: Read-only file system', exit_code: 1 })).toEqual(['write-request'])
+    for (const output of [
+      'touch: s1.txt: Operation not permitted',
+      'zsh:1: operation not permitted: t.txt',
+      'mkdir: cannot create directory x: Operation not permitted'
+    ]) {
+      expect(command({ command: 'touch s1.txt', aggregated_output: output, exit_code: 1 })).toEqual(['write-request'])
+    }
+  })
+
+  it('does not ask when a successful command prints the same sandbox words', () => {
+    for (const output of ['touch: s1.txt: Operation not permitted', 'touch: a.txt: Read-only file system']) {
+      expect(command({ command: 'cat notes.txt', aggregated_output: output, exit_code: 0 })).toEqual([])
+    }
   })
 })
 
