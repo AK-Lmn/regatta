@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { chmodSync, closeSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { listDir, readFile, writeFile } from './files'
@@ -136,19 +136,47 @@ describe('writeFile', () => {
     expect((await readFile(root, 'src/added.ts')).content).toBe('export const a = 1\n')
   })
 
-  it('leaves the old file whole until the new one is complete', async () => {
+  it('keeps hard links and the inode when saving', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rg-files-links-'))
+    try {
+      const target = join(dir, 'target.txt')
+      const other = join(dir, 'other.txt')
+      writeFileSync(target, 'old')
+      linkSync(target, other)
+      const before = statSync(target)
+      await writeFile(dir, 'target.txt', 'new', dir)
+      const after = statSync(target)
+      expect(readFileSync(other, 'utf8')).toBe('new')
+      expect(after.ino).toBe(before.ino)
+      expect(after.nlink).toBe(2)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('saves a writable file in a folder where no file can be made', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rg-files-closed-folder-'))
+    try {
+      writeFileSync(join(dir, 'notes.txt'), 'old')
+      chmodSync(join(dir, 'notes.txt'), 0o644)
+      chmodSync(dir, 0o555)
+      await expect(writeFile(dir, 'notes.txt', 'new', dir)).resolves.toBe('saved')
+      expect(readFileSync(join(dir, 'notes.txt'), 'utf8')).toBe('new')
+    } finally {
+      chmodSync(dir, 0o755)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('writes the new text completely and leaves no temporary file', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'rg-files-save-'))
     const file = join(dir, 'notes.txt')
     writeFileSync(file, 'the old text')
-    const old = openSync(file, 'r')
     try {
       await writeFile(dir, 'notes.txt', 'new', dir)
-      // A full disk or a crash half way must not cost the text that was there.
-      expect(readFileSync(old, 'utf8')).toBe('the old text')
       expect(readFileSync(file, 'utf8')).toBe('new')
       expect(readdirSync(dir)).toEqual(['notes.txt'])
     } finally {
-      closeSync(old)
       rmSync(dir, { recursive: true, force: true })
     }
   })

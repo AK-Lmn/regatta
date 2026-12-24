@@ -2,9 +2,9 @@
 // Every path is relative to the workspace root and must stay inside it.
 
 import { isUtf8 } from 'node:buffer'
-import { constants, promises as fs } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { constants, promises as fs, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
-import { writeFileAtomic } from './atomic'
 import type { FileContent, FileEntry } from '../shared/types'
 
 /** Never listed: version control data, installed packages and Finder droppings. */
@@ -147,6 +147,49 @@ export async function readFile(root: string, path: string): Promise<FileContent>
   return { path: rel, root: from, content: bytes.toString('utf8'), size: stat.size, binary: false, tooLarge: false }
 }
 
+/** Writes in place, so the file keeps its inode, links, owner, permissions and extended attributes. */
+function writeFileInPlace(target: string, content: string): void {
+  const bytes = Buffer.from(content, 'utf8')
+  let old = Buffer.alloc(0)
+  let existed = true
+  try {
+    old = readFileSync(target)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    existed = false
+  }
+
+  // A full copy next to the target proves there is room before the file itself is touched.
+  const tmp = `${target}.tmp-${process.pid}-${randomUUID()}`
+  let proof = false
+  try {
+    writeFileSync(tmp, bytes)
+    proof = true
+  } catch (err) {
+    rmSync(tmp, { force: true })
+    const code = (err as NodeJS.ErrnoException).code
+    // A folder can refuse a new file while the file itself is still writable.
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') throw err
+  }
+
+  try {
+    writeFileSync(target, bytes)
+  } catch (writeErr) {
+    try {
+      if (existed) writeFileSync(target, old)
+      else rmSync(target, { force: true })
+    } catch (restoreErr) {
+      const first = writeErr instanceof Error ? writeErr.message : String(writeErr)
+      const second = restoreErr instanceof Error ? restoreErr.message : String(restoreErr)
+      const copy = proof ? ` The new text is still at ${tmp}.` : ''
+      throw new Error(`${first}; putting the old text back failed: ${second}.${copy}`)
+    }
+    if (proof) rmSync(tmp, { force: true })
+    throw writeErr
+  }
+  if (proof) rmSync(tmp, { force: true })
+}
+
 /**
  * Saves a text file. `openedIn` is the `root` the file was read from: after a switch to another
  * project the same relative path is a different file, so the save is refused. `opened` is the text the
@@ -167,7 +210,7 @@ export async function writeFile(
   if (opened !== undefined && (await changedSince(target, opened))) return 'changed'
   // The file is replaced, so one that is read only has to be asked about first.
   if ((await realOrNull(target)) !== null) await fs.access(target, constants.W_OK)
-  writeFileAtomic(target, content)
+  writeFileInPlace(target, content)
   return 'saved'
 }
 
