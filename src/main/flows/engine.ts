@@ -627,7 +627,8 @@ export class FlowEngine {
             stepRun.output = withSentence(stepRun.output, stuck)
             return this.endFailed(runtime)
           }
-          if (result.exitCode === 0) {
+          // A guard that stopped the agent said why on its last line; the work is half done whatever the exit code is.
+          if (result.exitCode === 0 && !result.refused) {
             stepRun.status = 'done'
           } else {
             stepRun.status = 'failed'
