@@ -355,10 +355,18 @@ describe('TaskStore create, edit, remove', () => {
 
     const droppedReview = pick(afterRestart, reviewGone.id)
     expect(droppedReview.status).toBe('stopped')
+    // Its work passed the checks and is still there, so the task says where.
+    expect(droppedReview.note).toBe(
+      `Regatta closed before this was merged. Its finished work is still on the branches that start with regatta/heat-${heatIdOf(reviewGone)}.`
+    )
 
     // Once the remaining review heat is gone too, the task no longer stays in review.
     live.length = 0
     expect(pick(restarted.store.list(), reviewKept.id).status).toBe('stopped')
+
+    // That note is Regatta's, not the person's: a new run does not hand it to the agent.
+    await restarted.store.run(reviewGone.id)
+    expect(restarted.heatCalls.at(-1)!.task).not.toContain('Regatta closed')
   })
 
   it('reads a broken file as no tasks rather than throwing, and skips a bad entry', () => {
