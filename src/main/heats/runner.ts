@@ -2,6 +2,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { AgentKind } from '../../shared/types'
+import { promptArg } from '../chat/args'
 import { supervise } from './procgroup'
 import type { GroupSupervisor } from './procgroup'
 
@@ -219,29 +220,29 @@ export function headlessArgs(agent: AgentKind, prompt: string, cwd: string, allo
   switch (agent) {
     case 'claude': {
       const permMode = allowCommands ? 'bypassPermissions' : 'acceptEdits'
-      return ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', permMode]
+      return ['-p', promptArg(prompt), '--output-format', 'stream-json', '--verbose', '--permission-mode', permMode]
     }
     case 'codex': {
       const args = ['exec', '--json', '-s', 'workspace-write']
       if (allowCommands) args.push('--approve-for-me')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'grok': {
       const args = ['--cwd', cwd]
       if (allowCommands) args.push('--always-approve')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'opencode': {
       const args = ['run', '--dir', cwd]
       if (allowCommands) args.push('--auto')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'gemini': {
       const approvalMode = allowCommands ? 'yolo' : 'auto_edit'
-      return ['-p', prompt, '--approval-mode', approvalMode]
+      return ['-p', promptArg(prompt), '--approval-mode', approvalMode]
     }
     case 'fake': {
       return ['--headless', prompt]

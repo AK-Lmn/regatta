@@ -14,6 +14,14 @@ import {
 } from './runner'
 
 describe('headlessArgs', () => {
+  it('never passes a prompt a CLI could read as an option', () => {
+    for (const agent of ['claude', 'codex', 'grok', 'opencode', 'gemini'] as const) {
+      const args = headlessArgs(agent, '- fix the login', '/tmp/work', false)
+      expect(args).not.toContain('- fix the login')
+      expect(args).toContain(' - fix the login')
+    }
+  })
+
   const cwd = '/workspace'
 
   describe('claude', () => {
