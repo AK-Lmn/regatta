@@ -102,15 +102,16 @@ async function searchRg(rg: string, root: string, query: SearchQuery, env: Recor
 
 async function searchGitGrep(root: string, query: SearchQuery, env: Record<string, string>): Promise<SearchResult> {
   const limit = query.limit ?? DEFAULT_LIMIT
-  const args = ['grep', '-n', '--column', '-I', '--untracked', '--exclude-standard']
-  if (!query.regex) args.push('-F')
+  // NUL after the path, line and column: names come as they are, and text that looks like a position stays text.
+  const args = ['grep', '-z', '-n', '--column', '--no-color', '-I', '--untracked', '--exclude-standard']
+  args.push(query.regex ? '-P' : '-F')
   if (!query.caseSensitive) args.push('-i')
   args.push('-e', query.text, '--', ':(exclude,glob)**/node_modules/**')
   const out = await runTool('git', args, root, withoutRepoRouting(env))
   const matches: SearchMatch[] = []
   for (const line of out.split('\n')) {
     if (!line) continue
-    const m = /^(.+):(\d+):(\d+):([\s\S]*)$/.exec(line)
+    const m = /^([^\0]+)\0(\d+)\0(\d+)\0([\s\S]*)$/.exec(line)
     if (!m) continue
     matches.push({
       path: posix(m[1] ?? ''),
@@ -212,7 +213,8 @@ export async function runSearch(root: string, query: SearchQuery, env: Record<st
     try {
       return await searchGitGrep(root, query, env)
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return searchNode(root, query)
+      // No git, or a git built without Perl patterns.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT' || /Perl-compatible/.test(String(err))) return searchNode(root, query)
       throw err
     }
   }
