@@ -67,6 +67,27 @@ describe('createWorktree', () => {
   }, 30000)
 })
 
+describe('createWorktree in a project below the top of its repository', () => {
+  it('says which folder of the worktree is the project', async () => {
+    const repo = makeRepo()
+    mkdirSync(join(repo, 'packages', 'app'), { recursive: true })
+    writeFileSync(join(repo, 'packages', 'app', 'index.js'), 'app\n')
+    sh(['add', '.'], repo)
+    sh([...IDENTITY, 'commit', '-m', 'add an app'], repo)
+    const info = await createWorktree(join(repo, 'packages', 'app'), 'below')
+    expect(info.cwd).toBe(join(info.path, 'packages', 'app'))
+    expect(readFileSync(join(info.cwd, 'index.js'), 'utf8')).toBe('app\n')
+  }, 30000)
+})
+
+describe('createWorktree when a hook of the project fails', () => {
+  it('says what went wrong, not what git was doing', async () => {
+    const repo = makeRepo()
+    writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\necho "error: no such tool" >&2\nexit 1\n', { mode: 0o755 })
+    await expect(createWorktree(repo, 'hooked')).rejects.toThrow('error: no such tool')
+  }, 30000)
+})
+
 describe('gitStatus', () => {
   const repo = makeRepo()
 

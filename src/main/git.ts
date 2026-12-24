@@ -26,7 +26,9 @@ function git(args: string[], cwd: string, extraEnv?: NodeJS.ProcessEnv): Promise
   return new Promise((done, fail) => {
     execFile('git', args, { cwd, env, timeout: TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
-        const detail = String(stderr).trim().split('\n').find((line) => line.trim().length > 0)
+        const lines = String(stderr).trim().split('\n').filter((line) => line.trim().length > 0)
+        // The line that says what is wrong, not the "Preparing worktree" git prints before it.
+        const detail = lines.find((line) => /^(fatal|error):/.test(line)) ?? lines.find((line) => !line.startsWith('Preparing worktree'))
         fail(new Error(detail || `git ${args[0]} failed`))
         return
       }
@@ -141,5 +143,9 @@ export async function createWorktree(root: string, name: string): Promise<Worktr
   const path = join(parent, slug)
   mkdirSync(parent, { recursive: true })
   await git(['worktree', 'add', '-b', branch, path, 'HEAD'], root)
-  return { path, branch }
+  const prefix = (await git(['rev-parse', '--show-prefix'], root)).replace(/\r?\n$/, '')
+  const cwd = join(path, prefix)
+  // A project folder git does not track yet is not in the new worktree.
+  mkdirSync(cwd, { recursive: true })
+  return { path, cwd: resolve(cwd), branch }
 }
