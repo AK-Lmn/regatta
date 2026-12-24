@@ -396,6 +396,14 @@ export class ChatEngine {
         turn.newBlock = true
         this.addMessage(conversation, 'tool', event.text)
         break
+      case 'error': {
+        // Codex can print the same error twice, as `error` and as `turn.failed`.
+        const last = conversation.messages.at(-1)
+        if (last?.role === 'system' && last.text === event.text) break
+        turn.newBlock = true
+        this.addMessage(conversation, 'system', event.text)
+        break
+      }
       case 'write-request':
         // Only a read turn has to ask. With write access the agent simply does it.
         if (turn.access === 'read') {

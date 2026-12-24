@@ -716,6 +716,22 @@ describe('a streaming reply', () => {
 })
 
 describe('a codex reply', () => {
+  it('shows a connection error once as a note, and goes on with the turn', async () => {
+    const stub = stubScript('codex-error', [
+      jsonLine({ type: 'error', message: 'stream disconnected' }),
+      jsonLine({ type: 'turn.failed', error: { message: 'stream disconnected' } }),
+      jsonLine({ type: 'item.completed', item: { type: 'agent_message', text: 'Back again.' } })
+    ])
+    const h = harness({ agents: [testAgent({ kind: 'codex', args: [stub] })] })
+    const conversation = h.engine.create({ agent: 'codex' })
+    await h.engine.send(conversation.id, 'hello')
+    await waitFor(() => h.engine.list()[0]?.status !== 'running')
+
+    const done = h.engine.list()[0]!
+    expect(messages(done, 'system').map((m) => m.text)).toEqual(['stream disconnected'])
+    expect(messages(done, 'assistant').map((m) => m.text)).toEqual(['Back again.'])
+  })
+
   it('keeps the thread, the message and the token count', async () => {
     const stub = stubScript('codex', [
       jsonLine({ type: 'thread.started', thread_id: 'th_1' }),

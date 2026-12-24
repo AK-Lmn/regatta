@@ -13,6 +13,8 @@ export type TurnEvent =
   | { kind: 'message'; text: string; block?: number }
   /** A short note about what the agent did, for example "Read src/app.ts". */
   | { kind: 'tool'; text: string }
+  /** Something went wrong outside the agent's words, for example a lost connection. */
+  | { kind: 'error'; text: string }
   /** The agent wants to change files but may not yet. */
   | { kind: 'write-request'; summary: string }
   /** Tokens used by the turn. */
@@ -133,6 +135,11 @@ function codexActivity(data: Record<string, unknown>): TurnEvent[] {
     return piece ? [{ kind: 'text', delta: piece }] : []
   }
 
+  const type = text(data['type']) ?? ''
+  if (type === 'error' || type === 'stream_error' || type === 'turn_failed' || type === 'turn.failed') {
+    const body = text(data['message']) ?? text(record(data['error'])?.['message']) ?? text(msg?.['message'])
+    return [{ kind: 'error', text: body ?? 'Codex reported an error.' }]
+  }
   const message = codexMessage(data, msg, item, msgType, itemType)
   return message ? [{ kind: 'message', text: message }] : []
 }
