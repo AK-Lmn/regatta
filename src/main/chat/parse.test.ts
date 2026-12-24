@@ -27,6 +27,32 @@ describe('claude stream-json', () => {
     }
   })
 
+  it('keeps the block index of a partial text event', () => {
+    const line = JSON.stringify({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', index: 3, delta: { type: 'text_delta', text: 'After.' } }
+    })
+    expect(parseClaudeLine(line)).toEqual([{ kind: 'text', delta: 'After.', block: 3 }])
+  })
+
+  it('keeps the places of text blocks in a whole message', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'Before.' },
+          { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'x' } },
+          { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+          { type: 'text', text: 'After.' }
+        ]
+      }
+    })
+    expect(parseClaudeLine(line)).toEqual([
+      { kind: 'message', text: 'Before.', block: 0 },
+      { kind: 'message', text: 'After.', block: 3 }
+    ])
+  })
+
   it('turns a tool use into a short note', () => {
     const line = JSON.stringify({
       type: 'assistant',

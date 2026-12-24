@@ -614,6 +614,51 @@ describe('a streaming reply', () => {
     expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['Let me look.\n\nFound:\n\n- one\n- two'])
   })
 
+  describe('with more than one text block', () => {
+    const delta = (index: number, text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'text_delta', text } } })
+    const first = delta(0, 'Before.')
+    const second = delta(3, 'After.')
+    const whole = jsonLine({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'Before.' },
+          { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'x' } },
+          { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+          { type: 'text', text: 'After.' }
+        ]
+      }
+    })
+    const wholeFirst = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'Before.' }] } })
+    const wholeSecond = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'After.' }] } })
+
+    async function replyWith(lines: string[]): Promise<string[]> {
+      const script = stubScript('claude-blocks', lines)
+      const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+      const conversation = h.engine.create({ agent: 'claude' })
+      await h.engine.send(conversation.id, 'look around')
+      return messages(byId(h, conversation.id), 'assistant').map((m) => m.text)
+    }
+
+    it.each([
+      ['streamed pieces and then the whole message', [first, second, whole]],
+      ['the whole message and then streamed pieces', [whole, first, second]],
+      ['the whole message between streamed pieces', [first, whole, second]],
+      ['the whole message twice', [whole, whole]],
+      ['only streamed pieces when the reply ends early', [first, second]],
+      ['only the whole message', [whole]],
+      ['one whole message for each block', [wholeFirst, wholeSecond]],
+      ['one whole message for each block twice', [wholeFirst, wholeSecond, wholeFirst, wholeSecond]],
+      ['separate whole messages before their pieces', [wholeFirst, wholeSecond, first, second]],
+      ['separate whole messages around their pieces', [wholeFirst, first, wholeSecond, second]],
+      ['separate whole messages after their pieces', [first, second, wholeFirst, wholeSecond]],
+      ['separate whole messages when the stream ends early', [wholeFirst, wholeSecond, first]]
+    ])('keeps every text once and in order with %s', async (_name, lines) => {
+      expect(await replyWith(lines)).toEqual(['Before.\n\nAfter.'])
+    })
+  })
+
   it('asks for write access when the agent leaves its plan', async () => {
     const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })
     const conversation = h.engine.create({ agent: 'claude' })

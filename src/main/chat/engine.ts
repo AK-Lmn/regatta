@@ -47,6 +47,12 @@ const REFUSED_REQUEST_ERROR = 'That request changed. Look at it again.'
 const STUCK_TURN_ERROR = 'Some programs the agent started could not be stopped. Check what is running.'
 const QUITTING_ERROR = 'Regatta is quitting, so no new turn was started.'
 
+/** One streamed text block. `position` is how much of its text the deltas have accounted for. */
+interface TextBlockState {
+  text: string
+  position: number
+}
+
 /** Everything one running turn needs. It goes away when the CLI exits. */
 interface Turn {
   child: ChildProcess
@@ -56,6 +62,8 @@ interface Turn {
   assistantId: string | null
   /** A message or a tool came last, so the next streamed piece starts a new paragraph. */
   newBlock: boolean
+  /** Claude text blocks by their content block index, or by arrival order when the index is unknown. */
+  textBlocks: Map<number, TextBlockState>
   request: string
   access: Access
   stderr: string[]
@@ -299,6 +307,7 @@ export class ChatEngine {
       stopped: false,
       assistantId: null,
       newBlock: false,
+      textBlocks: new Map(),
       request,
       access,
       stderr: [],
@@ -366,10 +375,13 @@ export class ChatEngine {
         if (!conversation.cliSessionId) conversation.cliSessionId = event.id
         break
       case 'text':
-        this.appendText(conversation, turn, event.delta, true)
+        if (typeof event.block === 'number') this.appendBlockDelta(conversation, turn, event.block, event.delta)
+        else this.appendText(conversation, turn, event.delta, true)
         break
       case 'message':
-        this.appendText(conversation, turn, event.text, false)
+        if (typeof event.block === 'number') this.applyBlockMessage(conversation, turn, event.block, event.text)
+        else if (conversation.agent === 'claude' || turn.textBlocks.size) this.applyBlockMessage(conversation, turn, null, event.text)
+        else this.appendText(conversation, turn, event.text, false)
         break
       case 'tool':
         turn.newBlock = true
@@ -414,6 +426,103 @@ export class ChatEngine {
     message.text = message.text.trimEnd()
     if (message.text.endsWith(body)) return
     message.text = message.text ? `${message.text}\n\n${body}` : body
+  }
+
+  /** A delta belongs to the numbered block, unless a whole block that arrived first already holds it. */
+  private deltaBlockKey(turn: Turn, index: number, delta: string): number {
+    if (turn.textBlocks.has(index)) return index
+    let bestKey: number | null = null
+    let bestScore = 0
+    for (const [key, block] of turn.textBlocks) {
+      const remaining = block.text.slice(block.position)
+      if (!remaining) continue
+      let score = 0
+      if (remaining.startsWith(delta)) score = 1000 + delta.length
+      else if (delta.startsWith(remaining)) score = 800 + remaining.length
+      else {
+        let same = 0
+        while (same < delta.length && same < remaining.length && delta[same] === remaining[same]) same += 1
+        score = same
+      }
+      if (score > bestScore) {
+        bestKey = key
+        bestScore = score
+      }
+    }
+    return bestKey ?? index
+  }
+
+  /** A whole block without a number belongs with the streamed text it matches, else after the known blocks. */
+  private messageBlockKey(turn: Turn, body: string): number {
+    let bestKey: number | null = null
+    let bestScore = 0
+    for (const [key, block] of turn.textBlocks) {
+      const streamed = block.text.slice(0, block.position)
+      let score = 0
+      if (body === block.text) score = 1000 + body.length
+      else if (streamed && body === streamed) score = 900 + streamed.length
+      else if (streamed && body.startsWith(streamed)) score = 800 + streamed.length
+      else if (streamed && streamed.startsWith(body)) score = 700 + body.length
+      else if (block.text && body.startsWith(block.text)) score = 600 + block.text.length
+      else if (block.text && block.text.startsWith(body)) score = 500 + body.length
+      if (score > bestScore) {
+        bestKey = key
+        bestScore = score
+      }
+    }
+    if (bestKey !== null) return bestKey
+    let next = 0
+    for (const key of turn.textBlocks.keys()) next = Math.max(next, key + 1)
+    return next
+  }
+
+  private blockAt(turn: Turn, key: number): TextBlockState {
+    let block = turn.textBlocks.get(key)
+    if (!block) {
+      block = { text: '', position: 0 }
+      turn.textBlocks.set(key, block)
+    }
+    return block
+  }
+
+  /** The next piece of one block. Text a whole message already showed is only marked as seen. */
+  private appendBlockDelta(conversation: Conversation, turn: Turn, index: number, delta: string): void {
+    const block = this.blockAt(turn, this.deltaBlockKey(turn, index, delta))
+    const ahead = block.text.slice(block.position)
+    let overlap = 0
+    while (overlap < delta.length && overlap < ahead.length && delta[overlap] === ahead[overlap]) overlap += 1
+    if (overlap < delta.length) {
+      const at = block.position + overlap
+      block.text = `${block.text.slice(0, at)}${delta.slice(overlap)}${block.text.slice(at)}`
+    }
+    block.position += delta.length
+    this.renderTextBlocks(conversation, turn)
+  }
+
+  /** A whole text block is a snapshot. It wins when it reaches at least as far as the stream did. */
+  private applyBlockMessage(conversation: Conversation, turn: Turn, index: number | null, body: string): void {
+    const key = index ?? this.messageBlockKey(turn, body)
+    const block = this.blockAt(turn, key)
+    if (body.length >= block.position) block.text = body
+    this.renderTextBlocks(conversation, turn)
+  }
+
+  /** Text blocks join with one empty line, in content order rather than event order. */
+  private renderTextBlocks(conversation: Conversation, turn: Turn): void {
+    let message = turn.assistantId ? conversation.messages.find((m) => m.id === turn.assistantId) : undefined
+    if (!message) {
+      message = this.addMessage(conversation, 'assistant', '')
+      turn.assistantId = message.id
+    }
+    const parts: string[] = []
+    const keys = [...turn.textBlocks.keys()].sort((a, b) => a - b)
+    for (const key of keys) {
+      let body = turn.textBlocks.get(key)?.text ?? ''
+      if (!parts.length) body = body.trimStart()
+      body = body.trimEnd()
+      if (body) parts.push(body)
+    }
+    message.text = parts.join('\n\n')
   }
 
   private addMessage(conversation: Conversation, role: ChatMessage['role'], body: string): ChatMessage {

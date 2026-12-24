@@ -8,9 +8,9 @@ export type TurnEvent =
   /** The CLI's own session id, so the next turn can continue the same conversation. */
   | { kind: 'session'; id: string }
   /** A piece of the assistant message as it streams in. */
-  | { kind: 'text'; delta: string }
+  | { kind: 'text'; delta: string; block?: number }
   /** A whole assistant message. */
-  | { kind: 'message'; text: string }
+  | { kind: 'message'; text: string; block?: number }
   /** A short note about what the agent did, for example "Read src/app.ts". */
   | { kind: 'tool'; text: string }
   /** The agent wants to change files but may not yet. */
@@ -41,18 +41,21 @@ export function parseClaudeLine(line: string): TurnEvent[] {
     const delta = record(event?.['delta'])
     if (text(event?.['type']) === 'content_block_delta' && text(delta?.['type']) === 'text_delta') {
       const piece = rawText(delta?.['text'])
-      if (piece) events.push({ kind: 'text', delta: piece })
+      const index = event?.['index']
+      const block = typeof index === 'number' && Number.isFinite(index) ? { block: index } : {}
+      if (piece) events.push({ kind: 'text', delta: piece, ...block })
     }
     return events
   }
 
   if (type === 'assistant') {
-    const content = record(data['message'])?.['content']
-    for (const block of blocks(content)) {
+    const content = blocks(record(data['message'])?.['content'])
+    for (const [index, block] of content.entries()) {
       const kind = text(block['type'])
       if (kind === 'text') {
         const body = text(block['text'])
-        if (body) events.push({ kind: 'message', text: body })
+        const place = content.length > 1 ? { block: index } : {}
+        if (body) events.push({ kind: 'message', text: body, ...place })
         continue
       }
       if (kind === 'tool_use') {
