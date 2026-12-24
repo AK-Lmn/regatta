@@ -152,6 +152,19 @@ describe('a scheduled resume and the message on the screen', () => {
     expect(pane.written).toEqual([])
   })
 
+  it('hands the whole of a long request to the other agent, not its first 200 characters', async () => {
+    const { id, relay, print, type } = await setup()
+    const request = `Fix the login page. ${'Keep the old form working. '.repeat(20)}Do not touch the database.`
+    type(request)
+    type('\r')
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    const moved = relay.continueIn(id, 'gemini')
+    await vi.waitFor(() => expect(ptys).toHaveLength(2))
+    await vi.advanceTimersByTimeAsync(5_000)
+    await moved
+    expect(ptys[1]!.written.join('')).toContain(`What the user asked last:\n${request}\n`)
+  })
+
   it('takes a second limit for a new one', async () => {
     const { id, relay, limit, print } = await setup()
     await print('Usage limit reached. Try again in 1h.\r\n')

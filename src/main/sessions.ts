@@ -12,6 +12,10 @@ import { StatusTracker } from './status/tracker'
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
 const SCREEN_MS = 120
+/** The most of the last prompt that is kept, for the brief an agent gets when it takes the work over. */
+const MAX_PROMPT = 16 * 1024
+/** The most of a prompt that names a checkpoint step. */
+const STEP_LABEL = 200
 /** Input waits this long at most for the opening checkpoint, so a stuck git cannot swallow a keypress. */
 const STEP_START_CEILING_MS = 30_000
 /** The hook answer must come before the agent's own 30 second wait for it ends. */
@@ -351,7 +355,7 @@ export class SessionManager {
     // A step that is already opening is not opened twice, but callers can still wait for its baseline.
     if (session.stepOpen) return session.opening ?? Promise.resolve()
     session.stepOpen = true
-    const name = label || session.lastPrompt || `Turn at ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+    const name = label || session.lastPrompt.slice(0, STEP_LABEL) || `Turn at ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
     const opening = Promise.resolve()
       .then(() => steps.start(info.id, info.agent, info.cwd, name))
       .catch(() => undefined)
@@ -460,7 +464,7 @@ export class SessionManager {
     let submitted = ''
     for (const ch of data) {
       if (ch === '\r' || ch === '\n') {
-        if (s.typed.trim()) s.lastPrompt = submitted = s.typed.trim().slice(0, 200)
+        if (s.typed.trim()) s.lastPrompt = submitted = s.typed.trim().slice(0, MAX_PROMPT)
         s.typed = ''
       } else if (ch === '\x7f' || ch === '\b') s.typed = s.typed.slice(0, -1)
       else if (ch >= ' ') s.typed += ch
@@ -560,7 +564,7 @@ export class SessionManager {
     }
     if (event === 'UserPromptSubmit' && typeof payload === 'object' && payload !== null) {
       const prompt = (payload as Record<string, unknown>)['prompt']
-      if (typeof prompt === 'string' && prompt.trim()) s.lastPrompt = prompt.trim().slice(0, 200)
+      if (typeof prompt === 'string' && prompt.trim()) s.lastPrompt = prompt.trim().slice(0, MAX_PROMPT)
     }
     // The first hook proves the hooks work; from then on they, not status changes, mark the steps.
     if (s.hookCapable) s.hookSeen = true
@@ -570,7 +574,7 @@ export class SessionManager {
       // Answer only once the baseline exists, whether this hook opened the step or an Enter already did.
       const wasOpen = s.stepOpen
       const ready = this.startWithCeiling(s, Math.min(this.deps.stepCeilingMs ?? STEP_START_CEILING_MS, HOOK_START_CEILING_MS))
-      if (wasOpen && s.lastPrompt) this.deps.steps.relabel?.(s.info.id, s.lastPrompt)
+      if (wasOpen && s.lastPrompt) this.deps.steps.relabel?.(s.info.id, s.lastPrompt.slice(0, STEP_LABEL))
       return ready
     } else if (event === 'Stop' || event === 'SessionEnd') return this.endStep(s)
   }
