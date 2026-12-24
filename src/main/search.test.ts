@@ -152,6 +152,15 @@ describe('runSearch: git grep', () => {
       expect(result.matches.map((m) => m.line)).toEqual([1, 2])
     })
 
+    it('keeps a line break in a file name as part of the name', async () => {
+      const root = makeRoot()
+      execFileSync('git', ['init', '-q'], { cwd: root })
+      writeFileSync(join(root, 'line\nbreak.txt'), 'needle\n')
+      const result = await runSearch(root, { text: 'needle' }, gitOnlyEnv())
+      expect(result.engine).toBe('git-grep')
+      expect(result.matches).toEqual([{ path: 'line\nbreak.txt', line: 1, column: 1, text: 'needle' }])
+    })
+
     it('finds untracked files but skips ignored files and node_modules', async () => {
       const root = makeRoot()
       execFileSync('git', ['init', '-q'], { cwd: root })

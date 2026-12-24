@@ -108,19 +108,35 @@ async function searchGitGrep(root: string, query: SearchQuery, env: Record<strin
   if (!query.caseSensitive) args.push('-i')
   args.push('-e', query.text, '--', ':(exclude,glob)**/node_modules/**')
   const out = await runTool('git', args, root, withoutRepoRouting(env))
-  const matches: SearchMatch[] = []
-  for (const line of out.split('\n')) {
-    if (!line) continue
-    const m = /^([^\0]+)\0(\d+)\0(\d+)\0([\s\S]*)$/.exec(line)
-    if (!m) continue
-    matches.push({
-      path: posix(m[1] ?? ''),
-      line: Number(m[2]),
-      column: Number(m[3]),
-      text: (m[4] ?? '').slice(0, MAX_COLUMNS)
-    })
-  }
+  const matches = parseGitGrepOutput(out)
   return { matches: matches.slice(0, limit), truncated: matches.length > limit, engine: 'git-grep' }
+}
+
+/**
+ * Reads git grep's fields in order. The path ends at NUL, so even a newline inside it is only text.
+ * A match is one line of the file, so the newline after its text is the end of the record.
+ */
+function parseGitGrepOutput(out: string): SearchMatch[] {
+  const matches: SearchMatch[] = []
+  let at = 0
+  while (at < out.length) {
+    const pathEnd = out.indexOf('\0', at)
+    if (pathEnd < 0) break
+    const lineEnd = out.indexOf('\0', pathEnd + 1)
+    if (lineEnd < 0) break
+    const columnEnd = out.indexOf('\0', lineEnd + 1)
+    if (columnEnd < 0) break
+    const textEnd = out.indexOf('\n', columnEnd + 1)
+    const end = textEnd < 0 ? out.length : textEnd
+    matches.push({
+      path: posix(out.slice(at, pathEnd)),
+      line: Number(out.slice(pathEnd + 1, lineEnd)),
+      column: Number(out.slice(lineEnd + 1, columnEnd)),
+      text: out.slice(columnEnd + 1, end).slice(0, MAX_COLUMNS)
+    })
+    at = end + 1
+  }
+  return matches
 }
 
 /** Column of the first match of query in line, or null when the line does not match. */
