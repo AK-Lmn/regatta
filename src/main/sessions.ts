@@ -8,7 +8,7 @@ import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, 
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { StatusTracker } from './status/tracker'
-import { typedText, type HeldKey } from './typed-text'
+import { isTerminalReport, typedText, type HeldKey } from './typed-text'
 
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
@@ -481,8 +481,9 @@ export class SessionManager {
   write(id: string, data: string, fromUser = true, control?: WriteControl): void {
     const s = this.sessions.get(id)
     if (!s?.pty) return
-    // Once accepted this is the person's input, whether it can be delivered now or has to wait.
-    if (fromUser) this.onUserInput?.(id)
+    // Once accepted this is the person's input, whether it can be delivered now or has to wait. A click into
+    // the pane or a change of window is not: the terminal reports those by itself.
+    if (fromUser && !isTerminalReport(data)) this.onUserInput?.(id)
     // Ctrl-C passes straight through and cancels a submit that is still waiting for its checkpoint.
     const interrupt = data.includes('\x03')
     if (interrupt) this.cancelQueued(s)

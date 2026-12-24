@@ -43,3 +43,15 @@ export function typedText(held: HeldKey, data: string, now: number): string {
   }
   return out
 }
+
+/**
+ * What a terminal answers or reports by itself: focus, mouse, the cursor's place, its type, its modes and colors.
+ * It arrives like typed keys, for example when the person only clicks the pane or comes back to the window.
+ */
+const REPORT =
+  /^(?:\x1b\[(?:[IO]|<[\d;]{1,32}[Mm]|M[^]{3}|\d{1,5};\d{1,5};\d{1,5}M|\??\d{1,5};\d{1,5}(?:;\d{1,5})?R|[?>=][\d;]{0,64}c|0n|\??[\d;]{1,32}\$y|[468];\d{1,6};\d{1,6}t)|\x1b\][\d;]{1,16};rgba?:[\da-fA-F/]{1,32}(?:\x07|\x1b\\)|\x1bP[^\x1b]{0,256}\x1b\\)+$/
+
+/** True when nobody typed this. Arrow keys, Escape and pasted text count as typed. */
+export function isTerminalReport(data: string): boolean {
+  return data.length <= 4096 && REPORT.test(data)
+}

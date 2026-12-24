@@ -238,6 +238,18 @@ describe('one planned continue per limit', () => {
     expect(pane.written).toEqual(['continue', 'x'])
   })
 
+  it('keeps waiting when the person only clicks the pane or comes back to the window', async () => {
+    const { id, relay, limit, print, pane, type } = await setup()
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    const wait = limit()!.resetsAt! + 30_000 - Date.now()
+    const reports = ['\x1b[O', '\x1b[I', '\x1b[<0;10;20M', '\x1b[<0;10;20m']
+    for (const report of reports) type(report)
+    expect(limit()?.resumeScheduled).toBe(true)
+    await vi.advanceTimersByTimeAsync(wait + 200)
+    expect(pane.written).toEqual([...reports, 'continue', '\r'])
+  })
+
   it('drops every queued part of the plan after user input cancels it', async () => {
     let releaseStep!: () => void
     const stepReady = new Promise<void>((resolve) => {
