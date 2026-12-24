@@ -122,8 +122,9 @@ export function detectLimit(screen: string, now: number): LimitInfo | null {
     const line = tail[i]!
     if (!isLimitLine(line)) continue
     const text = line.trim()
-    // A reset time sometimes sits on the line under the message.
-    const resetsAt = parseResetsAt(text, now) ?? parseResetsAt(tail.join('\n'), now)
+    // A reset time sometimes sits on the line under the message. Other lines have times of their own, such as
+    // how long the turn took.
+    const resetsAt = parseResetsAt(text, now) ?? parseResetsAt(tail[i + 1] ?? '', now)
     return { text, resetsAt, resumeScheduled: false }
   }
   return null

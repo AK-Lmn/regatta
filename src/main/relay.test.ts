@@ -139,6 +139,12 @@ describe('detectLimit: reset times', () => {
 })
 
 describe('formatResetTime', () => {
+  it('does not take the length of a turn or of a command for the wait', () => {
+    const weekly = "You've hit your weekly limit. Resets Oct 20, 5pm"
+    expect(detectLimit(`${weekly}\n\nBaked for 12m 3s\n\n>`, NOW)?.resetsAt).toBeNull()
+    expect(detectLimit(`Ran the tests in 3m\n${weekly}\n>`, NOW)?.resetsAt).toBeNull()
+  })
+
   it('writes a wall clock time', () => {
     expect(formatResetTime(new Date(2026, 9, 14, 18, 30).getTime())).toContain('6:30')
     expect(formatResetTime(new Date(2026, 9, 14, 0, 5).getTime())).toContain('12:05')
