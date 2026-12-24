@@ -222,6 +222,21 @@ describe('import', () => {
     expect(after[0]!.instructions).toBe('Body of alpha.')
   })
 
+  it('allows an imported long description to stay the same or shrink, but not grow', async () => {
+    const { store, home } = setup()
+    const description = 'x'.repeat(200)
+    const file = writeSkillFile(home, 'review', '---\nname: review\ndescription: ' + description + '\n---\nBody.\n')
+    const skill = (await store.import(file))[0]!
+    const edited = store.save({ ...skill, instructions: 'New instructions.' })[0]!
+    expect(edited.instructions).toBe('New instructions.')
+    expect(edited.description).toBe(description)
+    const shorter = store.save({ ...edited, description: description.slice(0, 160) })[0]!
+    expect(shorter.description).toHaveLength(160)
+    expect(() => store.save({ ...shorter, description })).toThrow(/160 characters/)
+    store.save({ ...shorter, description: 'Short.' })
+    expect(() => store.save({ ...shorter, description: 'x'.repeat(141) })).toThrow(/140 characters/)
+  })
+
   it('imports folded and literal multiline descriptions without keeping the indicator', async () => {
     const { store, home } = setup()
     const foldedFile = writeSkillFile(

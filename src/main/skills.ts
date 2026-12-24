@@ -45,11 +45,12 @@ export class SkillStore {
     const instructions = skill.instructions.trim()
     if (!name) throw new Error('Name is required.')
     if (name.length > 60) throw new Error('Name must be 60 characters or fewer.')
-    if (description.length > 140) throw new Error('Description must be 140 characters or fewer.')
+    const existing = skill.id ? this.skills.find((s) => s.id === skill.id) : undefined
+    const limit = existing?.source === 'claude' ? Math.max(140, existing.description.length) : 140
+    if (description.length > limit) throw new Error(`Description must be ${limit} characters or fewer.`)
     if (!instructions) throw new Error('Instructions are required.')
     if (instructions.length > 20_000) throw new Error('Instructions must be 20,000 characters or fewer.')
 
-    const existing = skill.id ? this.skills.find((s) => s.id === skill.id) : undefined
     if (skill.id && !existing) throw new Error('That skill no longer exists.')
     const clash = (candidate: string): boolean =>
       this.skills.some((s) => s.id !== skill.id && s.name.toLowerCase() === candidate.toLowerCase())
