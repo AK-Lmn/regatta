@@ -383,6 +383,27 @@ describe('BudgetGuard', () => {
     expect((await guard.states())[0]?.level).toBe('over')
   })
 
+  it('does not hold what was used yesterday against a run that goes on after midnight', async () => {
+    let clock = new Date(2026, 5, 15, 23, 50).getTime()
+    const { guard } = makeGuard({
+      now: () => clock,
+      usage: async () => ({
+        ...emptySummary({ agents: [{ agent: 'claude', runs: 1, tokensToday: 900, tokensMonth: 900, daily: [], reported: true }] }),
+        checkedAt: clock
+      })
+    })
+    guard.set('claude', 1000)
+    const { run, runs } = drivenRuns()
+    const handle = guard.wrap(run)(makeOpts('claude'))
+    await vi.waitFor(() => expect(runs).toHaveLength(1))
+    clock += 20 * 60_000
+    runs[0]!.opts.onTokens(200)
+    expect(runs[0]!.stopped).toBe(false)
+    runs[0]!.opts.onTokens(1100)
+    expect(runs[0]!.stopped).toBe(true)
+    await handle.done
+  })
+
   it('stops a run when the same failing command fails the same way 3 times in a row, ignoring durations', async () => {
     const { guard } = makeGuard()
     const base25 = Array.from({ length: 25 }, (_, i) => `failure line ${i + 1}`).join('\n')

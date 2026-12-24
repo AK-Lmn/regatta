@@ -206,7 +206,9 @@ export class BudgetGuard {
   }
 
   private usedToday(agent: AgentKind, summary: UsageSummary): number {
-    const fromUsage = summary.agents.find((a) => a.agent === agent)?.tokensToday ?? 0
+    // "Today" in a summary is the day it was read on: a run that goes on after midnight starts from nothing.
+    const today = dayKey(summary.checkedAt) === dayKey(this.now())
+    const fromUsage = today ? (summary.agents.find((a) => a.agent === agent)?.tokensToday ?? 0) : 0
     return fromUsage + this.ledgerToday(agent) + this.runningNow(agent)
   }
 
