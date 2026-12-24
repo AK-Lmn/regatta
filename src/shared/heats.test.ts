@@ -43,10 +43,11 @@ describe('test file rules', () => {
     const test = "it('a', () => { expect(1).toBe(1) })\n"
     expect(countTests(`if (x) /[/*]/.exec(y)\n${test}`, 'a.test.ts')).toEqual({ cases: 1, assertions: 1 })
     expect(countTests('x = """\ndef test_a():\n    assert 1\n', 'test_a.py')).toEqual({ cases: 1, assertions: 1 })
-    const odd = `'"\\`.repeat(300_000)
     const start = Date.now()
-    countTests(odd, 'a.test.ts')
-    countTests(odd, 'test_a.py')
+    for (const odd of [`'"\\`, `'''\n\\`, `"""\n\\`]) {
+      countTests(odd.repeat(200_000), 'a.test.ts')
+      countTests(odd.repeat(200_000), 'test_a.py')
+    }
     expect(Date.now() - start).toBeLessThan(5_000)
   })
 })
