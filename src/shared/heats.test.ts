@@ -38,7 +38,16 @@ describe('test file rules', () => {
     for (const line of ['const r = /`/', 'const r = /[/*]/', `s.replace(/["'\`]/g, '')`, 'const half = a / b / c']) {
       expect(countTests(`${line}\n${test}${test}`, 'a.test.ts'), line).toEqual({ cases: 2, assertions: 2 })
     }
-    expect(countTests(`/* open ${test}`, 'a.test.ts')).toEqual({ cases: 0, assertions: 0 })
+  })
+  it('counts what follows a string or comment that never ends, and stays fast on one', () => {
+    const test = "it('a', () => { expect(1).toBe(1) })\n"
+    expect(countTests(`if (x) /[/*]/.exec(y)\n${test}`, 'a.test.ts')).toEqual({ cases: 1, assertions: 1 })
+    expect(countTests('x = """\ndef test_a():\n    assert 1\n', 'test_a.py')).toEqual({ cases: 1, assertions: 1 })
+    const odd = `'"\\`.repeat(300_000)
+    const start = Date.now()
+    countTests(odd, 'a.test.ts')
+    countTests(odd, 'test_a.py')
+    expect(Date.now() - start).toBeLessThan(5_000)
   })
 })
 
