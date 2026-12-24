@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { listDir, readFile, writeFile } from './files'
@@ -121,6 +121,35 @@ describe('writeFile', () => {
 
     await writeFile(root, 'src/added.ts', 'export const a = 1\n', root)
     expect((await readFile(root, 'src/added.ts')).content).toBe('export const a = 1\n')
+  })
+
+  it('leaves the old file whole until the new one is complete', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rg-files-save-'))
+    const file = join(dir, 'notes.txt')
+    writeFileSync(file, 'the old text')
+    const old = openSync(file, 'r')
+    try {
+      await writeFile(dir, 'notes.txt', 'new', dir)
+      // A full disk or a crash half way must not cost the text that was there.
+      expect(readFileSync(old, 'utf8')).toBe('the old text')
+      expect(readFileSync(file, 'utf8')).toBe('new')
+      expect(readdirSync(dir)).toEqual(['notes.txt'])
+    } finally {
+      closeSync(old)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not replace a file that is read only', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rg-files-readonly-'))
+    try {
+      writeFileSync(join(dir, 'locked.txt'), 'keep')
+      chmodSync(join(dir, 'locked.txt'), 0o444)
+      await expect(writeFile(dir, 'locked.txt', 'new', dir)).rejects.toThrow(/EACCES/)
+      expect(readFileSync(join(dir, 'locked.txt'), 'utf8')).toBe('keep')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('refuses to save a file that was opened in another project', async () => {

@@ -2,8 +2,9 @@
 // Every path is relative to the workspace root and must stay inside it.
 
 import { isUtf8 } from 'node:buffer'
-import { promises as fs } from 'node:fs'
+import { constants, promises as fs } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
+import { writeFileAtomic } from './atomic'
 import type { FileContent, FileEntry } from '../shared/types'
 
 /** Never listed: version control data, installed packages and Finder droppings. */
@@ -159,7 +160,9 @@ export async function writeFile(
   }
   const target = await resolveForWrite(root, path)
   if (opened !== undefined && (await changedSince(target, opened))) return 'changed'
-  await fs.writeFile(target, content, 'utf8')
+  // The file is replaced, so one that is read only has to be asked about first.
+  if ((await realOrNull(target)) !== null) await fs.access(target, constants.W_OK)
+  writeFileAtomic(target, content)
   return 'saved'
 }
 
