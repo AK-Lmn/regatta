@@ -175,3 +175,13 @@ describe('teammateInstructions', () => {
     )
   })
 })
+
+describe('a request that starts with a dash', () => {
+  it('is never a word the CLI could read as an option', () => {
+    for (const agent of ['claude', 'codex'] as const) {
+      const args = chatArgs(agent, { text: '- fix the login', access: 'read' })
+      expect(args).not.toContain('- fix the login')
+      expect(args).toContain(' - fix the login')
+    }
+  })
+})

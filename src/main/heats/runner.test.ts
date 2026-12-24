@@ -14,6 +14,14 @@ import {
 } from './runner'
 
 describe('headlessArgs', () => {
+  it('never passes a prompt a CLI could read as an option', () => {
+    for (const agent of ['claude', 'codex', 'grok', 'opencode', 'gemini'] as const) {
+      const args = headlessArgs(agent, '- fix the login', '/tmp/work', false)
+      expect(args).not.toContain('- fix the login')
+      expect(args).toContain(' - fix the login')
+    }
+  })
+
   const cwd = '/workspace'
 
   describe('claude', () => {
@@ -264,13 +272,13 @@ describe('parseClaudeStreamJson', () => {
     expect(res.commands?.[0]?.output.endsWith('TAIL')).toBe(true)
   })
 
-  it('extracts tokens from result', () => {
+  it('extracts tokens from result without counting cache reads', () => {
     const line = JSON.stringify({
       type: 'result',
       usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 }
     })
     const result = parseClaudeStreamJson(line)
-    expect(result.tokens).toBe(165)
+    expect(result.tokens).toBe(155)
   })
 
   it('handles missing optional token fields', () => {
@@ -452,6 +460,23 @@ describe('runAgent with fake agent', () => {
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true })
+  })
+
+  it('keeps a letter whole when its bytes arrive in two pieces', async () => {
+    const activities: string[] = []
+    const { done } = runAgent({
+      agent: 'fake',
+      command: '/bin/sh',
+      baseArgs: ['-c', "printf 'caf\\303'; sleep 0.2; printf '\\251\\n'"],
+      prompt: '',
+      cwd: tempDir,
+      env: {},
+      allowCommands: false,
+      onActivity: (a) => activities.push(a),
+      onTokens: () => {}
+    })
+    await done
+    expect(activities).toEqual(['caf\u00e9'])
   })
 
   it('runs good scenario and reports activity, tokens, and exit 0', async () => {

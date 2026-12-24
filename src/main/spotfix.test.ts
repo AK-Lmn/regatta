@@ -383,6 +383,25 @@ describe('SpotFixEngine rounds', () => {
     expect(readFileSync(join(project, 'b.txt'), 'utf8')).toBe('b created by agent\n')
   }, 30_000)
 
+  it('says so when the agent did not finish, with the reason a guard gave', async () => {
+    const ended = async (result: Partial<RunResult>): Promise<string | undefined> => {
+      const { engine } = makeHarness({
+        run: (opts) => {
+          writeFileSync(join(opts.cwd, 'a.txt'), 'half of the change\n')
+          return {
+            done: Promise.resolve({ exitCode: null, durationMs: 1, tokens: null, stopped: false, ...result }),
+            stop: () => undefined
+          }
+        }
+      })
+      const started = await engine.start(request())
+      return (await settle(engine, started.id)).rounds[0]!.error
+    }
+    expect(await ended({})).toBe('Test Agent ended before it was finished.')
+    const budget = 'Stopped: fake passed its daily budget (20 of 10 tokens).'
+    expect(await ended({ stopped: true, refused: budget })).toBe(budget)
+  }, 30_000)
+
   // Finding 1: checks never run on their own; the user starts them from the card.
   it('does not run the project checks after a round', async () => {
     const { engine, counters } = makeHarness({

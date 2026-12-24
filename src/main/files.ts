@@ -2,7 +2,8 @@
 // Every path is relative to the workspace root and must stay inside it.
 
 import { isUtf8 } from 'node:buffer'
-import { promises as fs } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { constants, promises as fs, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import type { FileContent, FileEntry } from '../shared/types'
 
@@ -66,6 +67,26 @@ async function resolveInside(root: string, rel: string): Promise<string> {
   return real
 }
 
+/** Where a link to a missing file would make it, or null when that place cannot be shown to stay inside. */
+async function brokenLinkTarget(base: string, first: string, firstLink: string): Promise<string | null> {
+  let candidate = resolve(dirname(first), firstLink)
+  const seen = new Set([first])
+  for (let steps = 0; steps < 40; steps += 1) {
+    if (!inside(base, candidate)) return null
+    const parent = await realOrNull(dirname(candidate))
+    if (!parent || !inside(base, parent)) return null
+    const realCandidate = join(parent, basename(candidate))
+    if (seen.has(realCandidate)) return null
+    seen.add(realCandidate)
+    const existing = await realOrNull(realCandidate)
+    if (existing !== null) return inside(base, existing) ? existing : null
+    const link = await fs.readlink(realCandidate).catch(() => null)
+    if (link === null) return realCandidate
+    candidate = resolve(dirname(realCandidate), link)
+  }
+  return null
+}
+
 /**
  * Resolves a relative path for writing. The file itself may be new, but its folder has to exist,
  * and an existing symlink is only followed while it stays inside the project.
@@ -80,7 +101,16 @@ async function resolveForWrite(root: string, rel: string): Promise<string> {
   const parent = await fs.realpath(dirname(target))
   if (!inside(base, parent)) throw outsideProject()
   const existing = await realOrNull(target)
-  if (existing === null) return join(parent, basename(target))
+  if (existing === null) {
+    // Writing to a link whose target is missing makes that target. It is allowed only inside the project.
+    const link = await fs.readlink(target).catch(() => null)
+    if (link !== null) {
+      const linked = await brokenLinkTarget(base, target, link)
+      if (linked) return linked
+      throw new Error('That file is a link to a file that does not exist')
+    }
+    return join(parent, basename(target))
+  }
   if (!inside(base, existing)) throw outsideProject()
   return existing
 }
@@ -141,6 +171,49 @@ export async function readFile(root: string, path: string): Promise<FileContent>
   return { path: rel, root: from, content: bytes.toString('utf8'), size: stat.size, binary: false, tooLarge: false }
 }
 
+/** Writes in place, so the file keeps its inode, links, owner, permissions and extended attributes. */
+function writeFileInPlace(target: string, content: string): void {
+  const bytes = Buffer.from(content, 'utf8')
+  let old = Buffer.alloc(0)
+  let existed = true
+  try {
+    old = readFileSync(target)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    existed = false
+  }
+
+  // A full copy next to the target proves there is room before the file itself is touched.
+  const tmp = `${target}.tmp-${process.pid}-${randomUUID()}`
+  let proof = false
+  try {
+    writeFileSync(tmp, bytes)
+    proof = true
+  } catch (err) {
+    rmSync(tmp, { force: true })
+    const code = (err as NodeJS.ErrnoException).code
+    // A folder can refuse a new file while the file itself is still writable.
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') throw err
+  }
+
+  try {
+    writeFileSync(target, bytes)
+  } catch (writeErr) {
+    try {
+      if (existed) writeFileSync(target, old)
+      else rmSync(target, { force: true })
+    } catch (restoreErr) {
+      const first = writeErr instanceof Error ? writeErr.message : String(writeErr)
+      const second = restoreErr instanceof Error ? restoreErr.message : String(restoreErr)
+      const copy = proof ? ` The new text is still at ${tmp}.` : ''
+      throw new Error(`${first}; putting the old text back failed: ${second}.${copy}`)
+    }
+    if (proof) rmSync(tmp, { force: true })
+    throw writeErr
+  }
+  if (proof) rmSync(tmp, { force: true })
+}
+
 /**
  * Saves a text file. `openedIn` is the `root` the file was read from: after a switch to another
  * project the same relative path is a different file, so the save is refused. `opened` is the text the
@@ -159,7 +232,9 @@ export async function writeFile(
   }
   const target = await resolveForWrite(root, path)
   if (opened !== undefined && (await changedSince(target, opened))) return 'changed'
-  await fs.writeFile(target, content, 'utf8')
+  // The file is replaced, so one that is read only has to be asked about first.
+  if ((await realOrNull(target)) !== null) await fs.access(target, constants.W_OK)
+  writeFileInPlace(target, content)
   return 'saved'
 }
 

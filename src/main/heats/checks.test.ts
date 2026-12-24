@@ -148,6 +148,11 @@ describe('runCheck', () => {
     expect(passing.durationMs).toBeGreaterThanOrEqual(0)
   })
 
+  it('keeps a letter whole when its bytes arrive in two pieces', async () => {
+    const result = await runShell("printf 'caf\\303'; sleep 0.2; printf '\\251'", { cwd: tmpdir(), env: { PATH: process.env['PATH'] ?? '' } })
+    expect(result.output).toBe('caf\u00e9')
+  })
+
   it('runs in the folder it is given with the environment it is given', async () => {
     const dir = temp()
     write(dir, 'marker.txt', 'here\n')

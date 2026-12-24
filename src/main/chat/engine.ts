@@ -47,6 +47,12 @@ const REFUSED_REQUEST_ERROR = 'That request changed. Look at it again.'
 const STUCK_TURN_ERROR = 'Some programs the agent started could not be stopped. Check what is running.'
 const QUITTING_ERROR = 'Regatta is quitting, so no new turn was started.'
 
+/** One streamed text block. `position` is how much of its text the deltas have accounted for. */
+interface TextBlockState {
+  text: string
+  position: number
+}
+
 /** Everything one running turn needs. It goes away when the CLI exits. */
 interface Turn {
   child: ChildProcess
@@ -54,6 +60,12 @@ interface Turn {
   stopped: boolean
   /** The assistant message this turn streams into. */
   assistantId: string | null
+  /** A message or a tool came last, so the next streamed piece starts a new paragraph. */
+  newBlock: boolean
+  /** Claude text blocks by their content block index, or by arrival order when the index is unknown. */
+  textBlocks: Map<number, TextBlockState>
+  /** The block an unnumbered stream piece is still writing, or null after a whole block. */
+  openBlock: number | null
   request: string
   access: Access
   stderr: string[]
@@ -296,6 +308,9 @@ export class ChatEngine {
       group,
       stopped: false,
       assistantId: null,
+      newBlock: false,
+      textBlocks: new Map(),
+      openBlock: null,
       request,
       access,
       stderr: [],
@@ -324,14 +339,17 @@ export class ChatEngine {
         resolveTurn()
       }
 
-      child.stdout?.on('data', (chunk: Buffer) => {
-        const parts = (outBuffer + chunk.toString('utf8')).split('\n')
+      // Decoded by the stream, which keeps a letter whole when its bytes arrive in two chunks.
+      child.stdout?.setEncoding('utf8')
+      child.stderr?.setEncoding('utf8')
+      child.stdout?.on('data', (chunk: string) => {
+        const parts = (outBuffer + chunk).split('\n')
         outBuffer = parts.pop() ?? ''
         for (const part of parts) this.handleLine(turn, conversation, part.replace(/\r$/, ''))
       })
       // Standard error is only kept for the message the conversation ends with.
-      child.stderr?.on('data', (chunk: Buffer) => {
-        const parts = (errBuffer + chunk.toString('utf8')).split('\n')
+      child.stderr?.on('data', (chunk: string) => {
+        const parts = (errBuffer + chunk).split('\n')
         errBuffer = parts.pop() ?? ''
         for (const part of parts) turn.stderr.push(part.replace(/\r$/, ''))
         if (turn.stderr.length > 5) turn.stderr = turn.stderr.slice(-5)
@@ -360,12 +378,22 @@ export class ChatEngine {
         if (!conversation.cliSessionId) conversation.cliSessionId = event.id
         break
       case 'text':
-        this.appendText(conversation, turn, event.delta, true)
+        if (typeof event.block === 'number') {
+          turn.openBlock = null
+          this.appendBlockDelta(conversation, turn, event.block, event.delta)
+        } else if (conversation.agent === 'claude') {
+          this.appendUnindexedDelta(conversation, turn, event.delta)
+        } else {
+          this.appendText(conversation, turn, event.delta, true)
+        }
         break
       case 'message':
-        this.appendText(conversation, turn, event.text, false)
+        if (typeof event.block === 'number') this.applyBlockMessage(conversation, turn, event.block, event.text)
+        else if (conversation.agent === 'claude' || turn.textBlocks.size) this.applyBlockMessage(conversation, turn, null, event.text)
+        else this.appendText(conversation, turn, event.text, false)
         break
       case 'tool':
+        turn.newBlock = true
         this.addMessage(conversation, 'tool', event.text)
         break
       case 'write-request':
@@ -390,18 +418,136 @@ export class ChatEngine {
    * arrive, and a whole message that only repeats what already streamed in is dropped.
    */
   private appendText(conversation: Conversation, turn: Turn, body: string, delta: boolean): void {
-    if (!body) return
     let message = turn.assistantId ? conversation.messages.find((m) => m.id === turn.assistantId) : undefined
+    // A reply never starts with empty lines.
+    if (!message?.text) body = body.trimStart()
+    if (!body) return
     if (!message) {
       message = this.addMessage(conversation, 'assistant', '')
       turn.assistantId = message.id
     }
     if (delta) {
-      message.text += body
+      message.text += turn.newBlock && message.text ? `\n\n${body}` : body
+      turn.newBlock = false
       return
     }
+    turn.newBlock = true
+    message.text = message.text.trimEnd()
     if (message.text.endsWith(body)) return
     message.text = message.text ? `${message.text}\n\n${body}` : body
+  }
+
+  /** A delta belongs to the numbered block, unless a whole block that arrived first already holds it. */
+  private deltaBlockKey(turn: Turn, index: number, delta: string): number {
+    if (turn.textBlocks.has(index)) return index
+    let bestKey: number | null = null
+    let bestScore = 0
+    for (const [key, block] of turn.textBlocks) {
+      const remaining = block.text.slice(block.position)
+      if (!remaining) continue
+      let score = 0
+      if (remaining.startsWith(delta)) score = 1000 + delta.length
+      else if (delta.startsWith(remaining)) score = 800 + remaining.length
+      else {
+        let same = 0
+        while (same < delta.length && same < remaining.length && delta[same] === remaining[same]) same += 1
+        score = same
+      }
+      if (score > bestScore) {
+        bestKey = key
+        bestScore = score
+      }
+    }
+    return bestKey ?? index
+  }
+
+  private nextTextBlockKey(turn: Turn): number {
+    let next = 0
+    for (const key of turn.textBlocks.keys()) next = Math.max(next, key + 1)
+    return next
+  }
+
+  /** A whole block without a number belongs with the streamed text it matches, else after the known blocks. */
+  private messageBlockKey(turn: Turn, body: string): number {
+    let bestKey: number | null = null
+    let bestScore = 0
+    for (const [key, block] of turn.textBlocks) {
+      const streamed = block.text.slice(0, block.position)
+      let score = 0
+      if (body === block.text) score = 1000 + body.length
+      else if (streamed && body === streamed) score = 900 + streamed.length
+      else if (streamed && body.startsWith(streamed)) score = 800 + streamed.length
+      else if (streamed && streamed.startsWith(body)) score = 700 + body.length
+      else if (block.text && body.startsWith(block.text)) score = 600 + block.text.length
+      else if (block.text && block.text.startsWith(body)) score = 500 + body.length
+      if (score > bestScore) {
+        bestKey = key
+        bestScore = score
+      }
+    }
+    if (bestKey !== null) return bestKey
+    return this.nextTextBlockKey(turn)
+  }
+
+  private blockAt(turn: Turn, key: number): TextBlockState {
+    let block = turn.textBlocks.get(key)
+    if (!block) {
+      block = { text: '', position: 0 }
+      turn.textBlocks.set(key, block)
+    }
+    return block
+  }
+
+  /** An unnumbered piece continues the open block, unless it is already part of a whole block. */
+  private appendUnindexedDelta(conversation: Conversation, turn: Turn, delta: string): void {
+    if (turn.openBlock === null || turn.newBlock) {
+      turn.openBlock = this.deltaBlockKey(turn, this.nextTextBlockKey(turn), delta)
+    }
+    turn.newBlock = false
+    const key = turn.openBlock ?? 0
+    this.blockAt(turn, key)
+    this.appendBlockDelta(conversation, turn, key, delta)
+  }
+
+  /** The next piece of one block. Text a whole message already showed is only marked as seen. */
+  private appendBlockDelta(conversation: Conversation, turn: Turn, index: number, delta: string): void {
+    const block = this.blockAt(turn, this.deltaBlockKey(turn, index, delta))
+    const ahead = block.text.slice(block.position)
+    let overlap = 0
+    while (overlap < delta.length && overlap < ahead.length && delta[overlap] === ahead[overlap]) overlap += 1
+    if (overlap < delta.length) {
+      const at = block.position + overlap
+      block.text = `${block.text.slice(0, at)}${delta.slice(overlap)}${block.text.slice(at)}`
+    }
+    block.position += delta.length
+    this.renderTextBlocks(conversation, turn)
+  }
+
+  /** A whole text block is a snapshot. It wins when it reaches at least as far as the stream did. */
+  private applyBlockMessage(conversation: Conversation, turn: Turn, index: number | null, body: string): void {
+    const key = index ?? this.messageBlockKey(turn, body)
+    const block = this.blockAt(turn, key)
+    if (body.length >= block.position) block.text = body
+    turn.openBlock = null
+    this.renderTextBlocks(conversation, turn)
+  }
+
+  /** Text blocks join with one empty line, in content order rather than event order. */
+  private renderTextBlocks(conversation: Conversation, turn: Turn): void {
+    let message = turn.assistantId ? conversation.messages.find((m) => m.id === turn.assistantId) : undefined
+    if (!message) {
+      message = this.addMessage(conversation, 'assistant', '')
+      turn.assistantId = message.id
+    }
+    const parts: string[] = []
+    const keys = [...turn.textBlocks.keys()].sort((a, b) => a - b)
+    for (const key of keys) {
+      let body = turn.textBlocks.get(key)?.text ?? ''
+      if (!parts.length) body = body.trimStart()
+      body = body.trimEnd()
+      if (body) parts.push(body)
+    }
+    message.text = parts.join('\n\n')
   }
 
   private addMessage(conversation: Conversation, role: ChatMessage['role'], body: string): ChatMessage {
@@ -419,11 +565,12 @@ export class ChatEngine {
     if (!this.conversations.has(conversation.id)) return
 
     const stuck = turn.group.stuck
-    const failed = !turn.stopped && code !== null && code !== 0
+    // No code means a signal ended the agent: only a stop asked for here makes that an ordinary end.
+    const failed = !turn.stopped && code !== 0
     conversation.status = stuck || failed || spawnError ? 'error' : 'idle'
     conversation.error =
       spawnError ??
-      (stuck ? STUCK_TURN_ERROR : failed ? lastLine(turn.stderr) || `The agent stopped with code ${code}.` : null)
+      (stuck ? STUCK_TURN_ERROR : failed ? lastLine(turn.stderr) || (code === null ? 'The agent was stopped before it finished.' : `The agent stopped with code ${code}.`) : null)
     conversation.updatedAt = Date.now()
     this.persist(conversation)
     turn.lastEmit = Date.now()

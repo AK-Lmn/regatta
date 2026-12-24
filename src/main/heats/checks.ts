@@ -146,10 +146,13 @@ export function runShell(command: string, opts: ShellOptions): Promise<ShellResu
     })
     const group = supervise(child, opts.supervise)
 
-    const collect = (chunk: Buffer): void => {
-      output += chunk.toString('utf8')
+    const collect = (chunk: string): void => {
+      output += chunk
       if (output.length > MAX_OUTPUT_CHARS) output = output.slice(output.length - MAX_OUTPUT_CHARS)
     }
+    // Decoded by the stream, which keeps a letter whole when its bytes arrive in two chunks.
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', collect)
     child.stderr?.on('data', collect)
     child.on('error', (err) => {

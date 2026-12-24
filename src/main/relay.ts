@@ -35,40 +35,300 @@ export function isLimitLine(line: string): boolean {
   return PLAIN_LIMIT.some((re) => re.test(line))
 }
 
-/** The next time this clock time comes around after `now`. */
-function nextClockTime(now: number, hour24: number, minute: number): number {
-  const today = new Date(now)
-  today.setHours(hour24, minute, 0, 0)
-  if (today.getTime() > now) return today.getTime()
-  // Tomorrow, built day by day so a daylight saving change keeps the wall clock time.
-  const tomorrow = new Date(now)
-  tomorrow.setDate(tomorrow.getDate() + 1)
-  tomorrow.setHours(hour24, minute, 0, 0)
-  return tomorrow.getTime()
+interface WallClock {
+  year: number
+  month: number
+  day: number
+  hour: number
+  minute: number
+}
+
+interface ZoneParts extends WallClock {
+  second: number
+}
+
+const WEEKDAYS: Record<string, number> = {
+  sun: 0,
+  sunday: 0,
+  mon: 1,
+  monday: 1,
+  tue: 2,
+  tuesday: 2,
+  wed: 3,
+  wednesday: 3,
+  thu: 4,
+  thursday: 4,
+  fri: 5,
+  friday: 5,
+  sat: 6,
+  saturday: 6
+}
+
+const MONTHS: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12
+}
+
+const CLOCK_TIME_RE = new RegExp(
+  String.raw`(?:resets?|try\s+again|available\s+again|come\s+back)\s+(?:at\s+)?` +
+    String.raw`(?:(?<weekday>mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\s+|` +
+    String.raw`(?<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?<day>\d{1,2})(?:st|nd|rd|th)?\s*,?\s*(?:(?<year>\d{4})\s*,?\s*)?)?` +
+    String.raw`(?:at\s+)?(?<hour>\d{1,2})(?::(?<minute>\d{2}))?\s*(?<half>[ap]\s*\.?\s*m\s*\.?)?` +
+    String.raw`\s*(?:\(\s*(?<zone>UTC|GMT|[A-Za-z_]+(?:\/[A-Za-z_+-]+)+)\s*\))?`,
+  'gi'
+)
+
+/** Milliseconds since 1970 of a UTC wall time, with years under 100 kept as themselves. */
+function utcMs(year: number, month: number, day: number, hour: number, minute: number, second: number): number {
+  const value = new Date(Date.UTC(year, month - 1, day, hour, minute, second))
+  if (year >= 0 && year < 100) value.setUTCFullYear(year)
+  return value.getTime()
+}
+
+function leapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+}
+
+/** True when the date exists on the calendar. */
+function validDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false
+  const lengths = [31, leapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  return day <= (lengths[month - 1] ?? 0)
+}
+
+function weekdayOf(year: number, month: number, day: number): number {
+  return new Date(utcMs(year, month, day, 0, 0, 0)).getUTCDay()
+}
+
+function addDays(year: number, month: number, day: number, count: number): Pick<WallClock, 'year' | 'month' | 'day'> {
+  const value = new Date(utcMs(year, month, day + count, 0, 0, 0))
+  return { year: value.getUTCFullYear(), month: value.getUTCMonth() + 1, day: value.getUTCDate() }
+}
+
+const zoneFormatters = new Map<string, Intl.DateTimeFormat | null>()
+
+function zoneFormatter(timeZone: string): Intl.DateTimeFormat | null {
+  if (zoneFormatters.has(timeZone)) return zoneFormatters.get(timeZone) ?? null
+  let formatter: Intl.DateTimeFormat | null
+  try {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23'
+    })
+  } catch {
+    formatter = null
+  }
+  zoneFormatters.set(timeZone, formatter)
+  return formatter
+}
+
+/** The wall time in one named zone at one instant. */
+function zonedParts(timeZone: string, ms: number): ZoneParts | null {
+  const formatter = zoneFormatter(timeZone)
+  if (!formatter) return null
+  const values: Partial<Record<string, number>> = {}
+  for (const part of formatter.formatToParts(ms)) {
+    if (part.type !== 'literal') values[part.type] = Number(part.value)
+  }
+  const { year, month, day, hour, minute, second } = values
+  if ([year, month, day, hour, minute, second].some((value) => typeof value !== 'number' || !Number.isFinite(value))) return null
+  return {
+    year: year!,
+    month: month!,
+    day: day!,
+    hour: hour === 24 ? 0 : hour!,
+    minute: minute!,
+    second: second!
+  }
+}
+
+function localTimeZone(): string | null {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null
+  } catch {
+    return null
+  }
+}
+
+/** The wall time at `now`, in the named zone when there is one and in local time otherwise. */
+function wallPartsAt(now: number, timeZone: string | null): ZoneParts | null {
+  const zone = timeZone ?? localTimeZone()
+  if (zone) return zonedParts(zone, now)
+  const value = new Date(now)
+  return {
+    year: value.getFullYear(),
+    month: value.getMonth() + 1,
+    day: value.getDate(),
+    hour: value.getHours(),
+    minute: value.getMinutes(),
+    second: value.getSeconds()
+  }
+}
+
+/** How far the wall clock of `timeZone` is ahead of UTC at one instant. */
+function zoneOffsetMs(timeZone: string, ms: number): number | null {
+  const parts = zonedParts(timeZone, ms)
+  if (!parts) return null
+  return utcMs(parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second) - ms
 }
 
 /**
- * Reads a clock time the agent gave, for example "resets 6:30pm", "resets at 18:30" or
- * "try again at 3am". A bare number with no minutes and no am or pm is a count
- * ("try again 5 times"), not a time, so it is skipped.
+ * Turns a wall time in a named zone into an instant. A nonexistent or ambiguous wall time
+ * has zero or two answers, so it returns null rather than guessing.
+ */
+function zonedWallTimeMs(clock: WallClock, timeZone: string): number | null {
+  if (!validDate(clock.year, clock.month, clock.day) || clock.hour > 23 || clock.minute > 59 || !zoneFormatter(timeZone)) return null
+  const guess = utcMs(clock.year, clock.month, clock.day, clock.hour, clock.minute, 0)
+  const offsets = new Set<number>()
+  for (let hours = -48; hours <= 48; hours += 6) {
+    const offset = zoneOffsetMs(timeZone, guess + hours * 3_600_000)
+    if (offset === null) return null
+    offsets.add(offset)
+  }
+  const matches = new Set<number>()
+  for (const offset of offsets) {
+    const candidate = guess - offset
+    const parts = zonedParts(timeZone, candidate)
+    if (
+      parts &&
+      parts.year === clock.year &&
+      parts.month === clock.month &&
+      parts.day === clock.day &&
+      parts.hour === clock.hour &&
+      parts.minute === clock.minute &&
+      parts.second === 0
+    ) {
+      matches.add(candidate)
+    }
+  }
+  return matches.size === 1 ? [...matches][0]! : null
+}
+
+/** Turns a wall time into an instant in the named zone, or in local time without one. */
+function wallTimeMs(clock: WallClock, timeZone: string | null): number | null {
+  if (!validDate(clock.year, clock.month, clock.day) || clock.hour > 23 || clock.minute > 59) return null
+  if (timeZone) return zonedWallTimeMs(clock, timeZone)
+  const zone = localTimeZone()
+  if (zone) return zonedWallTimeMs(clock, zone)
+  const value = new Date(clock.year, clock.month - 1, clock.day, clock.hour, clock.minute, 0, 0)
+  if (
+    value.getFullYear() !== clock.year ||
+    value.getMonth() !== clock.month - 1 ||
+    value.getDate() !== clock.day ||
+    value.getHours() !== clock.hour ||
+    value.getMinutes() !== clock.minute
+  ) {
+    return null
+  }
+  return value.getTime()
+}
+
+function clockTimeFrom(groups: Record<string, string | undefined>): { hour: number; minute: number } | null {
+  const hour = Number(groups['hour'])
+  const minute = groups['minute'] === undefined ? 0 : Number(groups['minute'])
+  const half = (groups['half'] ?? '').replace(/[^ap]/gi, '').toLowerCase()
+  if (groups['minute'] === undefined && !half) return null
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || minute < 0 || minute > 59) return null
+  if (half) {
+    if (hour < 1 || hour > 12) return null
+    return { hour: half === 'p' ? (hour === 12 ? 12 : hour + 12) : hour === 12 ? 0 : hour, minute }
+  }
+  return hour <= 23 ? { hour, minute } : null
+}
+
+/** The next future instant for the date and clock time one match describes. */
+function matchedResetTime(groups: Record<string, string | undefined>, now: number): number | null {
+  const clock = clockTimeFrom(groups)
+  if (!clock) return null
+  const zone = groups['zone'] ?? null
+  if (zone && !zoneFormatter(zone)) return null
+  const nowParts = wallPartsAt(now, zone)
+  if (!nowParts) return null
+
+  const weekdayName = (groups['weekday'] ?? '').toLowerCase()
+  if (weekdayName) {
+    const wanted = WEEKDAYS[weekdayName]
+    if (wanted === undefined) return null
+    const today = weekdayOf(nowParts.year, nowParts.month, nowParts.day)
+    const first = addDays(nowParts.year, nowParts.month, nowParts.day, (wanted - today + 7) % 7)
+    let instant = wallTimeMs({ ...first, ...clock }, zone)
+    if (instant !== null && instant <= now) {
+      const nextWeek = addDays(first.year, first.month, first.day, 7)
+      instant = wallTimeMs({ ...nextWeek, ...clock }, zone)
+    }
+    return instant !== null && instant > now ? instant : null
+  }
+
+  const monthName = (groups['month'] ?? '').toLowerCase()
+  if (monthName) {
+    const month = MONTHS[monthName]
+    const day = Number(groups['day'])
+    if (month === undefined || !Number.isFinite(day)) return null
+    const explicitYear = groups['year'] === undefined ? null : Number(groups['year'])
+    let year = explicitYear ?? nowParts.year
+    for (let tries = 0; tries < 10; tries += 1) {
+      if (!validDate(year, month, day)) {
+        if (explicitYear !== null) return null
+        year += 1
+        continue
+      }
+      const instant = wallTimeMs({ year, month, day, ...clock }, zone)
+      if (instant !== null && instant > now) return instant
+      if (instant === null || explicitYear !== null) return null
+      year += 1
+    }
+    return null
+  }
+
+  const today = { year: nowParts.year, month: nowParts.month, day: nowParts.day }
+  let instant = wallTimeMs({ ...today, ...clock }, zone)
+  if (instant !== null && instant <= now) {
+    const tomorrow = addDays(today.year, today.month, today.day, 1)
+    instant = wallTimeMs({ ...tomorrow, ...clock }, zone)
+  }
+  return instant !== null && instant > now ? instant : null
+}
+
+/**
+ * Reads a clock time the agent gave, for example "resets 6:30pm", "resets at 18:30",
+ * "try again at 3am", or one with a date such as "resets Oct 20, 5pm". A bare number
+ * with no minutes and no am or pm is a count ("try again 5 times"), not a time, so it
+ * is skipped. A date without a year means the next such day in the future.
  */
 function parseClockTime(text: string, now: number): number | null {
-  const re = /(?:resets?|try\s+again|available\s+again|come\s+back)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]\s*\.?\s*m\s*\.?)?/gi
+  CLOCK_TIME_RE.lastIndex = 0
   let m: RegExpExecArray | null
-  while ((m = re.exec(text)) !== null) {
-    const hour = Number(m[1])
-    const minute = m[2] === undefined ? 0 : Number(m[2])
-    const half = (m[3] ?? '').replace(/[^ap]/gi, '').toLowerCase()
-    if (m[2] === undefined && !half) continue
-    if (minute < 0 || minute > 59) continue
-    let hour24 = hour
-    if (half) {
-      if (hour < 1 || hour > 12) continue
-      hour24 = half === 'p' ? (hour === 12 ? 12 : hour + 12) : hour === 12 ? 0 : hour
-    } else if (hour > 23) {
-      continue
-    }
-    return nextClockTime(now, hour24, minute)
+  while ((m = CLOCK_TIME_RE.exec(text)) !== null) {
+    const instant = matchedResetTime((m.groups ?? {}) as Record<string, string | undefined>, now)
+    if (instant !== null) return instant
   }
   return null
 }
@@ -122,8 +382,9 @@ export function detectLimit(screen: string, now: number): LimitInfo | null {
     const line = tail[i]!
     if (!isLimitLine(line)) continue
     const text = line.trim()
-    // A reset time sometimes sits on the line under the message.
-    const resetsAt = parseResetsAt(text, now) ?? parseResetsAt(tail.join('\n'), now)
+    // A reset time sometimes sits on the line under the message. Other lines have times of their own, such as
+    // how long the turn took.
+    const resetsAt = parseResetsAt(text, now) ?? parseResetsAt(tail[i + 1] ?? '', now)
     return { text, resetsAt, resumeScheduled: false }
   }
   return null

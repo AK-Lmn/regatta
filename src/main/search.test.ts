@@ -130,6 +130,37 @@ describe('runSearch: git grep', () => {
       expect(result.matches[0]).toEqual({ path: 'src/app.ts', line: 1, column: 7, text: 'const answer = 42' })
     })
 
+    it('takes the path from git, not from text that looks like a position', async () => {
+      const root = makeRoot()
+      execFileSync('git', ['init', '-q'], { cwd: root })
+      writeFileSync(join(root, 'log.txt'), 'first\nerror at src/app.ts:12:34: needle\n')
+      writeFileSync(join(root, 'caf\u00e9.txt'), 'needle\n')
+      const result = await runSearch(root, { text: 'needle' }, gitOnlyEnv())
+      expect(result.engine).toBe('git-grep')
+      expect(result.matches).toEqual([
+        { path: 'caf\u00e9.txt', line: 1, column: 1, text: 'needle' },
+        { path: 'log.txt', line: 2, column: 28, text: 'error at src/app.ts:12:34: needle' }
+      ])
+    })
+
+    it('reads a pattern the way the other engines do', async () => {
+      const root = makeRoot()
+      execFileSync('git', ['init', '-q'], { cwd: root })
+      writeFileSync(join(root, 'codes.txt'), 'foo\nbar 404\nbaz\n')
+      const result = await runSearch(root, { text: 'foo|\\d+', regex: true }, gitOnlyEnv())
+      expect(result.engine).toBe('git-grep')
+      expect(result.matches.map((m) => m.line)).toEqual([1, 2])
+    })
+
+    it('keeps a line break in a file name as part of the name', async () => {
+      const root = makeRoot()
+      execFileSync('git', ['init', '-q'], { cwd: root })
+      writeFileSync(join(root, 'line\nbreak.txt'), 'needle\n')
+      const result = await runSearch(root, { text: 'needle' }, gitOnlyEnv())
+      expect(result.engine).toBe('git-grep')
+      expect(result.matches).toEqual([{ path: 'line\nbreak.txt', line: 1, column: 1, text: 'needle' }])
+    })
+
     it('finds untracked files but skips ignored files and node_modules', async () => {
       const root = makeRoot()
       execFileSync('git', ['init', '-q'], { cwd: root })

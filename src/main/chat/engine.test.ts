@@ -565,6 +565,19 @@ describe('when the agent fails', () => {
   })
 })
 
+describe('when the agent is killed', () => {
+  it('does not end as if the reply were finished', async () => {
+    const script = stubScript('killed', ["process.stdout.write('Half of an ans\\n', () => process.kill(process.pid, 'SIGKILL'))", 'setInterval(() => {}, 1000)'])
+    const h = harness({ agents: [testAgent({ args: [script] })] })
+    const conversation = h.engine.create({ agent: 'fake' })
+    await h.engine.send(conversation.id, 'hello')
+
+    const done = byId(h, conversation.id)
+    expect(done.status).toBe('error')
+    expect(done.error).toMatch(/stopped before it finished/)
+  })
+})
+
 describe('a streaming reply', () => {
   it('streams into one assistant message and keeps the notes', async () => {
     const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })
@@ -577,6 +590,85 @@ describe('a streaming reply', () => {
     expect(messages(done, 'tool').map((m) => m.text)).toEqual(['Read src/app.ts'])
     expect(done.tokens).toBe(120)
     expect(done.pending).toBeNull()
+  })
+
+  it('keeps the words apart and does not repeat the reply when the whole text follows', async () => {
+    const piece = (text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } })
+    const whole = (block: unknown): string => jsonLine({ type: 'assistant', message: { content: [block] } })
+    const script = stubScript('claude-pieces', [
+      piece('Let me'),
+      piece(' look.\n'),
+      whole({ type: 'text', text: 'Let me look.\n' }),
+      whole({ type: 'tool_use', name: 'Read', input: { file_path: 'src/app.ts' } }),
+      piece('Found:'),
+      piece('\n\n'),
+      piece('- one\n'),
+      piece('- two'),
+      whole({ type: 'text', text: 'Found:\n\n- one\n- two' })
+    ])
+    const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+    const conversation = h.engine.create({ agent: 'claude' })
+    await h.engine.send(conversation.id, 'look around')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['Let me look.\n\nFound:\n\n- one\n- two'])
+  })
+
+  it('does not repeat pieces that stream after a whole reply when the reply ends early', async () => {
+    const piece = (text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } })
+    const whole = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'Let me look.' }] } })
+    const script = stubScript('claude-whole-first', [whole, piece('Let me'), piece(' look.')])
+    const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+    const conversation = h.engine.create({ agent: 'claude' })
+    await h.engine.send(conversation.id, 'look around')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['Let me look.'])
+  })
+
+  describe('with more than one text block', () => {
+    const delta = (index: number, text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'text_delta', text } } })
+    const first = delta(0, 'Before.')
+    const second = delta(3, 'After.')
+    const whole = jsonLine({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'Before.' },
+          { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'x' } },
+          { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+          { type: 'text', text: 'After.' }
+        ]
+      }
+    })
+    const wholeFirst = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'Before.' }] } })
+    const wholeSecond = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'After.' }] } })
+
+    async function replyWith(lines: string[]): Promise<string[]> {
+      const script = stubScript('claude-blocks', lines)
+      const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+      const conversation = h.engine.create({ agent: 'claude' })
+      await h.engine.send(conversation.id, 'look around')
+      return messages(byId(h, conversation.id), 'assistant').map((m) => m.text)
+    }
+
+    it.each([
+      ['streamed pieces and then the whole message', [first, second, whole]],
+      ['the whole message and then streamed pieces', [whole, first, second]],
+      ['the whole message between streamed pieces', [first, whole, second]],
+      ['the whole message twice', [whole, whole]],
+      ['only streamed pieces when the reply ends early', [first, second]],
+      ['only the whole message', [whole]],
+      ['one whole message for each block', [wholeFirst, wholeSecond]],
+      ['one whole message for each block twice', [wholeFirst, wholeSecond, wholeFirst, wholeSecond]],
+      ['separate whole messages before their pieces', [wholeFirst, wholeSecond, first, second]],
+      ['separate whole messages around their pieces', [wholeFirst, first, wholeSecond, second]],
+      ['separate whole messages after their pieces', [first, second, wholeFirst, wholeSecond]],
+      ['separate whole messages when the stream ends early', [wholeFirst, wholeSecond, first]]
+    ])('keeps every text once and in order with %s', async (_name, lines) => {
+      expect(await replyWith(lines)).toEqual(['Before.\n\nAfter.'])
+    })
   })
 
   it('asks for write access when the agent leaves its plan', async () => {
@@ -598,6 +690,19 @@ describe('a streaming reply', () => {
     await h.engine.send(conversation.id, 'show the plan', 'write')
 
     expect(byId(h, conversation.id).pending).toBeNull()
+  })
+
+  it('keeps a letter whole when its bytes arrive in two pieces', async () => {
+    const script = stubScript('split', [
+      "const bytes = Buffer.from('caf\u00e9\\n')",
+      'process.stdout.write(bytes.subarray(0, 4))',
+      'setTimeout(() => process.stdout.write(bytes.subarray(4)), 150)'
+    ])
+    const h = harness({ agents: [testAgent({ args: [script] })] })
+    const conversation = h.engine.create({ agent: 'fake' })
+    await h.engine.send(conversation.id, 'hello')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['caf\u00e9'])
   })
 
   it('keeps the tokens of two turns', async () => {

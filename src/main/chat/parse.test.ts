@@ -20,6 +20,39 @@ describe('claude stream-json', () => {
     expect(parseClaudeLine(line)).toEqual([{ kind: 'text', delta: 'Hel' }])
   })
 
+  it('keeps the spaces and line breaks of a partial text event', () => {
+    for (const piece of [' there', '\n\n', '- one\n']) {
+      const line = JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: piece } } })
+      expect(parseClaudeLine(line)).toEqual([{ kind: 'text', delta: piece }])
+    }
+  })
+
+  it('keeps the block index of a partial text event', () => {
+    const line = JSON.stringify({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', index: 3, delta: { type: 'text_delta', text: 'After.' } }
+    })
+    expect(parseClaudeLine(line)).toEqual([{ kind: 'text', delta: 'After.', block: 3 }])
+  })
+
+  it('keeps the places of text blocks in a whole message', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'Before.' },
+          { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'x' } },
+          { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+          { type: 'text', text: 'After.' }
+        ]
+      }
+    })
+    expect(parseClaudeLine(line)).toEqual([
+      { kind: 'message', text: 'Before.', block: 0 },
+      { kind: 'message', text: 'After.', block: 3 }
+    ])
+  })
+
   it('turns a tool use into a short note', () => {
     const line = JSON.stringify({
       type: 'assistant',
@@ -123,6 +156,35 @@ describe('codex json', () => {
     expect(parseCodexLine(JSON.stringify({ type: 'turn.started' }))).toEqual([])
     expect(parseCodexLine(JSON.stringify({ msg: { type: 'token_count', total_token_usage: 0 } }))).toEqual([])
     expect(parseCodexLine(JSON.stringify({ msg: { type: 'exec_command_output_delta', delta: 'building' } }))).toEqual([])
+  })
+})
+
+describe('codex commands and write requests', () => {
+  const command = (item: Record<string, unknown>): string[] =>
+    parseCodexLine(JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', ...item } })).map((e) => e.kind)
+
+  it('does not take what a command printed or searched for as a refused write', () => {
+    const printed = 'Mount it read-only when nobody has to write a file.'
+    expect(command({ command: 'cat docs/mount.md', aggregated_output: printed, exit_code: 0 })).toEqual([])
+    expect(command({ command: 'rg "read-only" docs/file.md', aggregated_output: '', exit_code: null })).toEqual([])
+    expect(command({ command: 'rg "read-only" docs/file.md', aggregated_output: '', exit_code: 1 })).toEqual([])
+  })
+
+  it('still asks after a command that the sandbox refused', () => {
+    expect(command({ command: 'touch a.txt', aggregated_output: 'touch: a.txt: Read-only file system', exit_code: 1 })).toEqual(['write-request'])
+    for (const output of [
+      'touch: s1.txt: Operation not permitted',
+      'zsh:1: operation not permitted: t.txt',
+      'mkdir: cannot create directory x: Operation not permitted'
+    ]) {
+      expect(command({ command: 'touch s1.txt', aggregated_output: output, exit_code: 1 })).toEqual(['write-request'])
+    }
+  })
+
+  it('does not ask when a successful command prints the same sandbox words', () => {
+    for (const output of ['touch: s1.txt: Operation not permitted', 'touch: a.txt: Read-only file system']) {
+      expect(command({ command: 'cat notes.txt', aggregated_output: output, exit_code: 0 })).toEqual([])
+    }
   })
 })
 

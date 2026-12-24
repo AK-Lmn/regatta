@@ -2,6 +2,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { AgentKind } from '../../shared/types'
+import { promptArg } from '../chat/args'
 import { supervise } from './procgroup'
 import type { GroupSupervisor } from './procgroup'
 
@@ -138,9 +139,8 @@ function parseClaudeStreamJson(
     if (data.type === 'result' && data.usage) {
       const input = data.usage.input_tokens ?? 0
       const output = data.usage.output_tokens ?? 0
-      const cacheRead = data.usage.cache_read_input_tokens ?? 0
       const cacheWrite = data.usage.cache_creation_input_tokens ?? 0
-      tokens = input + output + cacheRead + cacheWrite
+      tokens = input + output + cacheWrite
     }
 
     const out: { activity?: string; tokens?: number; commands?: ParsedCommand[] } = {}
@@ -219,29 +219,29 @@ export function headlessArgs(agent: AgentKind, prompt: string, cwd: string, allo
   switch (agent) {
     case 'claude': {
       const permMode = allowCommands ? 'bypassPermissions' : 'acceptEdits'
-      return ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', permMode]
+      return ['-p', promptArg(prompt), '--output-format', 'stream-json', '--verbose', '--permission-mode', permMode]
     }
     case 'codex': {
       const args = ['exec', '--json', '-s', 'workspace-write']
       if (allowCommands) args.push('--approve-for-me')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'grok': {
       const args = ['--cwd', cwd]
       if (allowCommands) args.push('--always-approve')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'opencode': {
       const args = ['run', '--dir', cwd]
       if (allowCommands) args.push('--auto')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'gemini': {
       const approvalMode = allowCommands ? 'yolo' : 'auto_edit'
-      return ['-p', prompt, '--approval-mode', approvalMode]
+      return ['-p', promptArg(prompt), '--approval-mode', approvalMode]
     }
     case 'fake': {
       return ['--headless', prompt]
@@ -337,9 +337,12 @@ export function runAgent(opts: RunOptions): RunHandle {
       if (cleaned) onActivity(cleaned)
     }
 
+    // Decoded by the stream, which keeps a letter whole when its bytes arrive in two chunks.
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
     let stdoutBuffer = ''
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuffer += chunk.toString('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      stdoutBuffer += chunk
       let newlineIndex
       while ((newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
         const line = stdoutBuffer.slice(0, newlineIndex)
@@ -349,8 +352,8 @@ export function runAgent(opts: RunOptions): RunHandle {
     })
 
     let stderrBuffer = ''
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuffer += chunk.toString('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+      stderrBuffer += chunk
       let newlineIndex
       while ((newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
         const line = stderrBuffer.slice(0, newlineIndex)

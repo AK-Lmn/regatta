@@ -180,6 +180,8 @@ export interface GitStatus {
 
 export interface WorktreeInfo {
   path: string
+  /** The project's folder in it: the worktree itself, or the same folder below it when the project is below the top of its repository. */
+  cwd: string
   branch: string
 }
 

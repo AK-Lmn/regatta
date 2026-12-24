@@ -667,6 +667,27 @@ async function gone(pid: number, timeoutMs = 5000): Promise<boolean> {
   return true
 }
 
+describe('a repository the agent made inside its lane', () => {
+  const inner = (cwd: string): void => {
+    finished(cwd)
+    mkdirSync(join(cwd, 'lib'))
+    sh(['init', '-q', '-b', 'main'], join(cwd, 'lib'))
+    writeFileSync(join(cwd, 'lib', 'work.js'), 'the work\n')
+    sh(['add', '.'], join(cwd, 'lib'))
+    sh([...IDENTITY, 'commit', '-q', '-m', 'inner'], join(cwd, 'lib'))
+  }
+
+  it('does not win, because a merge would bring in a pointer without the files', async () => {
+    const harness = makeHarness(['claude', 'codex'], { claude: { delayMs: 60, write: inner }, codex: SCENARIOS['good']! })
+    const id = await decideHeat(harness, ['claude', 'codex'])
+    const lane = laneOf(heat(harness, id), 'claude')
+    expect(lane.error).toMatch(/lib is a git repository of its own/)
+    expect(lane.gates.every((g) => g.passed)).toBe(false)
+    expect(heat(harness, id).decision?.laneIds).toEqual([laneOf(heat(harness, id), 'codex').id])
+    expect(readFileSync(join(lane.worktree!, 'lib', 'work.js'), 'utf8')).toBe('the work\n')
+  }, 60000)
+})
+
 describe('the same agent racing twice', () => {
   const harness = makeHarness(['claude'], {
     'claude-1': SCENARIOS['noChange']!,

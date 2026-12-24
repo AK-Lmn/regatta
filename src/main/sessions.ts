@@ -134,7 +134,7 @@ export class SessionManager {
     let worktree: WorktreeInfo | null = null
     if (opts.isolate) {
       worktree = await this.deps.createWorktree(`${agent.short}-${id}`)
-      cwd = worktree.path
+      cwd = worktree.cwd
     }
     const info: SessionInfo = {
       id,
