@@ -1,11 +1,12 @@
 // Worktree helpers against real git repositories in temp folders.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createWorktree, gitStatus, parsePorcelain, worktreesDir } from './git'
+import { emptyTrash, listTrash } from './heats/git-ops'
 
 const IDENTITY = ['-c', 'user.name=Regatta Test', '-c', 'user.email=test@regatta.local', '-c', 'commit.gpgsign=false']
 
@@ -65,6 +66,49 @@ describe('createWorktree', () => {
     expect(second.path.endsWith('/twin-2')).toBe(true)
     expect(existsSync(second.path)).toBe(true)
   }, 30000)
+
+  it('never deletes a branch another actor created in the worktree-add race', async () => {
+    const repo = makeRepo()
+    const bin = temp('regatta-git-race-bin-')
+    const oldPath = process.env['PATH']
+    try {
+      const head = sh(['rev-parse', 'HEAD'], repo).trim()
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+      const wrapper = `#!/bin/sh
+case " $* " in
+  *" update-ref refs/heads/regatta/racey "*)
+    '${realGit}' branch regatta/racey HEAD 2>/dev/null || true
+    ;;
+esac
+if [ "$1" = worktree ] || [ "$3" = worktree ]; then
+  branch=""
+  want=""
+  for arg in "$@"; do
+    if [ "$want" = yes ]; then branch="$arg"; want=""; fi
+    if [ "$arg" = -b ]; then want=yes; fi
+  done
+  if [ "$branch" = regatta/racey ]; then
+    '${realGit}' branch "$branch" HEAD 2>/dev/null || true
+  fi
+fi
+exec '${realGit}' "$@"
+`
+      const wrapperPath = join(bin, 'git')
+      writeFileSync(wrapperPath, wrapper)
+      chmodSync(wrapperPath, 0o755)
+      process.env['PATH'] = `${bin}:${oldPath ?? ''}`
+
+      try {
+        await createWorktree(repo, 'racey')
+      } catch {
+        // A collision may make the creation fail. What matters is whose branch survives.
+      }
+      expect(sh(['rev-parse', 'refs/heads/regatta/racey'], repo).trim()).toBe(head)
+    } finally {
+      if (oldPath === undefined) delete process.env['PATH']
+      else process.env['PATH'] = oldPath
+    }
+  }, 30000)
 })
 
 describe('createWorktree in a project below the top of its repository', () => {
@@ -85,6 +129,41 @@ describe('createWorktree when a hook of the project fails', () => {
     const repo = makeRepo()
     writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\necho "error: no such tool" >&2\nexit 1\n', { mode: 0o755 })
     await expect(createWorktree(repo, 'hooked')).rejects.toThrow('error: no such tool')
+  }, 30000)
+
+  it('moves what git had made to the trash, with what the hook wrote, and the next try gets the same name', async () => {
+    const repo = makeRepo()
+    const hook = join(repo, '.git', 'hooks', 'post-checkout')
+    writeFileSync(hook, '#!/bin/sh\necho half > half.txt\necho "error: no such tool" >&2\nexit 1\n', { mode: 0o755 })
+    await expect(createWorktree(repo, 'left')).rejects.toThrow("error: no such tool. The worktree git had made was moved to Regatta's trash")
+    const entries = (await listTrash(worktreesDir())).filter((entry) => entry.branch === 'regatta/left')
+    expect(entries).toHaveLength(1)
+    expect(existsSync(entries[0]!.originalPath)).toBe(false)
+    expect(readFileSync(join(entries[0]!.trashPath, 'half.txt'), 'utf8')).toBe('half\n')
+    const { outcomes } = await emptyTrash(worktreesDir())
+    expect(outcomes.find((one) => one.entryId === entries[0]!.entryId)?.status).toBe('deleted')
+    expect(sh(['branch', '--list', 'regatta/*'], repo)).toBe('')
+    rmSync(hook)
+    expect((await createWorktree(repo, 'left')).branch).toBe('regatta/left')
+  }, 30000)
+
+  it('leaves no branch when git could not make the folder', async () => {
+    const repo = makeRepo()
+    // The checkout itself fails: the content of a file is gone. Git takes its folder away again, not the branch.
+    const id = sh(['rev-parse', 'HEAD:README.md'], repo).trim()
+    rmSync(join(repo, '.git', 'objects', id.slice(0, 2), id.slice(2)), { force: true })
+    await expect(createWorktree(repo, 'unmade')).rejects.toThrow()
+    expect(sh(['branch', '--list', 'regatta/*'], repo)).toBe('')
+    expect(sh(['worktree', 'list'], repo).trim().split('\n')).toHaveLength(1)
+  }, 30000)
+})
+
+describe('createWorktree twice at the same moment', () => {
+  it('gives each its own name and folder, and takes neither away from the other', async () => {
+    const repo = makeRepo()
+    const made = await Promise.all([createWorktree(repo, 'twin'), createWorktree(repo, 'twin')])
+    expect(made.map((one) => one.branch).sort()).toEqual(['regatta/twin', 'regatta/twin-2'])
+    for (const one of made) expect(sh(['rev-parse', '--abbrev-ref', 'HEAD'], one.path).trim()).toBe(one.branch)
   }, 30000)
 })
 

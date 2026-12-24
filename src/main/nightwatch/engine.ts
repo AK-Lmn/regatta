@@ -42,6 +42,7 @@ import {
   branchExists,
   branchTip,
   captureTarget,
+  checksEditedBetween,
   commitAll,
   commitCount,
   countTestsAt,
@@ -58,7 +59,9 @@ import {
   MergeRefused,
   provideModules,
   removeOwnedWorktree,
+  testsEditedBetween,
   trashOwnedWorktree,
+  worktreeAddCreatedBranch,
   worktreeIdentity
 } from '../heats/git-ops'
 import type { BranchDeletion, CapturedTarget, DiffStat, MergeOutcome, ModulesClone, OwnedWorktree, ProvidedModules, WorktreeRemoval } from '../heats/git-ops'
@@ -1117,6 +1120,7 @@ export class NightWatch {
     try {
       const result = await handle.done
       run.exitCode = result.exitCode
+      if (result.refused) run.refused = result.refused
       run.durationMs = result.durationMs ?? this.now() - (run.startedAt ?? this.now())
       run.tokens = result.tokens ?? run.tokens
       if (result.stuck) {
@@ -1167,6 +1171,8 @@ export class NightWatch {
     run.tip = committed
     this.persist()
     run.diff = await diffBetween(cwd, own.base, committed)
+    // What a live measurement could not read is settled by this one.
+    run.error = null
     this.touch(runtime)
 
     // Checks never run in the run's own folder, which the user can open: they run in a temporary
@@ -1195,6 +1201,8 @@ export class NightWatch {
         checksProblem = 'a check left programs running that could not be stopped, so the result cannot be trusted'
       }
       run.tests = await countTestsAt(root, committed)
+      run.testsEdited = await testsEditedBetween(root, own.base, committed)
+      run.checksEdited = await checksEditedBetween(root, runtime.prefix, run.checkSpecs, own.base, committed)
     } finally {
       await this.releaseTemporary(runtime, run, checkOwn)
     }
@@ -1208,7 +1216,7 @@ export class NightWatch {
 
   private gates(run: NightTaskRun, baseline: Baseline, timedOut: boolean, checksProblem: string | null): GateResult[] {
     const gates = evaluateGates(
-      { exitCode: run.exitCode, timedOut, diff: run.diff, checks: run.checks, tests: run.tests },
+      { exitCode: run.exitCode, timedOut, refused: run.refused, diff: run.diff, checks: run.checks, tests: run.tests, testsEdited: run.testsEdited, checksEdited: run.checksEdited },
       run.checkSpecs,
       baselineFor(baseline, run.checkSpecs),
       baseline.tests
@@ -1342,16 +1350,15 @@ export class NightWatch {
    * Git stopped while it was making a worktree, and may have made things first (a hook that fails leaves the
    * worktree it had checked out, and its branch). The folder is removed only if it is still the empty one this
    * night made; whatever is left in it is not forgotten:
-   * - a run's folder becomes the run's own, with the branch name the run was given (that branch is git's to
-   *   have made, since none was there before git started), and with the identity of the folder if it can be
+   * - a run's folder becomes the run's own, with the branch name the run was given when this call created
+   *   that branch itself, and with the identity of the folder if it can be
    *   read, none if not: then it is kept and never removed. Saved at once. The journal entry stays until a
    *   save has written the state naming them, as when a run is first given its folder, so a stop before that
    *   still finds the folder;
    * - a folder made for the baseline or the checks is left where it is, and the night says so (it holds
    *   nothing of anyone's, but it is not ours to throw away without being sure what is in it);
-   * - when no folder is left, nothing is claimed and the journal entry goes. A branch of that name may be
-   *   there, but with no folder to show that git made it for this run it could as well be someone's who
-   *   made it between the check and git: it is left alone, as it always was.
+   * - when no folder is left, nothing is claimed and the journal entry goes. A branch this call created
+   *   is left in place rather than adopted without its worktree; one somebody else made is never touched.
    * Returns the error to throw: git's own when nothing was kept, otherwise one that says what was.
    */
   private async afterFailedCreation(runtime: NightRuntime, path: string, branch: string | null, base: string, runId: string | undefined, err: unknown): Promise<unknown> {
@@ -1362,8 +1369,9 @@ export class NightWatch {
     }
     const folder = existsSync(path)
     const run = runId ? runtime.night.runs.find((r) => r.id === runId) : undefined
-    const adopt = folder && run !== undefined && branch !== null
-    // Only to say what was kept: with the folder there, a branch of that name is the one git made with it.
+    const createdHere = branch !== null && worktreeAddCreatedBranch(err)
+    const adopt = folder && run !== undefined && branch !== null && createdHere
+    // Only to say what was kept: a branch is the run's own only when the failed add created it itself.
     const made = adopt && (await branchExists(runtime.night.root, branch!))
     // From here nothing waits: the folder goes from "being made" to "the run's" (or to nobody's) in one step, so it is never in neither list.
     runtime.temporary.delete(path)

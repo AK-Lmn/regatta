@@ -119,6 +119,8 @@ interface Harness {
     /** A render process that is stopped writes one more file into the video folder before it exits. */
     lateWrite: boolean
     exitCode: number | null
+    /** A guard stopped the agent: why. */
+    refused: string | null
     skipPlan: boolean
     withClaude: boolean
     /** The Test Agent is no longer installed (it was uninstalled while a video was being made). */
@@ -182,6 +184,7 @@ function startVideo(): Harness {
     hangRender: false,
     lateWrite: false,
     exitCode: 0,
+    refused: null,
     skipPlan: false,
     withClaude: false,
     agentGone: false,
@@ -235,7 +238,9 @@ function startVideo(): Harness {
         opts.onActivity('read the guide')
         opts.onActivity('wrote index.html')
         opts.onTokens(4321)
-        resolve({ exitCode: ctl.exitCode, durationMs: 12, tokens: 4321, stopped: false })
+        // The guard says why on the activity line, and again in the result.
+        if (ctl.refused) opts.onActivity(ctl.refused)
+        resolve({ exitCode: ctl.exitCode, durationMs: 12, tokens: 4321, stopped: false, ...(ctl.refused ? { stopped: true, refused: ctl.refused } : {}) })
       })
       return { done, stop: () => finish() }
     },
@@ -467,6 +472,20 @@ describe('plan and build', () => {
     expect(at(failed.turns, 0).status).toBe('failed')
     expect(at(failed.turns, 0).latest).toContain('exited with code 3')
     expect(h.jobs).toHaveLength(0)
+  })
+
+  it('fails the turn when a guard stopped the agent, whatever its exit code is, and says why', async () => {
+    const refused = 'Stopped: Test Agent passed its daily budget (120 of 100 tokens).'
+    for (const exitCode of [0, null]) {
+      const h = startVideo()
+      const video = h.engine.create(newVideo)
+      h.ctl.exitCode = exitCode
+      h.ctl.refused = refused
+      const ended = await h.engine.plan(video.id)
+      expect(ended.status).toBe('failed')
+      expect(at(ended.turns, 0).status).toBe('failed')
+      expect(at(ended.turns, 0).latest.endsWith(refused)).toBe(true)
+    }
   })
 
   it('says so when the agent could not run at all', async () => {

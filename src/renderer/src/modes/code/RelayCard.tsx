@@ -1,16 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { BellRing, Forward, X } from 'lucide-react'
 import { AGENTS } from '@shared/agents'
+import { formatResetTime } from '@shared/reset-time'
 import type { SessionInfo } from '@shared/types'
 import { useSessions } from '../../store/sessions'
 import { AgentBadge } from '../../components/marks'
 import { Button, IconButton, MenuItem, MenuLabel, cx } from '../../components/ui'
 import { bridge } from '../../lib/bridge'
-
-/** "6:30 PM" for a reset time, the way the user's computer writes times. */
-function clockTime(resetsAt: number): string {
-  return new Date(resetsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-}
 
 /**
  * Shown in a pane when its agent hit its usage limit: wait for the reset, or carry the work
@@ -40,7 +36,7 @@ export function RelayCard({ session }: { session: SessionInfo }): React.JSX.Elem
   const { id, agent } = session
   const name = AGENTS[agent].name
   const resetsAt = limit.resetsAt
-  const resetsLabel = resetsAt !== null ? clockTime(resetsAt) : null
+  const resetsLabel = resetsAt !== null ? formatResetTime(resetsAt) : null
   const choices = agents.filter((a) => a.installed && a.kind !== 'shell')
 
   return (

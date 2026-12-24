@@ -17,6 +17,11 @@ import { teammateInstructions } from './chat/args'
 const ATTEMPT_LIMIT_MIN = 15
 const STOPPED_ON_RESTART_NOTE = 'Stopped when Regatta closed before its heat finished.'
 
+/** For a task whose heat was won and is gone: closing Regatta removes no worktree and no branch of it. */
+function reviewLostNote(heatId: string): string {
+  return `Regatta closed before this was merged. Its finished work is still on the branches that start with regatta/heat-${heatId}.`
+}
+
 export interface TaskStoreDeps {
   /** App data folder: <dataDir>/tasks.json. */
   dataDir: string
@@ -256,7 +261,7 @@ export class TaskStore {
       base = `${instructions}\n\n${task.prompt}`
     }
     const note = task.note.trim()
-    if (!note || note === STOPPED_ON_RESTART_NOTE) return base
+    if (!note || note === STOPPED_ON_RESTART_NOTE || (task.heatId && note === reviewLostNote(task.heatId))) return base
     return `${base}\n\nNote from your review: ${note}`
   }
 
@@ -368,6 +373,7 @@ function loadFromDisk(dataDir: string, liveHeats: ReadonlySet<string>, now: numb
         out.push({
           ...task,
           status: 'stopped',
+          note: task.heatId ? reviewLostNote(task.heatId) : task.note,
           updatedAt: now
         })
       } else {

@@ -190,3 +190,16 @@ describe('decision', () => {
     expect(none.note).toBe('No lane passed every gate. Claude Code 1: failing: test; Claude Code 2: failing: test.')
   })
 })
+
+describe('countTests: tests that are switched off', () => {
+  it('counts the marks that leave tests out while they still look like cases', () => {
+    expect(countTests("describe.skip('a', () => { it('x', () => {}) })", 'a.test.ts')).toEqual({ cases: 1, assertions: 0, skipped: 1 })
+    expect(countTests("test.describe.only('a', () => {})\nxdescribe('b', () => {})", 'a.spec.ts').skipped).toBe(2)
+    expect(countTests('@unittest.skip("later")\ndef test_a(self): pass', 'test_a.py')).toEqual({ cases: 1, assertions: 0, skipped: 1 })
+  })
+
+  it('leaves alone a condition, a comment and a text', () => {
+    expect(countTests("// describe.skip\ndescribe.skipIf(isWindows)('a', () => { it('describe.skip', () => {}) })", 'a.test.ts')).toEqual({ cases: 1, assertions: 0 })
+    expect(countTests('# pytest.mark.skip\n@pytest.mark.skipif(True, reason="x")\ndef test_a(): pass', 'test_a.py')).toEqual({ cases: 1, assertions: 0 })
+  })
+})

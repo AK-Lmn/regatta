@@ -299,6 +299,45 @@ describe('parseClaudeStreamJson', () => {
   })
 })
 
+describe('the tokens of a Claude run while it works', () => {
+  it('adds up the replies so far, each once, and ends on the total of the result', async () => {
+    const reply = (id: string, output: number): string =>
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id,
+          content: [{ type: 'text', text: 'working' }],
+          usage: { input_tokens: 10, output_tokens: output, cache_creation_input_tokens: 100, cache_read_input_tokens: 9000 }
+        }
+      })
+    const lines = [
+      reply('msg_1', 1),
+      reply('msg_1', 5),
+      reply('msg_2', 20),
+      JSON.stringify({ type: 'result', usage: { input_tokens: 20, output_tokens: 90, cache_creation_input_tokens: 200 } })
+    ]
+    const seen: [number, boolean | undefined][] = []
+    const { done } = runAgent({
+      agent: 'claude',
+      command: '/bin/sh',
+      baseArgs: ['-c', `cat <<'END'\n${lines.join('\n')}\nEND`],
+      prompt: 'go',
+      cwd: process.cwd(),
+      env: {},
+      allowCommands: false,
+      onActivity: () => undefined,
+      onTokens: (total, final) => seen.push([total, final])
+    })
+    expect((await done).tokens).toBe(310)
+    expect(seen).toEqual([
+      [111, false],
+      [115, false],
+      [245, false],
+      [310, true]
+    ])
+  })
+})
+
 describe('parseCodexJson', () => {
   it('extracts message field', () => {
     const line = JSON.stringify({ message: 'Working on the task...' })

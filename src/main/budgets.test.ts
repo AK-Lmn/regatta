@@ -210,8 +210,8 @@ describe('BudgetGuard', () => {
 
     // Claude gets usage (1000) + ledger (400) = 1400
     expect(claudeState?.usedToday).toBe(1400)
-    // Codex gets usage (2000) only, ledger not added
-    expect(codexState?.usedToday).toBe(2000)
+    // Codex writes no ledger entry; its lower bound is the pre-run 2000 plus the 600 this run reported.
+    expect(codexState?.usedToday).toBe(2600)
     // Fake gets ledger (300)
     expect(fakeState?.usedToday).toBe(300)
 
@@ -302,6 +302,108 @@ describe('BudgetGuard', () => {
     expect(states[0]?.usedToday).toBe(1100)
   })
 
+  /** A run the test drives: it reports tokens when told to, and ends when told to or when it is stopped. */
+  function drivenRuns(): { run: (opts: RunOptions) => RunHandle; runs: { opts: RunOptions; stopped: boolean; end: (tokens: number) => void }[] } {
+    const runs: { opts: RunOptions; stopped: boolean; end: (tokens: number) => void }[] = []
+    return {
+      runs,
+      run: (opts) => {
+        let settle!: (result: RunResult) => void
+        const done = new Promise<RunResult>((resolve) => {
+          settle = resolve
+        })
+        const entry = {
+          opts,
+          stopped: false,
+          end: (tokens: number) => settle({ exitCode: 0, durationMs: 1, tokens, stopped: false })
+        }
+        runs.push(entry)
+        return {
+          done,
+          stop: () => {
+            entry.stopped = true
+            settle({ exitCode: null, durationMs: 1, tokens: null, stopped: true })
+          }
+        }
+      }
+    }
+  }
+
+  it('counts what other runs of the same agent have used so far, not only what was used when a run started', async () => {
+    const { guard } = makeGuard()
+    guard.set('claude', 1000)
+    const { run, runs } = drivenRuns()
+    const wrapped = guard.wrap(run)
+    const first = wrapped(makeOpts('claude'))
+    const second = wrapped(makeOpts('claude'))
+    await vi.waitFor(() => expect(runs).toHaveLength(2))
+    runs[0]!.opts.onTokens(800)
+    runs[1]!.opts.onTokens(150)
+    expect(runs.map((r) => r.stopped)).toEqual([false, false])
+    runs[1]!.opts.onTokens(300)
+    expect(runs.map((r) => r.stopped)).toEqual([false, true])
+    expect((await second.done).refused).toBe('Stopped: Claude Code passed its daily budget (1100 of 1000 tokens).')
+    // What a run that ended used still counts, and once.
+    const third = wrapped(makeOpts('claude'))
+    expect((await third.done).refused).toBe('Not started: Claude Code is past its daily budget (1100 of 1000 tokens).')
+    runs[0]!.end(800)
+    await first.done
+    expect((await guard.states())[0]?.usedToday).toBe(1100)
+  })
+
+  it('looks at the usage of Codex again after a Codex run, whose tokens are only there', async () => {
+    let tokensToday = 100
+    const { guard } = makeGuard({
+      usage: async () => emptySummary({ agents: [{ agent: 'codex', runs: 1, tokensToday, tokensMonth: tokensToday, daily: [], reported: true }] })
+    })
+    guard.set('codex', 1000)
+    const { run, runs } = drivenRuns()
+    const wrapped = guard.wrap(run)
+    const first = wrapped(makeOpts('codex'))
+    await vi.waitFor(() => expect(runs).toHaveLength(1))
+    tokensToday = 5000
+    runs[0]!.end(4900)
+    await first.done
+    expect((await guard.states())[0]?.level).toBe('over')
+    expect((await wrapped(makeOpts('codex')).done).refused).toBe('Not started: Codex is past its daily budget (5000 of 1000 tokens).')
+  })
+
+  it('lets a run keep its result when only its final count passes the budget', async () => {
+    const { guard } = makeGuard()
+    guard.set('claude', 1000)
+    const { run, runs } = drivenRuns()
+    const seen: number[] = []
+    const handle = guard.wrap(run)(makeOpts('claude', { onTokens: (total) => seen.push(total) }))
+    await vi.waitFor(() => expect(runs).toHaveLength(1))
+    runs[0]!.opts.onTokens(1200, true)
+    expect(runs[0]!.stopped).toBe(false)
+    runs[0]!.end(1200)
+    expect(await handle.done).toMatchObject({ exitCode: 0, stopped: false, tokens: 1200 })
+    expect(seen).toEqual([1200])
+    expect((await guard.states())[0]?.level).toBe('over')
+  })
+
+  it('does not hold what was used yesterday against a run that goes on after midnight', async () => {
+    let clock = new Date(2026, 5, 15, 23, 50).getTime()
+    const { guard } = makeGuard({
+      now: () => clock,
+      usage: async () => ({
+        ...emptySummary({ agents: [{ agent: 'claude', runs: 1, tokensToday: 900, tokensMonth: 900, daily: [], reported: true }] }),
+        checkedAt: clock
+      })
+    })
+    guard.set('claude', 1000)
+    const { run, runs } = drivenRuns()
+    const handle = guard.wrap(run)(makeOpts('claude'))
+    await vi.waitFor(() => expect(runs).toHaveLength(1))
+    clock += 20 * 60_000
+    runs[0]!.opts.onTokens(200)
+    expect(runs[0]!.stopped).toBe(false)
+    runs[0]!.opts.onTokens(1100)
+    expect(runs[0]!.stopped).toBe(true)
+    await handle.done
+  })
+
   it('stops a run when the same failing command fails the same way 3 times in a row, ignoring durations', async () => {
     const { guard } = makeGuard()
     const base25 = Array.from({ length: 25 }, (_, i) => `failure line ${i + 1}`).join('\n')
@@ -377,5 +479,249 @@ describe('BudgetGuard', () => {
     const a = normalizeCommandOutput('  3 failing tests in 0.84s (12ms) at 2026-06-15T14:22:01.123Z  ')
     const b = normalizeCommandOutput('3   failing tests in 1.92s (450ms) at 2026-06-15T14:22:09.999Z')
     expect(a).toBe(b)
+  })
+})
+
+describe('BudgetGuard review regressions', () => {
+  function driven(): { run: (opts: RunOptions) => RunHandle; runs: { opts: RunOptions; stopped: boolean; end: (tokens: number) => void }[] } {
+    const runs: { opts: RunOptions; stopped: boolean; end: (tokens: number) => void }[] = []
+    return {
+      runs,
+      run: (opts) => {
+        let settle!: (result: RunResult) => void
+        const done = new Promise<RunResult>((resolve) => {
+          settle = resolve
+        })
+        const entry = {
+          opts,
+          stopped: false,
+          end: (tokens: number) => settle({ exitCode: 0, durationMs: 1, tokens, stopped: false })
+        }
+        runs.push(entry)
+        return {
+          done,
+          stop: () => {
+            entry.stopped = true
+            settle({ exitCode: null, durationMs: 1, tokens: null, stopped: true })
+          }
+        }
+      }
+    }
+  }
+
+  function codexSummary(tokensToday: number, clock: number): UsageSummary {
+    return emptySummary({
+      agents: [{ agent: 'codex', runs: 1, tokensToday, tokensMonth: tokensToday, daily: [], reported: true }],
+      checkedAt: clock
+    })
+  }
+
+  async function makeTempGuard(overrides: Partial<BudgetDeps>): Promise<{ guard: BudgetGuard; dataDir: string }> {
+    const dataDir = await mkdtemp(join(tmpdir(), 'regatta-budget-review-'))
+    const guard = new BudgetGuard({
+      dataDir,
+      usage: async () => emptySummary(),
+      agentName: (agent) => AGENTS[agent]?.name ?? agent,
+      emit: () => undefined,
+      now: () => NOW,
+      ...overrides
+    })
+    return { guard, dataDir }
+  }
+
+  it('refuses a new positive-token run when the budget is exactly full', async () => {
+    const { guard, dataDir } = await makeTempGuard({})
+    try {
+      guard.set('claude', 1000)
+      const { run, runs } = driven()
+      const wrapped = guard.wrap(run)
+      const first = wrapped(makeOpts('claude'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      runs[0]!.opts.onTokens(1000)
+      runs[0]!.end(1000)
+      const firstResult = await first.done
+      const second = wrapped(makeOpts('claude'))
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      if (runs[1]) runs[1].end(10)
+      const secondResult = await second.done
+      expect(firstResult.stopped).toBe(false)
+      expect(runs).toHaveLength(1)
+      expect(secondResult.refused).toContain('budget is full')
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('uses current Codex usage for a parallel start inside the usage-cache window', async () => {
+    const clock = NOW
+    let tokensToday = 100
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () => codexSummary(tokensToday, clock),
+      now: () => clock
+    })
+    try {
+      guard.set('codex', 1000)
+      const { run, runs } = driven()
+      const wrapped = guard.wrap(run)
+      const first = wrapped(makeOpts('codex'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      tokensToday = 1100
+      const second = wrapped(makeOpts('codex'))
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      if (runs[1]) runs[1].end(10)
+      const secondResult = await second.done
+      expect(runs).toHaveLength(1)
+      expect(secondResult.refused).toContain('Not started')
+      runs[0]!.end(1000)
+      await first.done
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not use a scan already in flight as a Codex preflight', async () => {
+    let clock = NOW
+    let tokensToday = 100
+    let calls = 0
+    let releaseSlow!: (summary: UsageSummary) => void
+    const slow = new Promise<UsageSummary>((resolve) => {
+      releaseSlow = resolve
+    })
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () => {
+        calls += 1
+        if (calls === 2) return slow
+        return codexSummary(tokensToday, clock)
+      },
+      now: () => clock
+    })
+    try {
+      guard.set('codex', 1000)
+      await guard.states()
+      expect(calls).toBe(1)
+      clock += 61_000
+      const states = guard.states()
+      await vi.waitFor(() => expect(calls).toBe(2))
+
+      const { run, runs } = driven()
+      const wrapped = guard.wrap(run)
+      const first = wrapped(makeOpts('codex'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      tokensToday = 1100
+      const second = wrapped(makeOpts('codex'))
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      if (runs[1]) runs[1].end(10)
+      const secondResult = await second.done
+      expect(calls).toBeGreaterThanOrEqual(4)
+      expect(runs).toHaveLength(1)
+      expect(secondResult.refused).toContain('Not started')
+
+      releaseSlow(codexSummary(100, clock))
+      await states
+      runs[0]!.end(1000)
+      await first.done
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('never lets a scan that began before a Codex run ended become the fresh usage after it', async () => {
+    let clock = NOW
+    let calls = 0
+    let releaseSlow!: (summary: UsageSummary) => void
+    const slow = new Promise<UsageSummary>((resolve) => {
+      releaseSlow = resolve
+    })
+    let ended = false
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () => {
+        calls += 1
+        if (calls <= 2) return codexSummary(100, clock)
+        if (calls === 3) return slow
+        return codexSummary(ended ? 5000 : 100, clock)
+      },
+      now: () => clock
+    })
+    try {
+      guard.set('codex', 1000)
+      const { run, runs } = driven()
+      const wrapped = guard.wrap(run)
+      await guard.states()
+      expect(calls).toBe(1)
+      const first = wrapped(makeOpts('codex'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      expect(calls).toBe(2)
+      clock += 61_000
+      const states = guard.states()
+      await vi.waitFor(() => expect(calls).toBe(3))
+      runs[0]!.end(4900)
+      ended = true
+      releaseSlow(codexSummary(100, clock))
+      await first.done
+      await states
+
+      const second = wrapped(makeOpts('codex'))
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      if (runs[1]) runs[1].end(10)
+      const secondResult = await second.done
+      expect(runs).toHaveLength(1)
+      expect(secondResult.refused).toContain('Not started')
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('writes tokens reported before and after midnight to their own ledger days', async () => {
+    let clock = new Date(2026, 5, 15, 23, 50).getTime()
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () =>
+        emptySummary({
+          agents: [{ agent: 'claude', runs: 1, tokensToday: 900, tokensMonth: 900, daily: [], reported: true }],
+          checkedAt: clock
+        }),
+      now: () => clock
+    })
+    try {
+      guard.set('claude', 1000)
+      const { run, runs } = driven()
+      const handle = guard.wrap(run)(makeOpts('claude'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      runs[0]!.opts.onTokens(100)
+      clock += 20 * 60_000
+      runs[0]!.opts.onTokens(150)
+      runs[0]!.end(150)
+      await handle.done
+      const raw = JSON.parse(await readFile(join(dataDir, 'budgets.json'), 'utf8')) as { ledger: Record<string, Record<string, number>> }
+      expect(raw.ledger['2026-06-15']?.claude ?? 0).toBe(100)
+      expect(raw.ledger['2026-06-16']?.claude ?? 0).toBe(50)
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('starts again from a lower cumulative count without making a negative day', async () => {
+    let clock = new Date(2026, 5, 15, 23, 50).getTime()
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () => emptySummary({ checkedAt: clock }),
+      now: () => clock
+    })
+    try {
+      guard.set('claude', 1000)
+      const { run, runs } = driven()
+      const handle = guard.wrap(run)(makeOpts('claude'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      runs[0]!.opts.onTokens(100)
+      clock += 20 * 60_000
+      runs[0]!.opts.onTokens(20)
+      clock += 10 * 60_000
+      runs[0]!.opts.onTokens(50)
+      runs[0]!.end(50)
+      await handle.done
+      const raw = JSON.parse(await readFile(join(dataDir, 'budgets.json'), 'utf8')) as { ledger: Record<string, Record<string, number>> }
+      expect(raw.ledger['2026-06-15']?.claude ?? 0).toBe(100)
+      expect(raw.ledger['2026-06-16']?.claude ?? 0).toBe(30)
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
   })
 })

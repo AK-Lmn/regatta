@@ -354,3 +354,12 @@ describe('a command that cannot be stopped', () => {
     expect(fine.stuck).toBeUndefined()
   }, 30000)
 })
+
+describe('the tail of an output that is one very long line', () => {
+  it('is short enough to hand to the next agent on its command line', () => {
+    const kept = tail(`start${'x'.repeat(2_000_000)}\nError: the end`)
+    expect(kept.length).toBeLessThanOrEqual(16 * 1024)
+    expect(kept.startsWith('…x')).toBe(true)
+    expect(kept.endsWith('x\nError: the end')).toBe(true)
+  })
+})

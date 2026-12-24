@@ -154,7 +154,7 @@ interface CodexCacheEntry {
   kind: 'codex'
   size: number
   mtimeMs: number
-  sessionTokens: number
+  days: Array<[string, number]>
   readings: LimitsReading[]
   ok: boolean
 }
@@ -291,33 +291,39 @@ async function readClaudeFileCached(path: string): Promise<ClaudeFileUsage> {
  */
 async function readCodexFileCached(
   path: string
-): Promise<{ sessionTokens: number; readings: LimitsReading[]; ok: boolean }> {
+): Promise<{ days: Map<string, number>; readings: LimitsReading[]; ok: boolean }> {
   let size: number
   let mtimeMs: number
   try {
     const info = await nodeFsPromises.stat(path)
     if (!info.isFile()) {
       usageFileCache.delete(path)
-      return { sessionTokens: 0, readings: [], ok: false }
+      return { days: new Map(), readings: [], ok: false }
     }
     size = info.size
     mtimeMs = info.mtimeMs
   } catch {
     usageFileCache.delete(path)
-    return { sessionTokens: 0, readings: [], ok: false }
+    return { days: new Map(), readings: [], ok: false }
   }
   const hit = usageFileCache.get(path)
   if (hit && hit.kind === 'codex' && hit.size === size && hit.mtimeMs === mtimeMs) {
     touchCacheEntry(path, hit)
-    return { sessionTokens: hit.sessionTokens, readings: hit.readings.map((r) => ({ ...r })), ok: hit.ok }
+    return { days: new Map(hit.days), readings: hit.readings.map((r) => ({ ...r })), ok: hit.ok }
   }
-  let sessionTokens = 0
+  const tokenReadings: Array<{ seenAt: number; tokens: number; order: number }> = []
   const readings: LimitsReading[] = []
   const read = await eachJsonLine(path, (line, mtime) => {
     const payload = record(line['payload'])
     const info = (payload ? record(payload['info']) : null) ?? record(line['info'])
     const total = info ? record(info['total_token_usage']) : null
-    if (total) sessionTokens = num(total['input_tokens']) + num(total['output_tokens'])
+    if (total) {
+      tokenReadings.push({
+        seenAt: epochMs(line['timestamp']) ?? mtime,
+        tokens: num(total['input_tokens']) + num(total['output_tokens']),
+        order: tokenReadings.length
+      })
+    }
 
     const rateLimits = (payload ? record(payload['rate_limits']) : null) ?? record(line['rate_limits'])
     const primary = rateLimits ? record(rateLimits['primary']) : null
@@ -333,17 +339,25 @@ async function readCodexFileCached(
   })
   if (!read) {
     usageFileCache.delete(path)
-    return { sessionTokens: 0, readings: [], ok: false }
+    return { days: new Map(), readings: [], ok: false }
+  }
+  tokenReadings.sort((a, b) => a.seenAt - b.seenAt || a.order - b.order)
+  const days = new Map<string, number>()
+  let before = 0
+  for (const reading of tokenReadings) {
+    const increase = reading.tokens - before
+    if (increase > 0) addTokens(days, dayKey(reading.seenAt), increase)
+    before = reading.tokens
   }
   storeCacheEntry(path, {
     kind: 'codex',
     size,
     mtimeMs,
-    sessionTokens,
+    days: [...days],
     readings: readings.map((r) => ({ ...r })),
     ok: true
   })
-  return { sessionTokens, readings, ok: true }
+  return { days, readings, ok: true }
 }
 
 /** Claude Code transcripts, one run per transcript, with each reply counted once across them all. */
@@ -437,7 +451,7 @@ async function codexTotals(codexHome: string, now: number): Promise<{ totals: To
         const cached = await readCodexFileCached(full)
         if (!cached.ok) continue
         if (isCurrentMonth) totals.runs += 1
-        addTokens(totals.days, key, cached.sessionTokens)
+        for (const [day, tokens] of cached.days) addTokens(totals.days, day, tokens)
         for (const reading of cached.readings) readings.push({ ...reading })
       }
     }
