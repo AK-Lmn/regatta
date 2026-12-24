@@ -81,7 +81,12 @@ async function resolveForWrite(root: string, rel: string): Promise<string> {
   const parent = await fs.realpath(dirname(target))
   if (!inside(base, parent)) throw outsideProject()
   const existing = await realOrNull(target)
-  if (existing === null) return join(parent, basename(target))
+  if (existing === null) {
+    // Writing to a link whose target is missing makes that target, wherever it is.
+    const link = await fs.readlink(target).catch(() => null)
+    if (link !== null) throw new Error('That file is a link to a file that does not exist')
+    return join(parent, basename(target))
+  }
   if (!inside(base, existing)) throw outsideProject()
   return existing
 }

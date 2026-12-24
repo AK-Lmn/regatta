@@ -88,6 +88,19 @@ describe('paths that leave the project', () => {
   })
 })
 
+describe('writeFile through a broken link', () => {
+  it('makes no file outside the root', async () => {
+    symlinkSync(join(outside, 'made.txt'), join(root, 'broken-link.txt'))
+    try {
+      await expect(writeFile(root, 'broken-link.txt', 'no', root)).rejects.toThrow('That file is a link to a file that does not exist')
+      expect(readdirSync(outside)).toEqual(['secret.txt'])
+    } finally {
+      rmSync(join(root, 'broken-link.txt'))
+      rmSync(join(outside, 'made.txt'), { force: true })
+    }
+  })
+})
+
 describe('readFile', () => {
   it('returns text', async () => {
     const file = await readFile(root, 'src/index.ts')
