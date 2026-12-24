@@ -105,8 +105,8 @@ describe('step names from terminal input', () => {
     { chunks: ['\x1b', 'Open it\r'], name: 'Open it' },
     { chunks: ['\x1bOpen it\r'], name: 'Open it' },
     { chunks: ['\x1b', 'O', 'p', 'e', 'n\r'], name: 'Open' },
-    { chunks: ['\x1b', '[Done] next\r'], name: '[Done] next' },
-    { chunks: ['\x1b', '[D', '\x1b', 'OA', 'abc\r'], name: 'abc' },
+    { chunks: ['\x1b', '[', 'D', 'a\x1b', 'O', 'A', 'bc\r'], name: 'abc' },
+    { chunks: ['\x1bO', 'a\r'], name: 'Oa' },
     { chunks: ['\x1b', '[200~pasted\x1b[201~\r'], name: 'pasted' },
     { chunks: ['test\x1b[', '1;5D\x1bO', 'A!\r'], name: 'test!' },
     { chunks: ['ab\x7f\x1b[', '\x03', 'new [text]\r'], name: 'new [text]' }
