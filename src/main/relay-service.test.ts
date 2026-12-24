@@ -173,6 +173,25 @@ describe('RelayService: continue in another agent', () => {
     expect(typed.endsWith('\r')).toBe(true)
   })
 
+  it('preserves the leading status column for both unstaged files in the brief', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'regatta-relay-status-'))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo })
+      const files = ['a.txt', 'b.txt']
+      for (const file of files) writeFileSync(join(repo, file), 'one\n')
+      execFileSync('git', ['add', ...files], { cwd: repo })
+      execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd: repo })
+      for (const file of files) writeFileSync(join(repo, file), 'two\n')
+
+      const s = fakeSessions([{ ...session('aaa', LIMIT), cwd: repo }])
+      const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+      await relay.continueIn('aaa', 'codex')
+      expect(s.written.map((w) => w.text).join('')).toContain('\n M a.txt\n M b.txt\n')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
   it('ignores inherited git routing variables when reading status and diff for the brief', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'regatta-relay-repo-'))
     const decoy = mkdtempSync(join(tmpdir(), 'regatta-relay-decoy-'))
