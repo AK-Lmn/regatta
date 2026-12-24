@@ -103,3 +103,19 @@ describe('an agent a guard stopped', () => {
   }, 60000)
 })
 
+describe('a measurement of a running lane that failed', () => {
+  it('leaves no error on a lane that was then measured, checked and passed', async () => {
+    const { heat, lane } = await race(repoWith({}), async (cwd, opts) => {
+      // Git cannot read this index, until the agent is nearly finished.
+      const index = join(sh(['rev-parse', '--absolute-git-dir'], cwd).trim(), 'index')
+      renameSync(index, `${index}.good`)
+      writeFileSync(index, 'not an index')
+      await new Promise((resolve) => setTimeout(resolve, 3000))
+      renameSync(`${index}.good`, index)
+      void done(cwd, opts)
+    })
+    expect(heat.decision?.kind).toBe('winner')
+    expect(lane.error).toBeNull()
+  }, 60000)
+})
+

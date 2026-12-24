@@ -1168,6 +1168,8 @@ export class NightWatch {
     run.tip = committed
     this.persist()
     run.diff = await diffBetween(cwd, own.base, committed)
+    // What a live measurement could not read is settled by this one.
+    run.error = null
     this.touch(runtime)
 
     // Checks never run in the run's own folder, which the user can open: they run in a temporary

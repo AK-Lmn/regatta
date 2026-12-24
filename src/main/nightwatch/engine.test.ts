@@ -606,6 +606,31 @@ describe('a run whose agent the daily budget stopped', () => {
 })
 
 describe('live diff sampler', () => {
+  it('leaves no error on a run that was then measured, checked and passed', async () => {
+    let restore = (): void => undefined
+    const harness = makeHarness(['claude'], {
+      claude: {
+        delayMs: 6500,
+        write: (cwd) => {
+          restore()
+          finished(cwd)
+        }
+      }
+    })
+    harness.engine.addTask(task('measured badly'))
+    const { nights } = await harness.engine.schedule('now')
+    const run = (): NightTaskRun => night(harness, nights[0]!.id).runs[0]!
+    await waitFor('the agent to start', () => harness.runs.length === 1)
+    const index = join(sh(['rev-parse', '--absolute-git-dir'], harness.runs[0]!.cwd).trim(), 'index')
+    const good = readFileSync(index)
+    restore = () => writeFileSync(index, good)
+    writeFileSync(index, 'not an index')
+    await waitFor('the failed measurement', () => Boolean(run().error))
+    await waitFor('the night to end', () => night(harness, nights[0]!.id).status === 'finished')
+    expect(run().status).toBe('ready')
+    expect(run().error).toBeNull()
+  }, 60000)
+
   it('keeps the last good DiffStat of 7 changed files and sets run.error when the index is corrupted, then clears the error when repaired', async () => {
     const harness = makeHarness(['claude', 'codex'], {
       claude: {
