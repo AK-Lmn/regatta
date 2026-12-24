@@ -106,7 +106,7 @@ describe('RelayService: resume at reset', () => {
     await new Promise((done) => setTimeout(done, 150))
     expect(s.written.map((w) => w.text)).toEqual(['continue', '\r'])
     expect(s.written.every((w) => w.fromUser === false)).toBe(true)
-    expect(s.get('aaa')?.limit?.resumeScheduled).toBe(false)
+    expect(s.get('aaa')?.limit).toBeNull()
   })
 
   it('refuses to schedule without a reset time', () => {

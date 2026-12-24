@@ -21,6 +21,14 @@ const STEP_START_CEILING_MS = 30_000
 /** The hook answer must come before the agent's own 30 second wait for it ends. */
 const HOOK_START_CEILING_MS = 25_000
 
+/** Extra control for input that must not reach the pane after it was cancelled. */
+export interface WriteControl {
+  /** Checked again after time in the queue, so cancelled input never reaches the pane. */
+  cancelled?: () => boolean
+  /** The input reached the pane. */
+  delivered?: () => void
+}
+
 /** Input waiting for the opening checkpoint (or queued behind input that is). */
 interface QueuedInput {
   data: string
@@ -29,6 +37,7 @@ interface QueuedInput {
   submit: boolean
   /** The line Enter submitted, for the step label and the slash-command rule. */
   submitted: string
+  control?: WriteControl
 }
 
 interface Session {
@@ -58,8 +67,8 @@ interface Session {
   opening: Promise<void> | null
   /** Bumped when pending input is cancelled (Ctrl-C) or the session goes away. */
   epoch: number
-  /** Set when the user acted on the limit message now on screen, so it must not come back. */
-  limitHandled: boolean
+  /** The limit message the user acted on, so it must not come back while it stays on screen. */
+  limitHandled: LimitInfo | null
 }
 
 /** How far apart two readings of one counted down reset time ("in 2h 10m", then "in 2h 9m") can be. */
@@ -75,6 +84,13 @@ function sameLimit(found: LimitInfo, known: LimitInfo | null): boolean {
   if (found.resetsAt === null || known.resetsAt === null) return false
   if (!known.resumeScheduled && known.resetsAt <= Date.now()) return false
   return found.text === known.text || Math.abs(found.resetsAt - known.resetsAt) <= SAME_RESET_MS
+}
+
+/** True when `found` is the same on-screen message the user already acted on. */
+function sameHandledLimit(found: LimitInfo, known: LimitInfo): boolean {
+  if (found.text === known.text) return true
+  if (found.resetsAt === null || known.resetsAt === null) return false
+  return Math.abs(found.resetsAt - known.resetsAt) <= SAME_RESET_MS
 }
 
 export interface SessionDeps {
@@ -125,6 +141,8 @@ export class SessionManager {
   private ticker: NodeJS.Timeout
   /** Told when the user types into a pane. The relay service uses it to cancel a scheduled resume. */
   onUserInput: ((id: string) => void) | null = null
+  /** Told when a pane goes away. */
+  onSessionRemoved: ((id: string) => void) | null = null
 
   constructor(private readonly deps: SessionDeps) {
     this.ticker = setInterval(() => this.tickAll(), 1000)
@@ -188,7 +206,7 @@ export class SessionManager {
       draining: false,
       opening: null,
       epoch: 0,
-      limitHandled: false
+      limitHandled: null
     }
     this.sessions.set(id, session)
     this.launch(session, agent)
@@ -267,9 +285,9 @@ export class SessionManager {
     if (session.info.agent === 'shell') return
     const found = detectLimit(screen, Date.now())
     if (found) {
-      // The user already acted on the message on this screen: it must not come back until it
-      // has scrolled away, even when the same message reads differently as the screen moves.
-      if (session.limitHandled) return
+      // The user already acted on this message: it must not come back until it has scrolled away,
+      // even when the same message reads differently as its countdown moves. A different limit below it is new.
+      if (session.limitHandled && sameHandledLimit(found, session.limitHandled)) return
       if (sameLimit(found, session.info.limit)) return
       session.info.limit = found
       this.deps.emit('session:limit', { id: session.info.id, limit: found })
@@ -278,7 +296,7 @@ export class SessionManager {
       return
     }
     // No message on screen, so a later one is a new limit.
-    session.limitHandled = false
+    session.limitHandled = null
     if (session.info.limit) {
       session.info.limit = null
       this.deps.emit('session:limit', { id: session.info.id, limit: null })
@@ -292,7 +310,8 @@ export class SessionManager {
   dismissLimit(id: string): void {
     const s = this.sessions.get(id)
     if (!s) return
-    s.limitHandled = detectLimit(readScreen(s), Date.now()) !== null
+    const handled = s.info.limit ?? detectLimit(readScreen(s), Date.now())
+    s.limitHandled = handled ? { ...handled } : null
     if (s.info.limit) {
       s.info.limit = null
       this.deps.emit('session:limit', { id, limit: null })
@@ -417,10 +436,10 @@ export class SessionManager {
   }
 
   private deliver(s: Session, job: QueuedInput): void {
-    if (!s.pty) return
+    if (!s.pty || job.control?.cancelled?.()) return
     s.pty.write(job.data)
     this.applyStatus(s, s.tracker.onInput(job.data))
-    if (job.fromUser) this.onUserInput?.(s.info.id)
+    job.control?.delivered?.()
   }
 
   /** Cancels input that is still waiting for its checkpoint (Ctrl-C, or the session going away). */
@@ -455,9 +474,11 @@ export class SessionManager {
     }
   }
 
-  write(id: string, data: string, fromUser = true): void {
+  write(id: string, data: string, fromUser = true, control?: WriteControl): void {
     const s = this.sessions.get(id)
     if (!s?.pty) return
+    // Once accepted this is the person's input, whether it can be delivered now or has to wait.
+    if (fromUser) this.onUserInput?.(id)
     // Ctrl-C passes straight through and cancels a submit that is still waiting for its checkpoint.
     const interrupt = data.includes('\x03')
     if (interrupt) this.cancelQueued(s)
@@ -469,7 +490,7 @@ export class SessionManager {
       } else if (ch === '\x7f' || ch === '\b') s.typed = s.typed.slice(0, -1)
       else if (ch >= ' ') s.typed += ch
     }
-    const job: QueuedInput = { data, fromUser, submit: /[\r\n]/.test(data), submitted }
+    const job: QueuedInput = { data, fromUser, submit: /[\r\n]/.test(data), submitted, control }
     // Pressing Enter on an idle agent starts its work. The opening checkpoint must exist before the
     // agent can touch a file, so the Enter (and anything typed after it) waits for the snapshot.
     const waits = job.submit && this.needsStep(s)
@@ -526,6 +547,7 @@ export class SessionManager {
     s.screen.dispose()
     this.sessions.delete(id)
     this.deps.emit('session:removed', { id })
+    this.onSessionRemoved?.(id)
   }
 
   async restart(id: string): Promise<SessionInfo> {

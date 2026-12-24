@@ -69,7 +69,7 @@ async function setup(stepStart?: () => Promise<void> | void): Promise<{
     createWorktree: async () => {
       throw new Error('not used')
     },
-    ...(stepStart ? { steps: { start: stepStart, end: () => undefined } } : {})
+    ...(stepStart ? { stepCeilingMs: 2 * HOUR, steps: { start: stepStart, end: () => undefined } } : {})
   })
   managers.push(manager)
   const relay = new RelayService({ sessions: manager, emitLimit: () => undefined })
