@@ -131,6 +131,27 @@ describe('Notifier', () => {
     )
   })
 
+  it.each([
+    { duration: 25_000, focused: false, expected: 1 },
+    { duration: 15_000, focused: false, expected: 0 },
+    { duration: 25_000, focused: true, expected: 0 }
+  ])('tracks a turn started in front (duration=$duration, focused at end=$focused)', ({ duration, focused, expected }) => {
+    const c = clock()
+    const opts = { now: c.now, windowFocused: true }
+    const factory = vi.fn((opts) => ({ show: vi.fn(), onclick: opts.onClick }))
+    const notifier = new Notifier(makeDeps(makeSession(), opts), factory)
+    const working: SessionStatus = { state: 'working', since: c.now(), reason: 'working', source: 'output' }
+
+    notifier.onStatus('s1', working, null)
+    expect(factory).not.toHaveBeenCalled()
+    c.advance(duration)
+    opts.windowFocused = focused
+    notifier.onStatus('s1', { state: 'idle', since: c.now(), reason: 'turn finished', source: 'hook' }, working)
+
+    expect(factory).toHaveBeenCalledTimes(expected)
+    if (expected) expect(factory).toHaveBeenCalledWith(expect.objectContaining({ title: 'Claude Code is ready' }))
+  })
+
   it('focused window suppresses notification', () => {
     const c = clock()
     const session = makeSession()

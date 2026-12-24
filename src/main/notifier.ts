@@ -41,7 +41,6 @@ export class Notifier {
 
   onStatus(id: string, status: SessionStatus, previous: SessionStatus | null): void {
     if (!this.deps.prefs().notifications) return
-    if (this.deps.windowFocused()) return
 
     const session = this.deps.session(id)
     if (!session) return
@@ -95,7 +94,7 @@ export class Notifier {
       }
     }
 
-    if (!shouldNotify) return
+    if (!shouldNotify || this.deps.windowFocused()) return
 
     const last = this.lastNotify.get(id)
     const t = this.now()

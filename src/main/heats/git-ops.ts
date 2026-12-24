@@ -1125,7 +1125,7 @@ export async function countTestsAt(cwd: string, rev: string): Promise<TestCounts
   const paths = listed.split('\0').filter((name) => name.length > 0 && isTestFile(name))
   const counts: TestCounts = {}
   await mapLimit(paths, 8, async (path) => {
-    counts[path] = countTests(await git(['show', `${rev}:${path}`], top))
+    counts[path] = countTests(await git(['show', `${rev}:${path}`], top), path)
   })
   return counts
 }

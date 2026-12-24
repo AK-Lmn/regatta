@@ -108,10 +108,21 @@ export function isTestFile(path: string): boolean {
   )
 }
 
-/** Counts test cases and assertions in one file's text. */
-export function countTests(text: string): { cases: number; assertions: number } {
-  const cases = (text.match(/\b(?:it|test)\s*\(|\bdef test_|\bfunc Test/g) ?? []).length
-  const assertions = (text.match(/\bexpect\s*\(|\bassert/g) ?? []).length
+// Everything that is not code. A regular expression counts too: a quote, a backtick or /* inside one
+// would otherwise hide the tests after it. The groups are strings and comments that never end. They stay
+// in the count, and because each is taken in one piece the search stays fast on any file.
+const JS_NOT_CODE =
+  /(?<=(?:^|[\n(,=:[!&|?{};>+]|\b(?:return|typeof|case|await|yield|else))[ \t]{0,99})\/(?![*\/])(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n]){0,200}\]|[^\/\\[\r\n]){1,200}\/|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60|("(?:\\[\s\S]|[^"\\\r\n])*|'(?:\\[\s\S]|[^'\\\r\n])*|\x60[\s\S]*|\/\*[\s\S]*)/g
+const PYTHON_NOT_CODE =
+  /"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|("""[\s\S]*|'''[\s\S]*)|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|#[^\r\n]*|("(?:\\[\s\S]|[^"\\\r\n])*|'(?:\\[\s\S]|[^'\\\r\n])*)/g
+
+/** Counts familiar test and assertion markers, ignoring comments and strings in Python and JS/TS files. */
+export function countTests(text: string, path: string): { cases: number; assertions: number } {
+  let code = text
+  if (/\.py$/i.test(path)) code = code.replace(PYTHON_NOT_CODE, ' $1$2')
+  else if (/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(path)) code = code.replace(JS_NOT_CODE, ' $1')
+  const cases = (code.match(/\b(?:it|test)\s*\(|\bdef test_|\bfunc Test/g) ?? []).length
+  const assertions = (code.match(/\bexpect\s*\(|\bassert/g) ?? []).length
   return { cases, assertions }
 }
 
