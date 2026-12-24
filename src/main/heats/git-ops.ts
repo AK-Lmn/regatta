@@ -1117,13 +1117,24 @@ export async function commitCount(cwd: string, from: string, to: string): Promis
  * Test files at a revision and how many cases and assertions each one holds. Names are read
  * exactly as stored (NUL separated, whole tree, never quoted), contents with `git show` from the
  * repository top level. A name that cannot be read throws: a silently shorter list would let a
- * lane delete protected tests without the integrity gate noticing.
+ * lane delete protected tests without the integrity gate noticing. A submodule in a test folder has no
+ * text here and is left out. A file too large to read (a recording, not a test) is listed with nothing
+ * in it, so that deleting it still shows.
  */
 export async function countTestsAt(cwd: string, rev: string): Promise<TestCounts> {
   const top = (await git(['rev-parse', '--show-toplevel'], cwd)).trim()
-  const listed = await git(['ls-tree', '--full-tree', '-r', '-z', '--name-only', rev], top)
-  const paths = listed.split('\0').filter((name) => name.length > 0 && isTestFile(name))
+  const listed = await git(['ls-tree', '--full-tree', '-r', '-l', '-z', rev], top)
   const counts: TestCounts = {}
+  const paths: string[] = []
+  for (const entry of listed.split('\0')) {
+    // "<mode> <type> <id> <size>", a tab, and the name.
+    const tab = entry.indexOf('\t')
+    const path = entry.slice(tab + 1)
+    const [, type, , size] = entry.slice(0, tab).split(/ +/)
+    if (type !== 'blob' || !isTestFile(path)) continue
+    if (Number(size) > MAX_BUFFER) counts[path] = { cases: 0, assertions: 0 }
+    else paths.push(path)
+  }
   await mapLimit(paths, 8, async (path) => {
     counts[path] = countTests(await git(['show', `${rev}:${path}`], top), path)
   })

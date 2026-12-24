@@ -196,9 +196,9 @@ describe('working in a lane worktree', () => {
 
   it('lets a read failure through instead of dropping the file', async () => {
     const repo = makeRepo()
-    // The tree names a test path whose content git cannot show (a submodule entry with no object).
-    sh(['update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},test/gone.test.js`], repo)
-    sh([...IDENTITY, 'commit', '-m', 'unreadable entry'], repo)
+    // The tree names a test file whose content git no longer has.
+    const id = sh(['rev-parse', 'HEAD:test/cart.test.js'], repo).trim()
+    rmSync(join(repo, '.git', 'objects', id.slice(0, 2), id.slice(2)), { force: true })
     await expect(countTestsAt(repo, 'HEAD')).rejects.toThrow()
   }, 30000)
 })

@@ -103,6 +103,25 @@ describe('an agent a guard stopped', () => {
   }, 60000)
 })
 
+describe('a test folder with something in it that is not a test', () => {
+  it('can hold a submodule', async () => {
+    const library = repoWith({ 'lib.js': 'lib\n' })
+    const repo = repoWith({ 'test/a.test.js': "it('a', () => { expect(1).toBe(1) })\n" })
+    sh(['submodule', 'add', '-q', library, 'test/library'], repo)
+    sh(['commit', '-q', '-m', 'a library for the tests'], repo)
+    const { heat } = await race(repo, done)
+    expect(heat.error).toBeNull()
+    expect(heat.decision?.kind).toBe('winner')
+  }, 60000)
+
+  it('can hold a file of more than 8 MB', async () => {
+    const repo = repoWith({ 'test/fixtures/recording.bin': 'x'.repeat(9 * 1024 * 1024) })
+    const { heat } = await race(repo, done)
+    expect(heat.error).toBeNull()
+    expect(heat.decision?.kind).toBe('winner')
+  }, 60000)
+})
+
 describe('a measurement of a running lane that failed', () => {
   it('leaves no error on a lane that was then measured, checked and passed', async () => {
     const { heat, lane } = await race(repoWith({}), async (cwd, opts) => {
