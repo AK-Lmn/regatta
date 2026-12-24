@@ -453,8 +453,8 @@ export class AgentToolStore {
     }
     this.activeStops.add(stopNow)
 
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrRemainder += chunk.toString('utf8')
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      stderrRemainder += chunk
       const parts = stderrRemainder.split('\n')
       stderrRemainder = parts.pop() ?? ''
       for (const part of parts) {
@@ -464,8 +464,8 @@ export class AgentToolStore {
       }
     })
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutRemainder += chunk.toString('utf8')
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      stdoutRemainder += chunk
       const parts = stdoutRemainder.split('\n')
       stdoutRemainder = parts.pop() ?? ''
       for (const part of parts) {

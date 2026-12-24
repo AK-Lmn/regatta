@@ -198,6 +198,37 @@ describe('AgentToolStore', () => {
     expect(() => store.setEnabled('notes-mcp', true)).toThrow(/Verify this server/)
   })
 
+  it.each(['stdout', 'stderr'])('preserves UTF-8 characters split across writes on %s', async (stream) => {
+    const { store } = makeStore()
+    const script = join(makeTempDir(), 'split.mjs')
+    writeFileSync(script, `import { createInterface } from 'node:readline'
+const lines = createInterface({ input: process.stdin })
+for await (const line of lines) {
+  const { id, method } = JSON.parse(line)
+  if (method === 'initialize') {
+    const result = { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'split', version: '1' } }
+    console.log(JSON.stringify({ jsonrpc: '2.0', id, result }))
+  } else if (method === 'tools/list') {
+    const result = { tools: [{ name: 'menu', description: 'The café menu' }] }
+    const fail = process.argv[2] === 'stderr'
+    const output = fail ? process.stderr : process.stdout
+    const text = fail ? 'café' : JSON.stringify({ jsonrpc: '2.0', id, result })
+    const bytes = Buffer.from(text + '\\n')
+    const split = bytes.indexOf('é') + 1
+    output.write(bytes.subarray(0, split))
+    await new Promise(resolve => setTimeout(resolve, 200))
+    output.write(bytes.subarray(split))
+    if (fail) console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Unavailable' } }))
+  }
+}
+`)
+    store.save({ name: 'split', command: process.execPath, args: [script, stream], env: {}, agents: ['claude'] })
+    const res = await store.verify('split')
+    expect(res.ok).toBe(stream === 'stdout')
+    if (res.ok) expect(res.server.verified?.tools[0]?.description).toBe('The café menu')
+    else expect(res.stderr).toContain('café')
+  })
+
   it('follows tools/list pagination up to 10 pages and truncates long descriptions to 300 chars', async () => {
     const { store } = makeStore()
     store.save({
