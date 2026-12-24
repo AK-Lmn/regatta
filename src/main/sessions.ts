@@ -8,6 +8,7 @@ import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, 
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { StatusTracker } from './status/tracker'
+import { typedText, type HeldKey } from './typed-text'
 
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
@@ -53,6 +54,7 @@ interface Session {
   screenTimer: NodeJS.Timeout | null
   /** What the user is typing on the current line, and the last line they submitted. */
   typed: string
+  heldKey: HeldKey
   lastPrompt: string
   /** A checkpoint step is open (or its start is in flight) for this session. */
   stepOpen: boolean
@@ -198,6 +200,7 @@ export class SessionManager {
       flushTimer: null,
       screenTimer: null,
       typed: '',
+      heldKey: { text: '', at: 0 },
       lastPrompt: '',
       stepOpen: false,
       hookCapable: agent.kind === 'claude' && agent.signals === 'hooks',
@@ -447,6 +450,7 @@ export class SessionManager {
     s.epoch++
     s.inputQueue.length = 0
     s.typed = ''
+    s.heldKey.text = ''
   }
 
   private async drain(s: Session): Promise<void> {
@@ -483,7 +487,8 @@ export class SessionManager {
     const interrupt = data.includes('\x03')
     if (interrupt) this.cancelQueued(s)
     let submitted = ''
-    for (const ch of data) {
+    // Keys and paste marks are left out of the label only. The terminal gets the data as it is.
+    for (const ch of typedText(s.heldKey, data, Date.now())) {
       if (ch === '\r' || ch === '\n') {
         if (s.typed.trim()) s.lastPrompt = submitted = s.typed.trim().slice(0, MAX_PROMPT)
         s.typed = ''
