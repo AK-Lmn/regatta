@@ -164,16 +164,33 @@ interface FrontMatter {
 /** Reads a SKILL.md: optional YAML front matter between two `---` lines, then the body. */
 function readSkillFile(file: string): FrontMatter | null {
   try {
-    const lines = readFileSync(file, 'utf8').split('\n')
+    const lines = readFileSync(file, 'utf8').replace(/\r\n/g, '\n').split('\n')
     const second = lines[0]?.trim() === '---' ? lines.findIndex((line, i) => i > 0 && line.trim() === '---') : -1
     const meta: Record<string, string> = {}
     if (second !== -1) {
-      for (const line of lines.slice(1, second)) {
+      const frontLines = lines.slice(1, second)
+      for (let i = 0; i < frontLines.length; i++) {
+        const line = frontLines[i]!
+        if (/^[ \t]/.test(line)) continue
         const idx = line.indexOf(':')
         if (idx === -1) continue
         const key = line.slice(0, idx).trim()
         let value = line.slice(idx + 1).trim()
-        if (
+        const blockMatch = /^([>|])(?:[-+]?[1-9]?|[1-9]?[-+]?)$/.exec(value)
+        if (blockMatch) {
+          const style = blockMatch[1]
+          const block: string[] = []
+          while (i + 1 < frontLines.length) {
+            const next = frontLines[i + 1]!
+            if (next.trim() === '' || /^[ \t]/.test(next)) {
+              block.push(next)
+              i += 1
+            } else {
+              break
+            }
+          }
+          value = parseBlockScalar(block, style === '>')
+        } else if (
           value.length >= 2 &&
           ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
         ) {
@@ -188,4 +205,30 @@ function readSkillFile(file: string): FrontMatter | null {
   } catch {
     return null
   }
+}
+
+function parseBlockScalar(lines: string[], folded: boolean): string {
+  while (lines.length > 0 && lines[lines.length - 1]!.trim() === '') lines.pop()
+  const nonEmpty = lines.filter((line) => line.trim() !== '')
+  if (nonEmpty.length === 0) return ''
+  const indent = Math.min(...nonEmpty.map((line) => /^[ \t]*/.exec(line)![0].length))
+  const dedented = lines.map((line) => (line.trim() === '' ? '' : line.slice(indent)))
+  if (!folded) return dedented.join('\n')
+
+  const paragraphs: string[] = []
+  let current: string[] = []
+  for (const line of dedented) {
+    if (line === '') {
+      if (current.length > 0) {
+        paragraphs.push(current.join(' '))
+        current = []
+      } else if (paragraphs.length > 0) {
+        paragraphs.push('')
+      }
+    } else {
+      current.push(line)
+    }
+  }
+  if (current.length > 0) paragraphs.push(current.join(' '))
+  return paragraphs.join('\n')
 }
