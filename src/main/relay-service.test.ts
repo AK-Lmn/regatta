@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { LimitInfo, SessionInfo } from '../shared/types'
 import type { SessionManager } from './sessions'
 import { RelayService } from './relay-service'
@@ -140,6 +140,25 @@ describe('RelayService: resume at reset', () => {
     expect(s.dismissed).toHaveLength(0)
     await new Promise((done) => setTimeout(done, 30))
     expect(s.written).toHaveLength(0)
+  })
+})
+
+describe('RelayService: a reset more than 24 days away', () => {
+  it('waits for it instead of typing at once', async () => {
+    vi.useFakeTimers()
+    try {
+      const day = 24 * 3_600_000
+      const s = fakeSessions([session('aaa', { ...LIMIT, resetsAt: Date.now() + 40 * day })])
+      const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+      relay.resumeLater('aaa')
+      await vi.advanceTimersByTimeAsync(39 * day)
+      expect(s.written).toEqual([])
+      expect(s.get('aaa')?.limit?.resumeScheduled).toBe(true)
+      await vi.advanceTimersByTimeAsync(2 * day)
+      expect(s.written.map((w) => w.text)).toEqual(['continue', '\r'])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

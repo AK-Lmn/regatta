@@ -13,6 +13,9 @@ const RESUME_DELAY_MS = 30_000
 /** How long after the text Enter is pressed, so a TUI sees a submit and not a paste. */
 const ENTER_DELAY_MS = 80
 
+/** The longest a timer can wait: anything longer fires after one millisecond. */
+const MAX_TIMER_MS = 2 ** 31 - 1
+
 /** Git never needs longer than this to describe the work so far. */
 const GIT_TIMEOUT_MS = 5_000
 
@@ -39,14 +42,19 @@ export class RelayService {
     if (!info || !limit || limit.resetsAt === null) {
       throw new Error('This agent did not say when its limit resets, so there is no time to wait for')
     }
-    const resetsAt = limit.resetsAt
-    this.clearTimer(sessionId)
     this.setLimit(sessionId, { ...limit, resumeScheduled: true })
-    const delay = Math.max(0, resetsAt + RESUME_DELAY_MS - Date.now())
+    this.arm(sessionId, limit.resetsAt + RESUME_DELAY_MS)
+  }
+
+  /** Waits until `at`. A time more than about 24 days away is waited for in steps. */
+  private arm(sessionId: string, at: number): void {
+    this.clearTimer(sessionId)
+    const wait = Math.max(0, at - Date.now())
     const timer = setTimeout(() => {
       this.timers.delete(sessionId)
-      this.resume(sessionId)
-    }, delay)
+      if (wait > MAX_TIMER_MS) this.arm(sessionId, at)
+      else this.resume(sessionId)
+    }, Math.min(wait, MAX_TIMER_MS))
     this.timers.set(sessionId, timer)
   }
 
@@ -90,12 +98,15 @@ export class RelayService {
     return created
   }
 
-  /** The reset time came: tell the agent to carry on. */
+  /**
+   * The reset time came: tell the agent to carry on. Not when the card no longer says it is scheduled:
+   * the message left the screen, or the work went to another agent.
+   */
   private resume(sessionId: string): void {
-    const info = this.deps.sessions.get(sessionId)
-    if (!info) return
+    const limit = this.deps.sessions.get(sessionId)?.limit
+    if (!limit?.resumeScheduled) return
     this.type(sessionId, 'continue')
-    if (info.limit?.resumeScheduled) this.setLimit(sessionId, { ...info.limit, resumeScheduled: false })
+    this.setLimit(sessionId, { ...limit, resumeScheduled: false })
   }
 
   /** Types text, then presses Enter a moment later. */
