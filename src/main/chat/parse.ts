@@ -40,7 +40,7 @@ export function parseClaudeLine(line: string): TurnEvent[] {
     const event = record(data['event'])
     const delta = record(event?.['delta'])
     if (text(event?.['type']) === 'content_block_delta' && text(delta?.['type']) === 'text_delta') {
-      const piece = text(delta?.['text'])
+      const piece = rawText(delta?.['text'])
       if (piece) events.push({ kind: 'text', delta: piece })
     }
     return events
@@ -158,8 +158,7 @@ function codexMessage(
 
 function deltaText(source: Record<string, unknown> | undefined): string | null {
   const delta = source?.['delta']
-  if (typeof delta === 'string') return delta
-  return text(record(delta)?.['text'])
+  return rawText(delta) ?? rawText(record(delta)?.['text'])
 }
 
 // The test agent, plain lines.
@@ -226,6 +225,11 @@ function text(value: unknown): string | null {
   if (typeof value !== 'string') return null
   const body = value.trim()
   return body ? body : null
+}
+
+/** A piece of streamed text, exactly as it came: its spaces and line breaks belong to the message. */
+function rawText(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
 }
 
 function blocks(content: unknown): Record<string, unknown>[] {

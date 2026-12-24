@@ -592,6 +592,28 @@ describe('a streaming reply', () => {
     expect(done.pending).toBeNull()
   })
 
+  it('keeps the words apart and does not repeat the reply when the whole text follows', async () => {
+    const piece = (text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } })
+    const whole = (block: unknown): string => jsonLine({ type: 'assistant', message: { content: [block] } })
+    const script = stubScript('claude-pieces', [
+      piece('Let me'),
+      piece(' look.\n'),
+      whole({ type: 'text', text: 'Let me look.\n' }),
+      whole({ type: 'tool_use', name: 'Read', input: { file_path: 'src/app.ts' } }),
+      piece('Found:'),
+      piece('\n\n'),
+      piece('- one\n'),
+      piece('- two'),
+      whole({ type: 'text', text: 'Found:\n\n- one\n- two' })
+    ])
+    const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+    const conversation = h.engine.create({ agent: 'claude' })
+    await h.engine.send(conversation.id, 'look around')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['Let me look.\n\nFound:\n\n- one\n- two'])
+  })
+
   it('asks for write access when the agent leaves its plan', async () => {
     const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })
     const conversation = h.engine.create({ agent: 'claude' })

@@ -54,6 +54,8 @@ interface Turn {
   stopped: boolean
   /** The assistant message this turn streams into. */
   assistantId: string | null
+  /** A message or a tool came last, so the next streamed piece starts a new paragraph. */
+  newBlock: boolean
   request: string
   access: Access
   stderr: string[]
@@ -296,6 +298,7 @@ export class ChatEngine {
       group,
       stopped: false,
       assistantId: null,
+      newBlock: false,
       request,
       access,
       stderr: [],
@@ -369,6 +372,7 @@ export class ChatEngine {
         this.appendText(conversation, turn, event.text, false)
         break
       case 'tool':
+        turn.newBlock = true
         this.addMessage(conversation, 'tool', event.text)
         break
       case 'write-request':
@@ -393,16 +397,21 @@ export class ChatEngine {
    * arrive, and a whole message that only repeats what already streamed in is dropped.
    */
   private appendText(conversation: Conversation, turn: Turn, body: string, delta: boolean): void {
-    if (!body) return
     let message = turn.assistantId ? conversation.messages.find((m) => m.id === turn.assistantId) : undefined
+    // A reply never starts with empty lines.
+    if (!message?.text) body = body.trimStart()
+    if (!body) return
     if (!message) {
       message = this.addMessage(conversation, 'assistant', '')
       turn.assistantId = message.id
     }
     if (delta) {
-      message.text += body
+      message.text += turn.newBlock && message.text ? `\n\n${body}` : body
+      turn.newBlock = false
       return
     }
+    turn.newBlock = true
+    message.text = message.text.trimEnd()
     if (message.text.endsWith(body)) return
     message.text = message.text ? `${message.text}\n\n${body}` : body
   }

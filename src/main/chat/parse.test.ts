@@ -20,6 +20,13 @@ describe('claude stream-json', () => {
     expect(parseClaudeLine(line)).toEqual([{ kind: 'text', delta: 'Hel' }])
   })
 
+  it('keeps the spaces and line breaks of a partial text event', () => {
+    for (const piece of [' there', '\n\n', '- one\n']) {
+      const line = JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: piece } } })
+      expect(parseClaudeLine(line)).toEqual([{ kind: 'text', delta: piece }])
+    }
+  })
+
   it('turns a tool use into a short note', () => {
     const line = JSON.stringify({
       type: 'assistant',
