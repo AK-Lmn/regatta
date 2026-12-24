@@ -43,11 +43,14 @@ describe('test file rules', () => {
     const test = "it('a', () => { expect(1).toBe(1) })\n"
     expect(countTests(`if (x) /[/*]/.exec(y)\n${test}`, 'a.test.ts')).toEqual({ cases: 1, assertions: 1 })
     expect(countTests('x = """\ndef test_a():\n    assert 1\n', 'test_a.py')).toEqual({ cases: 1, assertions: 1 })
+    expect(countTests('var x = `\nfunc TestA(t *testing.T) {}\n', 'a_test.go')).toEqual({ cases: 1, assertions: 0 })
     const start = Date.now()
     for (const odd of [`'"\\`, `'''\n\\`, `"""\n\\`]) {
       countTests(odd.repeat(200_000), 'a.test.ts')
       countTests(odd.repeat(200_000), 'test_a.py')
+      countTests(odd.repeat(200_000), 'a_test.go')
     }
+    for (const odd of ['`"\'/*\n', '"\\', "'\\\n", '/*']) countTests(odd.repeat(200_000), 'a_test.go')
     expect(Date.now() - start).toBeLessThan(5_000)
   })
 })
@@ -200,6 +203,30 @@ describe('countTests: tests that are switched off', () => {
 
   it('leaves alone a condition, a comment and a text', () => {
     expect(countTests("// describe.skip\ndescribe.skipIf(isWindows)('a', () => { it('describe.skip', () => {}) })", 'a.test.ts')).toEqual({ cases: 1, assertions: 0 })
-    expect(countTests('# pytest.mark.skip\n@pytest.mark.skipif(True, reason="x")\ndef test_a(): pass', 'test_a.py')).toEqual({ cases: 1, assertions: 0 })
+    expect(countTests('# pytest.mark.skip\ndef test_a(): pass', 'test_a.py')).toEqual({ cases: 1, assertions: 0 })
+  })
+
+  it.each(['pytest.skip("later")', 'self.skipTest("later")'])('counts %s inside a Python test', (skip) => {
+    const test = (line: string): string => `def test_pay(self):\n    ${line}\n    assert pay() == 3\n`
+    expect(countTests(test(skip), 'test_pay.py')).toEqual({ cases: 1, assertions: 1, skipped: 1 })
+    for (const line of ['x = 1', `# ${skip}`, `print('${skip}')`, `"""${skip}"""`])
+      expect(countTests(test(line), 'test_pay.py'), line).toEqual({ cases: 1, assertions: 1 })
+  })
+
+  it('counts skipif in Python', () => {
+    const text = '@pytest.mark.skipif(True, reason="x")\ndef test_a(): pass'
+    expect(countTests(text, 'test_a.py')).toEqual({ cases: 1, assertions: 0, skipped: 1 })
+  })
+
+  it.each(['t.Skip("later")', 't.Skipf("later: %d", 3)', 't.SkipNow()'])('counts %s inside a Go test', (skip) => {
+    const test = (line: string): string => `func TestPay(t *testing.T) {\n\t${line}\n\tassert.Equal(t, 3, pay())\n}\n`
+    expect(countTests(test(skip), 'pay_test.go')).toEqual({ cases: 1, assertions: 1, skipped: 1 })
+    for (const line of ['x := 1', `// ${skip}`, `/*\n${skip}\n*/`, `x := "${skip.replace(/"/g, '\\"')}"`, `x := \`\n${skip}\n\``])
+      expect(countTests(test(line), 'pay_test.go'), line).toEqual({ cases: 1, assertions: 1 })
+  })
+
+  it('sees a Go skip after a quote or a backtick that stands for itself', () => {
+    for (const line of [`q := '"'`, "q := '`'", "q := '\\''", 'q := "`"', 'q := `\\`'])
+      expect(countTests(`${line}\nfunc TestA(t *testing.T) { t.Skip("later") }`, 'a_test.go'), line).toEqual({ cases: 1, assertions: 0, skipped: 1 })
   })
 })
