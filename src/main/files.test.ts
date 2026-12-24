@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { chmodSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { listDir, readFile, writeFile } from './files'
@@ -97,6 +97,18 @@ describe('writeFile through a broken link', () => {
     } finally {
       rmSync(join(root, 'broken-link.txt'))
       rmSync(join(outside, 'made.txt'), { force: true })
+    }
+  })
+
+  it('makes the missing file when the target stays inside the root', async () => {
+    symlinkSync('missing-in.txt', join(root, 'link-in.txt'))
+    try {
+      await expect(writeFile(root, 'link-in.txt', 'new', root)).resolves.toBe('saved')
+      expect(lstatSync(join(root, 'link-in.txt')).isSymbolicLink()).toBe(true)
+      expect(readFileSync(join(root, 'missing-in.txt'), 'utf8')).toBe('new')
+    } finally {
+      rmSync(join(root, 'link-in.txt'), { force: true })
+      rmSync(join(root, 'missing-in.txt'), { force: true })
     }
   })
 })

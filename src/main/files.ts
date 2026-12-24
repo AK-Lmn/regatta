@@ -67,6 +67,26 @@ async function resolveInside(root: string, rel: string): Promise<string> {
   return real
 }
 
+/** Where a link to a missing file would make it, or null when that place cannot be shown to stay inside. */
+async function brokenLinkTarget(base: string, first: string, firstLink: string): Promise<string | null> {
+  let candidate = resolve(dirname(first), firstLink)
+  const seen = new Set([first])
+  for (let steps = 0; steps < 40; steps += 1) {
+    if (!inside(base, candidate)) return null
+    const parent = await realOrNull(dirname(candidate))
+    if (!parent || !inside(base, parent)) return null
+    const realCandidate = join(parent, basename(candidate))
+    if (seen.has(realCandidate)) return null
+    seen.add(realCandidate)
+    const existing = await realOrNull(realCandidate)
+    if (existing !== null) return inside(base, existing) ? existing : null
+    const link = await fs.readlink(realCandidate).catch(() => null)
+    if (link === null) return realCandidate
+    candidate = resolve(dirname(realCandidate), link)
+  }
+  return null
+}
+
 /**
  * Resolves a relative path for writing. The file itself may be new, but its folder has to exist,
  * and an existing symlink is only followed while it stays inside the project.
@@ -82,9 +102,13 @@ async function resolveForWrite(root: string, rel: string): Promise<string> {
   if (!inside(base, parent)) throw outsideProject()
   const existing = await realOrNull(target)
   if (existing === null) {
-    // Writing to a link whose target is missing makes that target, wherever it is.
+    // Writing to a link whose target is missing makes that target. It is allowed only inside the project.
     const link = await fs.readlink(target).catch(() => null)
-    if (link !== null) throw new Error('That file is a link to a file that does not exist')
+    if (link !== null) {
+      const linked = await brokenLinkTarget(base, target, link)
+      if (linked) return linked
+      throw new Error('That file is a link to a file that does not exist')
+    }
     return join(parent, basename(target))
   }
   if (!inside(base, existing)) throw outsideProject()
