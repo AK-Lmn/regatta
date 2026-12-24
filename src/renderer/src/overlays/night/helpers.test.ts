@@ -124,6 +124,8 @@ describe('numbers and times', () => {
 
   it('writes how long a check took', () => {
     expect(formatCheckTime(420)).toBe('0.4 s')
+    expect(formatCheckTime(59_940)).toBe('59.9 s')
+    expect(formatCheckTime(59_960)).toBe('1 m 0 s')
     expect(formatCheckTime(125_000)).toBe('2 m 5 s')
   })
 

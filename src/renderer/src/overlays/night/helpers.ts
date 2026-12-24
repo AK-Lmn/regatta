@@ -61,7 +61,8 @@ export function formatUntil(ms: number): string {
 
 /** How long a check took, for example "0.4 s" or "2 m 5 s". */
 export function formatCheckTime(ms: number): string {
-  if (ms < 60_000) return `${(Math.max(0, ms) / 1000).toFixed(1)} s`
+  const tenths = Math.round(Math.max(0, ms) / 100)
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)} s`
   const seconds = Math.round(ms / 1000)
   return `${Math.floor(seconds / 60)} m ${seconds % 60} s`
 }
