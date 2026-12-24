@@ -64,6 +64,8 @@ interface Turn {
   newBlock: boolean
   /** Claude text blocks by their content block index, or by arrival order when the index is unknown. */
   textBlocks: Map<number, TextBlockState>
+  /** The block an unnumbered stream piece is still writing, or null after a whole block. */
+  openBlock: number | null
   request: string
   access: Access
   stderr: string[]
@@ -308,6 +310,7 @@ export class ChatEngine {
       assistantId: null,
       newBlock: false,
       textBlocks: new Map(),
+      openBlock: null,
       request,
       access,
       stderr: [],
@@ -375,8 +378,14 @@ export class ChatEngine {
         if (!conversation.cliSessionId) conversation.cliSessionId = event.id
         break
       case 'text':
-        if (typeof event.block === 'number') this.appendBlockDelta(conversation, turn, event.block, event.delta)
-        else this.appendText(conversation, turn, event.delta, true)
+        if (typeof event.block === 'number') {
+          turn.openBlock = null
+          this.appendBlockDelta(conversation, turn, event.block, event.delta)
+        } else if (conversation.agent === 'claude') {
+          this.appendUnindexedDelta(conversation, turn, event.delta)
+        } else {
+          this.appendText(conversation, turn, event.delta, true)
+        }
         break
       case 'message':
         if (typeof event.block === 'number') this.applyBlockMessage(conversation, turn, event.block, event.text)
@@ -452,6 +461,12 @@ export class ChatEngine {
     return bestKey ?? index
   }
 
+  private nextTextBlockKey(turn: Turn): number {
+    let next = 0
+    for (const key of turn.textBlocks.keys()) next = Math.max(next, key + 1)
+    return next
+  }
+
   /** A whole block without a number belongs with the streamed text it matches, else after the known blocks. */
   private messageBlockKey(turn: Turn, body: string): number {
     let bestKey: number | null = null
@@ -471,9 +486,7 @@ export class ChatEngine {
       }
     }
     if (bestKey !== null) return bestKey
-    let next = 0
-    for (const key of turn.textBlocks.keys()) next = Math.max(next, key + 1)
-    return next
+    return this.nextTextBlockKey(turn)
   }
 
   private blockAt(turn: Turn, key: number): TextBlockState {
@@ -483,6 +496,17 @@ export class ChatEngine {
       turn.textBlocks.set(key, block)
     }
     return block
+  }
+
+  /** An unnumbered piece continues the open block, unless it is already part of a whole block. */
+  private appendUnindexedDelta(conversation: Conversation, turn: Turn, delta: string): void {
+    if (turn.openBlock === null || turn.newBlock) {
+      turn.openBlock = this.deltaBlockKey(turn, this.nextTextBlockKey(turn), delta)
+    }
+    turn.newBlock = false
+    const key = turn.openBlock ?? 0
+    this.blockAt(turn, key)
+    this.appendBlockDelta(conversation, turn, key, delta)
   }
 
   /** The next piece of one block. Text a whole message already showed is only marked as seen. */
@@ -504,6 +528,7 @@ export class ChatEngine {
     const key = index ?? this.messageBlockKey(turn, body)
     const block = this.blockAt(turn, key)
     if (body.length >= block.position) block.text = body
+    turn.openBlock = null
     this.renderTextBlocks(conversation, turn)
   }
 

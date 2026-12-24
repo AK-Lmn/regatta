@@ -614,6 +614,18 @@ describe('a streaming reply', () => {
     expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['Let me look.\n\nFound:\n\n- one\n- two'])
   })
 
+  it('does not repeat pieces that stream after a whole reply when the reply ends early', async () => {
+    const piece = (text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } })
+    const whole = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'Let me look.' }] } })
+    const script = stubScript('claude-whole-first', [whole, piece('Let me'), piece(' look.')])
+    const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+    const conversation = h.engine.create({ agent: 'claude' })
+    await h.engine.send(conversation.id, 'look around')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['Let me look.'])
+  })
+
   describe('with more than one text block', () => {
     const delta = (index: number, text: string): string =>
       jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'text_delta', text } } })
