@@ -396,6 +396,10 @@ export class ChatEngine {
         turn.newBlock = true
         this.addMessage(conversation, 'tool', event.text)
         break
+      case 'error':
+        turn.newBlock = true
+        this.addMessage(conversation, 'system', event.text)
+        break
       case 'write-request':
         // Only a read turn has to ask. With write access the agent simply does it.
         if (turn.access === 'read') {
