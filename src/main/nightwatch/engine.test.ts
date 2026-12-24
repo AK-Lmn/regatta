@@ -69,6 +69,8 @@ interface Scenario {
   delayMs: number
   exitCode?: number
   write?: (cwd: string) => void
+  /** What a guard says that stopped the agent. */
+  refused?: string
 }
 
 function finished(cwd: string): void {
@@ -140,7 +142,7 @@ function makeHarness(kinds: AgentKind[], plan: Partial<Record<AgentKind, Scenari
     opts.onTokens(4321)
     const clock = setTimeout(() => {
       scenario.write?.(opts.cwd)
-      finish({ exitCode: scenario.exitCode ?? 0, durationMs: Date.now() - started, tokens: 4321, stopped: false })
+      finish({ exitCode: scenario.exitCode ?? 0, durationMs: Date.now() - started, tokens: 4321, stopped: false, ...(scenario.refused ? { refused: scenario.refused } : {}) })
     }, scenario.delayMs)
     clock.unref()
     return {
@@ -587,6 +589,19 @@ describe('state reloads in a new engine', () => {
     expect(n.status).toBe('cancelled')
     expect(n.runs[0]?.status).toBe('stopped')
     expect(n.finishedAt).not.toBeNull()
+  }, 60000)
+})
+
+describe('a run whose agent the daily budget stopped', () => {
+  it('fails with that reason on its note', async () => {
+    const refused = 'Stopped: Claude Code passed its daily budget (1100 of 1000 tokens).'
+    const harness = makeHarness(['claude'], { claude: { delayMs: 10, exitCode: 143, write: finished, refused } })
+    harness.engine.addTask(task('too much'))
+    const { nights } = await harness.engine.schedule('now')
+    await waitFor('the night to end', () => night(harness, nights[0]!.id).status === 'finished')
+    const run = night(harness, nights[0]!.id).runs[0]!
+    expect(run.status).toBe('failed')
+    expect(run.note).toBe('Stopped: Claude Code passed its daily budget (1100 of 1000 tokens)')
   }, 60000)
 })
 

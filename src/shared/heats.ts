@@ -54,6 +54,8 @@ export interface LaneState {
   exitCode: number | null
   durationMs: number | null
   timedOut: boolean
+  /** Why a guard (the daily budget, the loop guard) did not start the agent or stopped it. */
+  refused?: string
   diff: { files: number; added: number; removed: number }
   tokens: number | null
   latest: string
@@ -141,18 +143,19 @@ const SECONDS = (ms: number | null): string => (ms === null ? '?' : `${Math.roun
 
 /** Evaluates the five gates for one finished lane. */
 export function evaluateGates(
-  lane: Pick<LaneState, 'exitCode' | 'timedOut' | 'diff' | 'checks' | 'tests'>,
+  lane: Pick<LaneState, 'exitCode' | 'timedOut' | 'refused' | 'diff' | 'checks' | 'tests'>,
   checks: CheckSpec[],
   baseline: CheckResult[],
   baselineTests: TestCounts | null
 ): GateResult[] {
   const gates: GateResult[] = []
 
-  const finished = lane.exitCode === 0 && !lane.timedOut
+  const finished = lane.exitCode === 0 && !lane.timedOut && !lane.refused
+  const refused = lane.refused?.split('\n')[0]?.replace(/\.$/, '')
   gates.push({
     id: 'finished',
     passed: finished,
-    detail: finished ? 'finished' : lane.timedOut ? 'ran out of time' : `exited with code ${lane.exitCode ?? 'none'}`
+    detail: finished ? 'finished' : refused ? refused : lane.timedOut ? 'ran out of time' : `exited with code ${lane.exitCode ?? 'none'}`
   })
 
   const changed = lane.diff.files > 0

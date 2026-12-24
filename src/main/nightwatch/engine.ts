@@ -1117,6 +1117,7 @@ export class NightWatch {
     try {
       const result = await handle.done
       run.exitCode = result.exitCode
+      if (result.refused) run.refused = result.refused
       run.durationMs = result.durationMs ?? this.now() - (run.startedAt ?? this.now())
       run.tokens = result.tokens ?? run.tokens
       if (result.stuck) {
@@ -1208,7 +1209,7 @@ export class NightWatch {
 
   private gates(run: NightTaskRun, baseline: Baseline, timedOut: boolean, checksProblem: string | null): GateResult[] {
     const gates = evaluateGates(
-      { exitCode: run.exitCode, timedOut, diff: run.diff, checks: run.checks, tests: run.tests },
+      { exitCode: run.exitCode, timedOut, refused: run.refused, diff: run.diff, checks: run.checks, tests: run.tests },
       run.checkSpecs,
       baselineFor(baseline, run.checkSpecs),
       baseline.tests

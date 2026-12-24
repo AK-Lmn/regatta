@@ -30,6 +30,8 @@ export interface NightTaskRun {
   endedAt: number | null
   exitCode: number | null
   durationMs: number | null
+  /** Why a guard (the daily budget, the loop guard) did not start the agent or stopped it. */
+  refused?: string
   diff: { files: number; added: number; removed: number }
   tokens: number | null
   latest: string

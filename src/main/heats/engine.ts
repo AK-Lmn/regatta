@@ -678,6 +678,7 @@ export class HeatEngine {
       try {
         const result = await handle.done
         lane.exitCode = result.exitCode
+        if (result.refused) lane.refused = result.refused
         lane.durationMs = result.durationMs || Date.now() - (lane.startedAt ?? Date.now())
         lane.tokens = result.tokens ?? lane.tokens
         if (result.stuck) {
