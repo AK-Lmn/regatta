@@ -136,11 +136,17 @@ async function eachJsonLine(file: string, onLine: LineHandler): Promise<FileStam
 /** Largest number of transcript files kept in memory. Least recently used goes first when full. */
 export const USAGE_CACHE_MAX_FILES = 5000
 
+interface ClaudeUsageEntry {
+  tokens: number
+  day: string
+}
+
 interface ClaudeCacheEntry {
   kind: 'claude'
   size: number
   mtimeMs: number
-  days: Array<[string, number]>
+  messages: Array<[string, ClaudeUsageEntry]>
+  loose: Array<[string, number]>
   ok: boolean
 }
 
@@ -200,58 +206,83 @@ function storeCacheEntry(key: string, entry: UsageCacheEntry): void {
 }
 
 /**
- * Builds the line handler that buckets one Claude transcript's tokens by day. A reply is written as
- * several lines, one per content block, each with the same message id and the usage of the whole reply
- * so far: it counts once, with its highest count.
+ * Builds the line handler that reads one Claude transcript. A reply is written as several lines,
+ * one per content block, each with the same message id and the usage of the whole reply so far.
+ * The largest count is the reply's count. Lines without an id are not progressive records, so
+ * each one counts on its own as before.
  */
-function claudeLineToDays(days: Map<string, number>): LineHandler {
-  const counted = new Map<string, number>()
+function claudeLineToUsage(messages: Map<string, ClaudeUsageEntry>, loose: Array<[string, number]>): LineHandler {
   return (line, mtime) => {
     const message = record(line['message'])
     const usage = message ? record(message['usage']) : null
     if (!usage) return
     const tokens =
       num(usage['input_tokens']) + num(usage['output_tokens']) + num(usage['cache_creation_input_tokens'])
+    const day = dayKey(epochMs(line['timestamp']) ?? mtime)
     const id = message?.['id']
-    const before = typeof id === 'string' ? (counted.get(id) ?? 0) : 0
-    if (tokens <= before) return
-    if (typeof id === 'string') counted.set(id, tokens)
-    addTokens(days, dayKey(epochMs(line['timestamp']) ?? mtime), tokens - before)
+    if (typeof id !== 'string') {
+      loose.push([day, tokens])
+      return
+    }
+    const before = messages.get(id)
+    if (!before || tokens > before.tokens) messages.set(id, { tokens, day })
   }
+}
+
+interface ClaudeFileUsage {
+  messages: Map<string, ClaudeUsageEntry>
+  loose: Array<[string, number]>
+  ok: boolean
+}
+
+function emptyClaudeFileUsage(ok: boolean): ClaudeFileUsage {
+  return { messages: new Map(), loose: [], ok }
 }
 
 /**
  * Reads one Claude transcript, using the cache when its size and modified time match.
  * An unchanged file is not opened again. A missing file drops out of the cache.
  */
-async function readClaudeFileCached(path: string): Promise<{ days: Map<string, number>; ok: boolean }> {
+async function readClaudeFileCached(path: string): Promise<ClaudeFileUsage> {
   let size: number
   let mtimeMs: number
   try {
     const info = await nodeFsPromises.stat(path)
     if (!info.isFile()) {
       usageFileCache.delete(path)
-      return { days: new Map(), ok: false }
+      return emptyClaudeFileUsage(false)
     }
     size = info.size
     mtimeMs = info.mtimeMs
   } catch {
     usageFileCache.delete(path)
-    return { days: new Map(), ok: false }
+    return emptyClaudeFileUsage(false)
   }
   const hit = usageFileCache.get(path)
   if (hit && hit.kind === 'claude' && hit.size === size && hit.mtimeMs === mtimeMs) {
     touchCacheEntry(path, hit)
-    return { days: new Map(hit.days), ok: hit.ok }
+    return {
+      messages: new Map(hit.messages.map(([id, entry]) => [id, { ...entry }])),
+      loose: hit.loose.map((entry) => [...entry] as [string, number]),
+      ok: hit.ok
+    }
   }
-  const days = new Map<string, number>()
-  const read = await eachJsonLine(path, claudeLineToDays(days))
+  const messages = new Map<string, ClaudeUsageEntry>()
+  const loose: Array<[string, number]> = []
+  const read = await eachJsonLine(path, claudeLineToUsage(messages, loose))
   if (!read) {
     usageFileCache.delete(path)
-    return { days: new Map(), ok: false }
+    return emptyClaudeFileUsage(false)
   }
-  storeCacheEntry(path, { kind: 'claude', size, mtimeMs, days: [...days], ok: true })
-  return { days, ok: true }
+  storeCacheEntry(path, {
+    kind: 'claude',
+    size,
+    mtimeMs,
+    messages: [...messages].map(([id, entry]) => [id, { ...entry }] as [string, ClaudeUsageEntry]),
+    loose: loose.map((entry) => [...entry] as [string, number]),
+    ok: true
+  })
+  return { messages, loose, ok: true }
 }
 
 /**
@@ -315,9 +346,10 @@ async function readCodexFileCached(
   return { sessionTokens, readings, ok: true }
 }
 
-/** Claude Code transcripts, one run per transcript, bucketed by the day of each line. */
+/** Claude Code transcripts, one run per transcript, with each reply counted once across them all. */
 async function claudeTotals(sessions: SessionInfo[]): Promise<Map<AgentKind, Totals>> {
   const byAgent = new Map<AgentKind, Totals>()
+  const parts = new Map<AgentKind, { messages: Map<string, ClaudeUsageEntry>; loose: Array<[string, number]> }>()
   const seen = new Set<string>()
   for (const session of sessions) {
     const path = session.transcriptPath
@@ -325,9 +357,21 @@ async function claudeTotals(sessions: SessionInfo[]): Promise<Map<AgentKind, Tot
     seen.add(path)
     const totals = byAgent.get(session.agent) ?? makeTotals()
     byAgent.set(session.agent, totals)
+    const part = parts.get(session.agent) ?? { messages: new Map<string, ClaudeUsageEntry>(), loose: [] }
+    parts.set(session.agent, part)
     const cached = await readClaudeFileCached(path)
-    for (const [key, value] of cached.days) addTokens(totals.days, key, value)
+    for (const [id, entry] of cached.messages) {
+      const before = part.messages.get(id)
+      if (!before || entry.tokens > before.tokens) part.messages.set(id, entry)
+    }
+    part.loose.push(...cached.loose)
     if (cached.ok) totals.runs += 1
+  }
+  for (const [agent, totals] of byAgent) {
+    const part = parts.get(agent)
+    if (!part) continue
+    for (const entry of part.messages.values()) addTokens(totals.days, entry.day, entry.tokens)
+    for (const [day, tokens] of part.loose) addTokens(totals.days, day, tokens)
   }
   return byAgent
 }

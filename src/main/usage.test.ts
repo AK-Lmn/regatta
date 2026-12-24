@@ -129,6 +129,23 @@ describe('readUsage', () => {
     expect(summary.agents.find((a) => a.agent === 'claude')!.tokensToday).toBe(10 + 5 + 100 + 10 + 7 + 100)
   })
 
+  it('counts a Claude reply once across copied transcript files, using its largest count', async () => {
+    const home = tempHome()
+    const line = (id: string | null, output: number): unknown => ({
+      type: 'assistant',
+      timestamp: iso(NOW - HOUR),
+      message: { ...(id ? { id } : {}), usage: { input_tokens: 10, output_tokens: output, cache_creation_input_tokens: 100 } }
+    })
+    const first = join(home, 'projects', 'repo', 'first.jsonl')
+    const second = join(home, 'projects', 'repo', 'second.jsonl')
+    writeLines(first, [line('msg-1', 1), line('msg-1', 5), line(null, 3)])
+    writeLines(second, [line('msg-1', 1), line('msg-1', 5), line(null, 3)])
+    const sessions = [first, second].map((path, index) => makeSession({ id: `s${index}`, transcriptPath: path }))
+    const summary = await readUsage(deps({ sessions: () => sessions, home: () => home }))
+
+    expect(summary.agents.find((a) => a.agent === 'claude')!.tokensToday).toBe(10 + 5 + 100 + 2 * (10 + 3 + 100))
+  })
+
   it('skips a transcript that is not there and reports nothing when none can be read', async () => {
     const home = tempHome()
     const summary = await readUsage(
@@ -411,7 +428,7 @@ describe('usage cache', () => {
     expect(getUsageCacheSize()).toBe(1)
 
     for (let i = 0; i < USAGE_CACHE_MAX_FILES - 1; i += 1) {
-      __usageFileCache.set(`/fake/cache-${i}.jsonl`, { kind: 'claude', size: 1, mtimeMs: 1, days: [], ok: true })
+      __usageFileCache.set(`/fake/cache-${i}.jsonl`, { kind: 'claude', size: 1, mtimeMs: 1, messages: [], loose: [], ok: true })
     }
     expect(getUsageCacheSize()).toBe(USAGE_CACHE_MAX_FILES)
 
