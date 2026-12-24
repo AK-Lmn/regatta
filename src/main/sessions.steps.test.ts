@@ -103,6 +103,11 @@ describe('step names from terminal input', () => {
     { chunks: ['a\x1b[H\x1b[F\x1b[3~\x1bOH\x1bOFb\r'], name: 'ab' },
     { chunks: ['p\x1b', '[20', '0~asted text\x1b[201', '~\r'], name: 'pasted text' },
     { chunks: ['\x1b', 'Open it\r'], name: 'Open it' },
+    { chunks: ['\x1bOpen it\r'], name: 'Open it' },
+    { chunks: ['\x1b', 'O', 'p', 'e', 'n\r'], name: 'Open' },
+    { chunks: ['\x1b', '[Done] next\r'], name: '[Done] next' },
+    { chunks: ['\x1b', '[D', '\x1b', 'OA', 'abc\r'], name: 'abc' },
+    { chunks: ['\x1b', '[200~pasted\x1b[201~\r'], name: 'pasted' },
     { chunks: ['test\x1b[', '1;5D\x1bO', 'A!\r'], name: 'test!' },
     { chunks: ['ab\x7f\x1b[', '\x03', 'new [text]\r'], name: 'new [text]' }
   ])('filters controls only from the label "$name"', async ({ chunks, name }) => {

@@ -9,6 +9,11 @@ import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { StatusTracker } from './status/tracker'
 
+/** The last character of an arrow, Home, End, Enter or F1 to F4 key in SS3 form (ESC O A). */
+const SS3_KEY = /^[A-DFHMP-S]$/
+/** A write that is the rest of a key or paste sequence whose ESC came alone in the write before it. */
+const KEY_AFTER_ESC = /^(?:\[[\d;?<]*[A-Za-z~]$|\[20[01]~|O[A-DFHMP-S]$)/
+
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
 const SCREEN_MS = 120
@@ -40,7 +45,7 @@ interface Session {
   screenTimer: NodeJS.Timeout | null
   /** What the user is typing on the current line, and the last line they submitted. */
   typed: string
-  inputEscape: 'esc' | 'sequence' | null
+  inputEscape: 'key' | 'esc' | 'csi' | 'ss3' | null
   lastPrompt: string
   /** A checkpoint step is open (or its start is in flight) for this session. */
   stepOpen: boolean
@@ -452,18 +457,29 @@ export class SessionManager {
     if (interrupt) this.cancelQueued(s)
     let submitted = ''
     // CSI and SS3 key sequences can span writes. Filter only the label, never the PTY data.
-    // A write of nothing but ESC is the Escape key: what comes next is typed text, such as "Open".
-    for (const ch of data) {
+    // A write of nothing but ESC is the Escape key, unless the next write is the rest of a key sequence.
+    if (s.inputEscape === 'key') s.inputEscape = KEY_AFTER_ESC.test(data) ? 'esc' : null
+    const chars = [...data]
+    for (const [i, ch] of chars.entries()) {
       if (ch === '\x1b') {
-        s.inputEscape = data === '\x1b' ? null : 'esc'
+        s.inputEscape = data === '\x1b' ? 'key' : 'esc'
         continue
       }
-      if (s.inputEscape === 'esc' && (ch === '[' || ch === 'O')) {
-        s.inputEscape = 'sequence'
+      if (s.inputEscape === 'esc' && ch === '[') {
+        s.inputEscape = 'csi'
         continue
       }
-      if (s.inputEscape === 'sequence' && ch >= ' ' && ch <= '~') {
+      // Text such as "Open" can follow the Escape key in the same write, so only a real SS3 key counts.
+      if (s.inputEscape === 'esc' && ch === 'O' && (i + 1 === chars.length || SS3_KEY.test(chars[i + 1]!))) {
+        s.inputEscape = 'ss3'
+        continue
+      }
+      if (s.inputEscape === 'csi' && ch >= ' ' && ch <= '~') {
         if (ch >= '@') s.inputEscape = null
+        continue
+      }
+      if (s.inputEscape === 'ss3' && SS3_KEY.test(ch)) {
+        s.inputEscape = null
         continue
       }
       s.inputEscape = null
