@@ -1,7 +1,7 @@
 // The flow engine against a real git repository, with a fake agent that writes files.
 
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -474,6 +474,9 @@ describe('reloading', () => {
       ['running', running, liveRun.id],
       ['waiting', waiting, waitRun.id]
     ] as const) {
+      // Quitting ends the saves, so the file stays as an interrupted run leaves it.
+      h.engine.quit()
+      const lastSaved = Math.round(statSync(join(h.dataDir, 'flow-runs', `${id}.json`)).mtimeMs)
       const revived = new FlowEngine({
         dataDir: h.dataDir,
         root: () => h.repo,
@@ -491,6 +494,10 @@ describe('reloading', () => {
       expect(loaded?.steps.every((s) => s.status !== 'running' && s.status !== 'waiting'), name).toBe(true)
       const onDisk = JSON.parse(readFileSync(join(h.dataDir, 'flow-runs', `${id}.json`), 'utf8')) as FlowRun
       expect(onDisk.status, `${name} on disk`).toBe('stopped')
+      // It ended when it was last heard of, not never: the card would count on for days.
+      expect(loaded?.steps.some((s) => s.status === 'pending'), name).toBe(false)
+      expect(loaded?.endedAt, name).toBe(lastSaved)
+      expect(onDisk.endedAt, `${name} on disk`).toBe(lastSaved)
     }
   })
 

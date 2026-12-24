@@ -8,7 +8,7 @@
 // or committed by this engine: only its programs are supervised.
 
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { lstat, readlink } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { AGENTS } from '../../shared/agents'
@@ -1208,7 +1208,7 @@ export class FlowEngine {
           held?: unknown
           parked?: unknown
         }
-        const run = this.recovered(saved)
+        const run = this.recovered(saved, () => Math.round(statSync(join(this.runsDir(), file)).mtimeMs))
         const own = asOwned(owned)
         if (own) this.owned.set(run.id, own)
         // Runs saved before the field existed are isolated when they own a worktree or a branch.
@@ -1229,13 +1229,17 @@ export class FlowEngine {
     return this.prune(runs)
   }
 
-  /** A run interrupted by a quit never finished: it loads as stopped, its open steps as skipped. */
-  private recovered(run: FlowRun): FlowRun {
+  /**
+   * A run interrupted by a quit never finished: it loads as stopped, its open steps as skipped. It ended
+   * when it was last heard of, which is when its file was last saved.
+   */
+  private recovered(run: FlowRun, lastSaved: () => number): FlowRun {
     if (run.status !== 'running' && run.status !== 'waiting') return run
     const next = clone(run)
     next.status = 'stopped'
+    next.endedAt = lastSaved()
     for (const step of next.steps) {
-      if (step.status === 'running' || step.status === 'waiting') step.status = 'skipped'
+      if (step.status === 'running' || step.status === 'waiting' || step.status === 'pending') step.status = 'skipped'
     }
     return next
   }
