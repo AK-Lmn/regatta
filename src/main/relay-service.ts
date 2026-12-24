@@ -13,6 +13,9 @@ const RESUME_DELAY_MS = 30_000
 /** How long after the text Enter is pressed, so a TUI sees a submit and not a paste. */
 const ENTER_DELAY_MS = 80
 
+/** The longest a timer can wait: anything longer fires after one millisecond. */
+const MAX_TIMER_MS = 2 ** 31 - 1
+
 /** Git never needs longer than this to describe the work so far. */
 const GIT_TIMEOUT_MS = 5_000
 
@@ -24,12 +27,33 @@ export interface RelayDeps {
   emitLimit: (id: string, limit: LimitInfo | null) => void
 }
 
+type PlanState = 'waiting' | 'typing' | 'done' | 'cancelled'
+
+/** The one automatic continue a session can have planned at a time. */
+interface ContinuePlan {
+  state: PlanState
+  limitText: string
+  resetsAt: number
+  timer: NodeJS.Timeout | null
+  enterTimer: NodeJS.Timeout | null
+  /** The timer fired and the automatic continue was accepted. That is the one this limit gets. */
+  consumed: boolean
+}
+
+function sameLimit(plan: ContinuePlan, limit: LimitInfo): boolean {
+  return plan.limitText === limit.text && plan.resetsAt === limit.resetsAt
+}
+
 export class RelayService {
-  private readonly timers = new Map<string, NodeJS.Timeout>()
+  private readonly plans = new Map<string, ContinuePlan>()
 
   constructor(private readonly deps: RelayDeps) {
     // Typing in the pane cancels a resume the user was waiting for.
-    this.deps.sessions.onUserInput = (id) => this.cancelSchedule(id)
+    this.deps.sessions.onUserInput = (id) => this.cancelPlan(id)
+    this.deps.sessions.onSessionRemoved = (id) => {
+      this.cancelPlan(id)
+      this.plans.delete(id)
+    }
   }
 
   /** Waits for the reset, then types "continue" into the pane and presses Enter. */
@@ -39,31 +63,71 @@ export class RelayService {
     if (!info || !limit || limit.resetsAt === null) {
       throw new Error('This agent did not say when its limit resets, so there is no time to wait for')
     }
-    const resetsAt = limit.resetsAt
-    this.clearTimer(sessionId)
+    const existing = this.plans.get(sessionId)
+    if (existing && sameLimit(existing, limit)) {
+      // A limit that already had its automatic continue never gets a second one.
+      if (existing.consumed) return
+      if (existing.state === 'waiting') {
+        if (!limit.resumeScheduled) this.setLimit(sessionId, { ...limit, resumeScheduled: true })
+        return
+      }
+    }
+    if (existing && (existing.state === 'waiting' || existing.state === 'typing')) this.cancelPlan(sessionId)
+    const plan: ContinuePlan = {
+      state: 'waiting',
+      limitText: limit.text,
+      resetsAt: limit.resetsAt,
+      timer: null,
+      enterTimer: null,
+      consumed: false
+    }
+    this.plans.set(sessionId, plan)
     this.setLimit(sessionId, { ...limit, resumeScheduled: true })
-    const delay = Math.max(0, resetsAt + RESUME_DELAY_MS - Date.now())
+    this.arm(sessionId, plan, limit.resetsAt + RESUME_DELAY_MS)
+  }
+
+  /** Waits until `at`. A time more than about 24 days away is waited for in steps. */
+  private arm(sessionId: string, plan: ContinuePlan, at: number): void {
+    this.clearTimer(plan)
+    const wait = Math.max(0, at - Date.now())
     const timer = setTimeout(() => {
-      this.timers.delete(sessionId)
-      this.resume(sessionId)
-    }, delay)
-    this.timers.set(sessionId, timer)
+      if (plan.timer === timer) plan.timer = null
+      if (plan.state !== 'waiting') return
+      if (wait > MAX_TIMER_MS) this.arm(sessionId, plan, at)
+      else this.resume(sessionId, plan)
+    }, Math.min(wait, MAX_TIMER_MS))
+    plan.timer = timer
   }
 
   /** Stops a scheduled resume, or drops the card when nothing was scheduled. */
   cancel(sessionId: string): void {
-    this.clearTimer(sessionId)
     const limit = this.deps.sessions.get(sessionId)?.limit
-    if (limit?.resumeScheduled) this.setLimit(sessionId, { ...limit, resumeScheduled: false })
+    const wasScheduled = limit?.resumeScheduled === true
+    this.endPlan(sessionId)
+    if (wasScheduled && limit) this.setLimit(sessionId, { ...limit, resumeScheduled: false })
     else if (limit) this.deps.sessions.dismissLimit(sessionId)
   }
 
-  /** Only the schedule: typing in the pane must not hide the limit card. */
-  private cancelSchedule(sessionId: string): void {
+  /** Ends the session's plan, if it has not finished, and stops both of its timers. */
+  private endPlan(sessionId: string): void {
+    const plan = this.plans.get(sessionId)
+    if (!plan || plan.state === 'done' || plan.state === 'cancelled') return
+    plan.state = 'cancelled'
+    this.clearTimer(plan)
+    if (plan.enterTimer) {
+      clearTimeout(plan.enterTimer)
+      plan.enterTimer = null
+    }
+  }
+
+  /**
+   * Ends the session's plan, if it has not finished. The card itself stays when it is still there:
+   * typing, a failed handoff or a cancelled wait is not a reason to hide the limit.
+   */
+  private cancelPlan(sessionId: string): void {
+    this.endPlan(sessionId)
     const limit = this.deps.sessions.get(sessionId)?.limit
-    if (!limit?.resumeScheduled) return
-    this.clearTimer(sessionId)
-    this.setLimit(sessionId, { ...limit, resumeScheduled: false })
+    if (limit?.resumeScheduled) this.setLimit(sessionId, { ...limit, resumeScheduled: false })
   }
 
   /**
@@ -74,6 +138,8 @@ export class RelayService {
     if (agent === 'shell') throw new Error('Pick an agent, not the Terminal')
     const from = this.deps.sessions.get(sessionId)
     if (!from) throw new Error(`No session ${sessionId}`)
+    // The handoff has started: nothing the old plan had waiting may write into this pane after now.
+    this.cancelPlan(sessionId)
     const [gitStatus, diffStat] = await Promise.all([this.git(['status', '--short'], from.cwd), this.git(['diff', '--stat'], from.cwd)])
     const brief = buildBrief({
       agentName: AGENTS[from.agent].name,
@@ -90,12 +156,39 @@ export class RelayService {
     return created
   }
 
-  /** The reset time came: tell the agent to carry on. */
-  private resume(sessionId: string): void {
-    const info = this.deps.sessions.get(sessionId)
-    if (!info) return
-    this.type(sessionId, 'continue')
-    if (info.limit?.resumeScheduled) this.setLimit(sessionId, { ...info.limit, resumeScheduled: false })
+  /**
+   * The reset time came: tell the agent to carry on. Not when the card no longer says it is scheduled:
+   * the message left the screen, or the work went to another agent.
+   */
+  private resume(sessionId: string, plan: ContinuePlan): void {
+    const limit = this.deps.sessions.get(sessionId)?.limit
+    if (!limit?.resumeScheduled || !sameLimit(plan, limit)) {
+      this.cancelPlan(sessionId)
+      return
+    }
+    plan.state = 'typing'
+    plan.consumed = true
+    this.writePlanned(sessionId, plan, 'continue')
+    // The automatic answer was made, so the card is done even when the person stops the delayed Enter.
+    this.deps.sessions.dismissLimit(sessionId)
+    const enterTimer = setTimeout(() => {
+      if (plan.enterTimer === enterTimer) plan.enterTimer = null
+      if (plan.state !== 'typing') return
+      this.writePlanned(sessionId, plan, '\r', true)
+    }, ENTER_DELAY_MS)
+    plan.enterTimer = enterTimer
+  }
+
+  /** Writes one piece of the plan, never after the plan was cancelled or replaced. */
+  private writePlanned(sessionId: string, plan: ContinuePlan, text: string, enter = false): void {
+    this.deps.sessions.write(sessionId, text, false, {
+      cancelled: () => this.plans.get(sessionId) !== plan || plan.state === 'cancelled',
+      delivered: enter
+        ? () => {
+            if (this.plans.get(sessionId) === plan && plan.state === 'typing') plan.state = 'done'
+          }
+        : undefined
+    })
   }
 
   /** Types text, then presses Enter a moment later. */
@@ -129,11 +222,10 @@ export class RelayService {
     })
   }
 
-  private clearTimer(sessionId: string): void {
-    const timer = this.timers.get(sessionId)
-    if (!timer) return
-    clearTimeout(timer)
-    this.timers.delete(sessionId)
+  private clearTimer(plan: ContinuePlan): void {
+    if (!plan.timer) return
+    clearTimeout(plan.timer)
+    plan.timer = null
   }
 
   private setLimit(sessionId: string, limit: LimitInfo | null): void {

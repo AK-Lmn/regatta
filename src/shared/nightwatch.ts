@@ -30,6 +30,8 @@ export interface NightTaskRun {
   endedAt: number | null
   exitCode: number | null
   durationMs: number | null
+  /** Why a guard (the daily budget, the loop guard) did not start the agent or stopped it. */
+  refused?: string
   diff: { files: number; added: number; removed: number }
   tokens: number | null
   latest: string
@@ -37,6 +39,10 @@ export interface NightTaskRun {
   checks: CheckResult[]
   gates: GateResult[]
   tests: TestCounts | null
+  /** Test files of the base commit whose content the run changed. */
+  testsEdited?: string[]
+  /** Checks whose package.json script the run changed, so they did not run what the baseline ran. */
+  checksEdited?: string[]
   /** Why it failed or what was merged. */
   note: string
   /** Latest diff sampler error when a live measurement failed, or null when clear. */

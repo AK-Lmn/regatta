@@ -86,12 +86,35 @@ function lastLines(text: string, maxLines: number): string {
   return lines.slice(-maxLines).join('\n')
 }
 
+interface TokenMeter {
+  agent: AgentKind
+  /** The cumulative count last reported. A lower count is a reset, never a negative delta. */
+  total: number
+  /** Positive increases by the local day they were reported. */
+  days: Map<string, number>
+}
+
+function makeTokenMeter(agent: AgentKind): TokenMeter {
+  return { agent, total: 0, days: new Map() }
+}
+
 export class BudgetGuard {
   private readonly file: string
   private data: StoredBudgets = { daily: {}, ledger: {} }
   private cachedUsage: { summary: UsageSummary; fetchedAt: number } | null = null
-  private inflightUsage: Promise<UsageSummary> | null = null
+  private inflightUsage: { generation: number; promise: Promise<UsageSummary> } | null = null
+  /** Goes up when a Codex run ends, so a scan that began before that is never cached as fresh. */
+  private usageGeneration = 0
+  /** Scan ordering, so a slow older scan never overwrites a newer one in the cache. */
+  private usageScans = 0
+  private cachedUsageScan = 0
   private lastLevels: Map<AgentKind, BudgetLevel> | null = null
+  /** What each run that has not ended yet reported so far, by day. A non-Codex run moves to the ledger when it ends. */
+  private readonly running = new Map<symbol, TokenMeter>()
+  /** Every Codex run since the first one whose usage the floor is built from, ended ones included. */
+  private readonly codexRuns = new Map<symbol, TokenMeter>()
+  /** The usage total just before the first tracked Codex run, on the day it started. */
+  private codexFloorStart: { day: string; baseline: number } | null = null
 
   constructor(private readonly deps: BudgetDeps) {
     this.file = join(deps.dataDir, BUDGETS_FILE)
@@ -156,26 +179,36 @@ export class BudgetGuard {
     }
   }
 
-  private async getUsage(): Promise<UsageSummary> {
+  private async getUsage(fresh = false): Promise<UsageSummary> {
     const now = this.now()
-    if (this.cachedUsage && now - this.cachedUsage.fetchedAt < USAGE_CACHE_MS) {
+    if (!fresh && this.cachedUsage && now - this.cachedUsage.fetchedAt < USAGE_CACHE_MS) {
       return this.cachedUsage.summary
     }
-    if (this.inflightUsage) {
-      return this.inflightUsage
-    }
-    this.inflightUsage = (async () => {
+    const generation = this.usageGeneration
+    // A Codex preflight needs a scan that starts now, not one that may have read the rollout files
+    // before another run's newest tokens were written. Ordinary callers may share the newest scan.
+    if (!fresh && this.inflightUsage?.generation === generation) return this.inflightUsage.promise
+    const scan = ++this.usageScans
+    const promise = (async (): Promise<UsageSummary> => {
       try {
         const summary = await this.deps.usage()
-        this.cachedUsage = { summary, fetchedAt: this.now() }
+        if (this.usageGeneration !== generation) return this.getUsage(fresh)
+        if (scan > this.cachedUsageScan) {
+          this.cachedUsageScan = scan
+          this.cachedUsage = { summary, fetchedAt: this.now() }
+        }
         return summary
       } catch {
         return { agents: [], limits: [], checkedAt: this.now() }
-      } finally {
-        this.inflightUsage = null
       }
     })()
-    return this.inflightUsage
+    const inflight = { generation, promise }
+    this.inflightUsage = inflight
+    try {
+      return await promise
+    } finally {
+      if (this.inflightUsage === inflight) this.inflightUsage = null
+    }
   }
 
   private ledgerToday(agent: AgentKind): number {
@@ -186,19 +219,66 @@ export class BudgetGuard {
     return this.data.ledger[today]?.[agent] ?? 0
   }
 
-  private addLedgerTokens(agent: AgentKind, tokens: number): void {
-    if (!Number.isFinite(tokens) || tokens <= 0) return
-    const today = dayKey(this.now())
-    const dayEntry = this.data.ledger[today] ?? {}
-    dayEntry[agent] = (dayEntry[agent] ?? 0) + Math.round(tokens)
-    this.data.ledger[today] = dayEntry
+  /** Writes one meter's positive day-by-day increases into the ledger. Codex usage is already in its own files. */
+  private addMeterToLedger(meter: TokenMeter): void {
+    if (meter.agent === 'codex' || meter.days.size === 0) return
+    for (const [day, tokens] of meter.days) {
+      const dayEntry = this.data.ledger[day] ?? {}
+      dayEntry[meter.agent] = (dayEntry[meter.agent] ?? 0) + Math.round(tokens)
+      this.data.ledger[day] = dayEntry
+    }
     this.save()
   }
 
-  private async usedTodayFor(agent: AgentKind, summary?: UsageSummary): Promise<number> {
-    const u = summary ?? (await this.getUsage())
-    const fromUsage = u.agents.find((a) => a.agent === agent)?.tokensToday ?? 0
-    return fromUsage + this.ledgerToday(agent)
+  /** Adds one cumulative reading to a meter. A drop only moves the point later increases are measured from. */
+  private recordTokens(meter: TokenMeter, total: number): void {
+    if (!Number.isFinite(total)) return
+    const count = Math.max(0, total)
+    const increase = count - meter.total
+    meter.total = count
+    if (increase <= 0) return
+    const today = dayKey(this.now())
+    meter.days.set(today, (meter.days.get(today) ?? 0) + increase)
+  }
+
+  /** What runs of this agent that are still going have used on this local day. */
+  private runningNow(agent: AgentKind): number {
+    if (agent === 'codex') return 0
+    const today = dayKey(this.now())
+    let tokens = 0
+    for (const run of this.running.values()) if (run.agent === agent) tokens += run.days.get(today) ?? 0
+    return tokens
+  }
+
+  /** What today's usage summary says before Regatta's own running and ledger accounting. */
+  private usageTokensToday(agent: AgentKind, summary: UsageSummary): number {
+    // "Today" in a summary is the day it was read on: a run that goes on after midnight starts from nothing.
+    const today = dayKey(summary.checkedAt) === dayKey(this.now())
+    return today ? (summary.agents.find((a) => a.agent === agent)?.tokensToday ?? 0) : 0
+  }
+
+  /** Starts the lower bound every tracked Codex run is measured from. Later days start at zero at midnight. */
+  private startCodexFloor(summary: UsageSummary): void {
+    if (this.codexFloorStart) return
+    this.codexFloorStart = { day: dayKey(this.now()), baseline: this.usageTokensToday('codex', summary) }
+  }
+
+  /**
+   * The least Codex usage that must be there today: the pre-run baseline plus every increase a tracked
+   * run reported. A scan that ended before a final write can be lower, never the other way round.
+   */
+  private codexFloor(): number {
+    if (!this.codexFloorStart) return 0
+    const today = dayKey(this.now())
+    let tokens = this.codexFloorStart.day === today ? this.codexFloorStart.baseline : 0
+    for (const run of this.codexRuns.values()) tokens += run.days.get(today) ?? 0
+    return tokens
+  }
+
+  private usedToday(agent: AgentKind, summary: UsageSummary): number {
+    const fromUsage = this.usageTokensToday(agent, summary)
+    if (agent === 'codex') return Math.max(fromUsage, this.codexFloor())
+    return fromUsage + this.ledgerToday(agent) + this.runningNow(agent)
   }
 
   private buildStates(summary: UsageSummary): BudgetState[] {
@@ -206,8 +286,7 @@ export class BudgetGuard {
     const list: BudgetState[] = []
     for (const [agent, budget] of entries) {
       if (typeof budget !== 'number' || !Number.isFinite(budget) || budget <= 0) continue
-      const fromUsage = summary.agents.find((a) => a.agent === agent)?.tokensToday ?? 0
-      const usedToday = fromUsage + this.ledgerToday(agent)
+      const usedToday = this.usedToday(agent, summary)
       list.push({
         agent,
         budget,
@@ -293,13 +372,17 @@ export class BudgetGuard {
       }
 
       const done = (async (): Promise<RunResult> => {
-        const summary = await this.getUsage()
+        const summary = await this.getUsage(agent === 'codex')
+        if (agent === 'codex') this.startCodexFloor(summary)
         const budget = this.data.daily[agent]
-        const baseUsed = await this.usedTodayFor(agent, summary)
+        const baseUsed = this.usedToday(agent, summary)
 
-        if (budget !== undefined && baseUsed > budget) {
+        if (budget !== undefined && baseUsed >= budget) {
           const name = this.deps.agentName(agent)
-          const line = `Not started: ${name} is past its daily budget (${baseUsed} of ${budget} tokens).`
+          const line =
+            baseUsed === budget
+              ? `Not started: ${name}'s daily budget is full (${baseUsed} of ${budget} tokens).`
+              : `Not started: ${name} is past its daily budget (${baseUsed} of ${budget} tokens).`
           onActivity(line)
           return {
             exitCode: null,
@@ -330,20 +413,27 @@ export class BudgetGuard {
           inner?.stop()
         }
 
+        const self = Symbol(agent)
+        const meter = makeTokenMeter(agent)
+        this.running.set(self, meter)
+        if (agent === 'codex') this.codexRuns.set(self, meter)
         inner = run({
           ...opts,
           onActivity: (line: string) => {
             if (guardReason !== null) return
             onActivity(line)
           },
-          onTokens: (total: number) => {
+          onTokens: (total: number, final = false) => {
             latestTokens = total
+            this.recordTokens(meter, total)
             if (guardReason === null) {
-              onTokens(total)
+              onTokens(total, final)
             }
+            // The last count comes with the finished work: stopping now would save nothing and lose that work.
+            if (final) return
             const currentBudget = this.data.daily[agent]
             if (guardReason === null && currentBudget !== undefined) {
-              const projected = baseUsed + Math.max(0, total)
+              const projected = this.usedToday(agent, summary)
               if (projected > currentBudget) {
                 const name = this.deps.agentName(agent)
                 const msg = `Stopped: ${name} passed its daily budget (${projected} of ${currentBudget} tokens).`
@@ -382,10 +472,22 @@ export class BudgetGuard {
           inner.stop()
         }
 
-        const result = await inner.done
+        let result: RunResult
+        try {
+          result = await inner.done
+          const tokensAtEnd = result.tokens ?? latestTokens
+          if (tokensAtEnd !== null) this.recordTokens(meter, tokensAtEnd)
+        } finally {
+          this.running.delete(self)
+          // What a Codex run used is only in the files usage is read from, so they are read again.
+          if (agent === 'codex') {
+            this.usageGeneration += 1
+            this.cachedUsage = null
+          }
+        }
         const finalTokens = result.tokens ?? latestTokens
-        if (finalTokens !== null && finalTokens > 0) {
-          this.addLedgerTokens(agent, finalTokens)
+        if (meter.days.size > 0) {
+          this.addMeterToLedger(meter)
           const latestSummary = await this.getUsage()
           this.checkAndEmit(this.buildStates(latestSummary), false)
         }

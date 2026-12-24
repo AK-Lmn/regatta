@@ -1,7 +1,7 @@
 // The flow engine against a real git repository, with a fake agent that writes files.
 
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -29,6 +29,8 @@ function temp(prefix: string): string {
 interface Scenario {
   delayMs: number
   exitCode?: number
+  /** A guard stopped the run: why. */
+  refused?: string
   write?: (cwd: string) => void
 }
 
@@ -82,10 +84,12 @@ function makeHarness(kinds: AgentKind[], plan: Partial<Record<AgentKind, Scenari
       settle(result)
     }
     opts.onActivity(`${opts.agent} is working`)
+    // The guard says why on the activity line, and again in the result.
+    if (scenario.refused) opts.onActivity(scenario.refused)
     appendFileSync(join(opts.cwd, 'PROMPT.txt'), `=== ${opts.agent} ===\n${opts.prompt}\n`)
     const clock = setTimeout(() => {
       scenario.write?.(opts.cwd)
-      finish({ exitCode: scenario.exitCode ?? 0, durationMs: Date.now() - started, tokens: null, stopped: false })
+      finish({ exitCode: scenario.exitCode ?? 0, durationMs: Date.now() - started, tokens: null, stopped: false, ...(scenario.refused ? { stopped: true, refused: scenario.refused } : {}) })
     }, scenario.delayMs)
     clock.unref()
     return {
@@ -263,6 +267,18 @@ describe('a failing step', () => {
     const run = runOf(failing, started.id)
     expect(run.steps.map((s) => s.status)).toEqual(['failed', 'skipped'])
     expect(run.steps[0]?.exitCode).toBe(3)
+  })
+
+  it('fails the run when a guard stopped the agent, though the agent ended with exit code 0', async () => {
+    const refused = 'Stopped: Claude Code passed its daily budget (120 of 100 tokens).'
+    const guarded = makeHarness(['claude'], { claude: { ...SCENARIOS['writer']!, refused } })
+    const flow = guarded.engine.save(makeFlow({ steps: [agentStep('s1', 'Plan'), checkStep('s2', 'test -f DONE.txt')] }))
+    const started = await guarded.engine.run(flow.id)
+    await waitFor('the run to end', () => !['running', 'waiting'].includes(runOf(guarded, started.id).status))
+    const run = runOf(guarded, started.id)
+    expect(run.status).toBe('failed')
+    expect(run.steps.map((s) => s.status)).toEqual(['failed', 'skipped'])
+    expect(run.steps[0]?.output).toBe(`claude is working\n${refused}`)
   })
 })
 
@@ -458,6 +474,9 @@ describe('reloading', () => {
       ['running', running, liveRun.id],
       ['waiting', waiting, waitRun.id]
     ] as const) {
+      // Quitting ends the saves, so the file stays as an interrupted run leaves it.
+      h.engine.quit()
+      const lastSaved = Math.round(statSync(join(h.dataDir, 'flow-runs', `${id}.json`)).mtimeMs)
       const revived = new FlowEngine({
         dataDir: h.dataDir,
         root: () => h.repo,
@@ -475,6 +494,10 @@ describe('reloading', () => {
       expect(loaded?.steps.every((s) => s.status !== 'running' && s.status !== 'waiting'), name).toBe(true)
       const onDisk = JSON.parse(readFileSync(join(h.dataDir, 'flow-runs', `${id}.json`), 'utf8')) as FlowRun
       expect(onDisk.status, `${name} on disk`).toBe('stopped')
+      // It ended when it was last heard of, not never: the card would count on for days.
+      expect(loaded?.steps.some((s) => s.status === 'pending'), name).toBe(false)
+      expect(loaded?.endedAt, name).toBe(lastSaved)
+      expect(onDisk.endedAt, `${name} on disk`).toBe(lastSaved)
     }
   })
 

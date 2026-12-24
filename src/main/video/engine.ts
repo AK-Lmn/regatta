@@ -572,6 +572,10 @@ export class VideoEngine {
       if (op.stopped) {
         turn.status = 'stopped'
         project.status = 'failed'
+      } else if (result.refused) {
+        // The guard already said why, on the last activity line.
+        turn.status = 'failed'
+        project.status = 'failed'
       } else if (result.exitCode !== 0) {
         turn.status = 'failed'
         turn.latest = appendLatest(

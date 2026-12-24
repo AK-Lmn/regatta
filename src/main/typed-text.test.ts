@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { typedText, type HeldKey } from './typed-text'
+import { isTerminalReport, typedText, type HeldKey } from './typed-text'
 
 /** Reads the writes, `gap` milliseconds apart. */
 function read(writes: string[], gap = 0): string {
@@ -41,5 +41,31 @@ describe('typedText', () => {
     const start = performance.now()
     read(['\x1b['.repeat(200_000), '\x1b[0000'.repeat(100_000)])
     expect(performance.now() - start).toBeLessThan(2000)
+  })
+})
+
+describe('isTerminalReport', () => {
+  it('knows what a terminal sends without a key press', () => {
+    const reports = [
+      '\x1b[I', '\x1b[O', '\x1b[<0;10;20M', '\x1b[<35;1;1m', '\x1b[M !!', '\x1b[32;10;20M', '\x1b[24;80R', '\x1b[?1;2c',
+      '\x1b[>0;276;0c', '\x1b[0n', '\x1b[?2026;2$y', '\x1b[8;40;120t', '\x1b]11;rgb:1a1a/1a1a/1a1a\x07', '\x1bP>|xterm.js\x1b\\'
+    ]
+    for (const report of reports) expect(isTerminalReport(report), JSON.stringify(report)).toBe(true)
+    expect(isTerminalReport(reports.join(''))).toBe(true)
+  })
+
+  it('counts everything a person can type', () => {
+    for (const typed of ['a', '\r', '\x03', '\x1b', '\x1b[A', '\x1bOA', '\x1b[1;5D', '\x1b[3~', '\x1b[Z', '\x1b[200~x\x1b[201~', '\x1b[Ix', 'x\x1b[I', '']) {
+      expect(isTerminalReport(typed), JSON.stringify(typed)).toBe(false)
+    }
+  })
+
+  it('stays fast on a long write', () => {
+    const start = performance.now()
+    for (const part of ['\x1b[M', '\x1b[<0;1;1M', '\x1b[1;1;1', '\x1bP', '\x1b]1;rgb:']) {
+      expect(typeof isTerminalReport(part.repeat(1_000_000 / part.length))).toBe('boolean')
+      expect(typeof isTerminalReport(part.repeat(4000 / part.length) + 'x')).toBe('boolean')
+    }
+    expect(performance.now() - start).toBeLessThan(500)
   })
 })

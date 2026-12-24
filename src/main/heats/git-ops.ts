@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { createHash, randomBytes } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { countTests, isTestFile } from '../../shared/heats'
-import type { TestCounts } from '../../shared/heats'
+import type { CheckSpec, TestCounts } from '../../shared/heats'
 import { processesInside } from './procgroup'
 import { withoutRepoRouting } from '../env'
 
@@ -556,9 +556,47 @@ export async function branchCheckedOut(cwd: string, branch: string): Promise<boo
   return (await registeredWorktrees(cwd)).some((entry) => entry.branch === branch)
 }
 
-/** Adds a worktree of `root` on a new branch at `base`. */
+/**
+ * Creates a branch only when it is still free, in one git ref update. Returns false when another
+ * actor won the race; anything else throws, and then the branch is left alone because ownership is unsure.
+ */
+export async function createBranchIfFree(root: string, branch: string, base: string): Promise<boolean> {
+  try {
+    await git(['update-ref', '--no-deref', `refs/heads/${branch}`, base, ''], root)
+    return true
+  } catch (err) {
+    if (await branchExists(root, branch).catch(() => false)) return false
+    throw err
+  }
+}
+
+const CREATED_BRANCH_HERE = 'regattaCreatedBranchHere'
+
+function markWorktreeAddError(err: unknown, createdBranch: boolean): Error {
+  const failure = err instanceof Error ? err : new Error(String(err))
+  Object.defineProperty(failure, CREATED_BRANCH_HERE, { value: createdBranch, configurable: true })
+  return failure
+}
+
+/** True when the error came from `addWorktree` after that call itself created the branch. */
+export function worktreeAddCreatedBranch(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as Record<string, unknown>)[CREATED_BRANCH_HERE] === true
+}
+
+/** Adds a worktree of `root` on a new branch at `base`. The branch is first created atomically, so it is never someone else's. */
 export async function addWorktree(root: string, path: string, branch: string, base: string): Promise<void> {
-  await git(['worktree', 'add', '-b', branch, path, base], root, { allowHooks: true })
+  let created = false
+  try {
+    created = await createBranchIfFree(root, branch, base)
+    if (!created) throw new Error(`a branch named '${branch}' already exists`)
+  } catch (err) {
+    throw markWorktreeAddError(err, false)
+  }
+  try {
+    await git(['worktree', 'add', path, branch], root, { allowHooks: true })
+  } catch (err) {
+    throw markWorktreeAddError(err, true)
+  }
 }
 
 /** Adds a detached worktree of `root` at `base`, used for the baseline. */
@@ -1117,17 +1155,56 @@ export async function commitCount(cwd: string, from: string, to: string): Promis
  * Test files at a revision and how many cases and assertions each one holds. Names are read
  * exactly as stored (NUL separated, whole tree, never quoted), contents with `git show` from the
  * repository top level. A name that cannot be read throws: a silently shorter list would let a
- * lane delete protected tests without the integrity gate noticing.
+ * lane delete protected tests without the integrity gate noticing. A submodule in a test folder has no
+ * text here and is left out. A file too large to read (a recording, not a test) is listed with nothing
+ * in it, so that deleting it still shows.
  */
 export async function countTestsAt(cwd: string, rev: string): Promise<TestCounts> {
   const top = (await git(['rev-parse', '--show-toplevel'], cwd)).trim()
-  const listed = await git(['ls-tree', '--full-tree', '-r', '-z', '--name-only', rev], top)
-  const paths = listed.split('\0').filter((name) => name.length > 0 && isTestFile(name))
+  const listed = await git(['ls-tree', '--full-tree', '-r', '-l', '-z', rev], top)
   const counts: TestCounts = {}
+  const paths: string[] = []
+  for (const entry of listed.split('\0')) {
+    // "<mode> <type> <id> <size>", a tab, and the name.
+    const tab = entry.indexOf('\t')
+    const path = entry.slice(tab + 1)
+    const [, type, , size] = entry.slice(0, tab).split(/ +/)
+    if (type !== 'blob' || !isTestFile(path)) continue
+    if (Number(size) > MAX_BUFFER) counts[path] = { cases: 0, assertions: 0 }
+    else paths.push(path)
+  }
   await mapLimit(paths, 8, async (path) => {
     counts[path] = countTests(await git(['show', `${rev}:${path}`], top), path)
   })
   return counts
+}
+
+/** The test files of `from` whose content is different in `to`. */
+export async function testsEditedBetween(cwd: string, from: string, to: string): Promise<string[]> {
+  const out = await git(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--no-renames', '--diff-filter=MT', '--name-only', '-z', from, to], cwd)
+  return splitLines(out, '\0').filter(isTestFile)
+}
+
+/**
+ * The checks that run a package.json script (`npm test`, `pnpm run lint`) which `to` has changed. `prefix` is
+ * where the project sits below the top of the repository.
+ */
+export async function checksEditedBetween(cwd: string, prefix: string, checks: CheckSpec[], from: string, to: string): Promise<string[]> {
+  const scriptsAt = async (rev: string): Promise<Record<string, unknown>> => {
+    const text = await tryGit(['show', `${rev}:${prefix ? `${prefix.replace(/\/+$/, '')}/` : ''}package.json`], cwd)
+    try {
+      return (JSON.parse(text ?? '{}') as { scripts?: Record<string, unknown> }).scripts ?? {}
+    } catch {
+      return {}
+    }
+  }
+  const [before, after] = await Promise.all([scriptsAt(from), scriptsAt(to)])
+  return checks
+    .filter((check) => {
+      const script = /^\s*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([\w:.-]+)/.exec(check.command)?.[1]
+      return script !== undefined && before[script] !== undefined && before[script] !== after[script]
+    })
+    .map((check) => check.name)
 }
 
 /** Runs at most `limit` of `fn` at a time and keeps the order of the results. */

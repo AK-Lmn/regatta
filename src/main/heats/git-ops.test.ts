@@ -16,6 +16,7 @@ import {
   commitAll,
   commitCount,
   countTestsAt,
+  createBranchIfFree,
   currentBranch,
   diffBetween,
   diffFrom,
@@ -196,9 +197,9 @@ describe('working in a lane worktree', () => {
 
   it('lets a read failure through instead of dropping the file', async () => {
     const repo = makeRepo()
-    // The tree names a test path whose content git cannot show (a submodule entry with no object).
-    sh(['update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},test/gone.test.js`], repo)
-    sh([...IDENTITY, 'commit', '-m', 'unreadable entry'], repo)
+    // The tree names a test file whose content git no longer has.
+    const id = sh(['rev-parse', 'HEAD:test/cart.test.js'], repo).trim()
+    rmSync(join(repo, '.git', 'objects', id.slice(0, 2), id.slice(2)), { force: true })
     await expect(countTestsAt(repo, 'HEAD')).rejects.toThrow()
   }, 30000)
 })
@@ -225,6 +226,21 @@ describe('dirtyTracked failing', () => {
 })
 
 describe('branches and history', () => {
+  it('never follows a symbolic ref when claiming a free branch name', async () => {
+    const repo = makeRepo()
+    const targetTip = sh(['rev-parse', 'HEAD'], repo).trim()
+    sh(['branch', 'target', targetTip], repo)
+    writeFileSync(join(repo, 'README.md'), '# regatta\nmore\n')
+    sh(['add', 'README.md'], repo)
+    sh([...IDENTITY, 'commit', '-m', 'second commit'], repo)
+    const base = sh(['rev-parse', 'HEAD'], repo).trim()
+    sh(['symbolic-ref', 'refs/heads/regatta/racey', 'refs/heads/target'], repo)
+
+    expect(await createBranchIfFree(repo, 'regatta/racey', base)).toBe(false)
+    expect(sh(['rev-parse', 'target'], repo).trim()).toBe(targetTip)
+    expect(sh(['symbolic-ref', 'refs/heads/regatta/racey'], repo).trim()).toBe('refs/heads/target')
+  }, 30000)
+
   it('names the branch, and says null on a detached HEAD', async () => {
     const repo = makeRepo()
     expect(await currentBranch(repo)).toBe('main')

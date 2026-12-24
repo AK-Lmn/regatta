@@ -16,6 +16,7 @@ import {
   branchesWithPrefix,
   branchTip,
   captureTarget,
+  checksEditedBetween,
   commitAll,
   commitCount,
   countTestsAt,
@@ -35,8 +36,10 @@ import {
   mergeIntoCurrentBranch,
   removeOwnedWorktree,
   sameWorktree,
+  testsEditedBetween,
   trashOwnedWorktree,
   tryGit,
+  worktreeAddCreatedBranch,
   worktreeIdentity
 } from './git-ops'
 import type { CapturedTarget, DiffStat, ModulesClone, OwnedWorktree } from './git-ops'
@@ -678,6 +681,7 @@ export class HeatEngine {
       try {
         const result = await handle.done
         lane.exitCode = result.exitCode
+        if (result.refused) lane.refused = result.refused
         lane.durationMs = result.durationMs || Date.now() - (lane.startedAt ?? Date.now())
         lane.tokens = result.tokens ?? lane.tokens
         if (result.stuck) {
@@ -812,6 +816,8 @@ export class HeatEngine {
       const own = runtime.owned.get(lane.id)
       if (own) own.tip = committed
       lane.diff = await diffBetween(heat.root, base, committed)
+      // What a live measurement could not read is settled by this one.
+      lane.error = null
       const inner = await innerRepositoryProblem(heat.root, base, committed)
       if (inner) throw new Error(inner)
       // Checks never run in the lane's own folder, which the user can open: they run in a temporary
@@ -854,6 +860,8 @@ export class HeatEngine {
         }
         if (stopped()) return stopLane()
         lane.tests = await countTestsAt(heat.root, committed)
+        lane.testsEdited = await testsEditedBetween(heat.root, base, committed)
+        lane.checksEdited = await checksEditedBetween(heat.root, runtime.prefix, heat.checks, base, committed)
       } finally {
         await this.releaseTemporary(runtime, checkOwn)
         if (!runtime.held.has(checkPath) && !pathTaken(checkPath)) runtime.checkTrees.delete(checkPath)
@@ -1072,14 +1080,14 @@ export class HeatEngine {
           } catch {
             // Git removed it, or it holds something: either way it is no longer a folder we made empty.
           }
-          // `git worktree add` can fail after it made the worktree and the branch: a hook of the user's
-          // (post-checkout) that writes a file and exits with an error leaves both registered. What is
+          // `git worktree add` can fail after it made the worktree: a hook of the user's
+          // (post-checkout) that writes a file and exits with an error leaves it registered. What is
           // there now is ours to deal with, not to forget: the folder with its identity if that can be read
-          // (otherwise it is unproven and never removed), and the branch if it exists. Removal still asks
-          // for a pristine worktree, so a file the hook wrote keeps it.
+          // (otherwise it is unproven and never removed), and the branch only when this call created it.
+          // Removal still asks for a pristine worktree, so a file the hook wrote keeps it.
           const there = pathTaken(path)
-          const made = branch ? await branchExists(root, branch).catch(() => false) : false
-          if (there || made) claim({ worktree: path, branch: branch ?? '', identity: there ? worktreeIdentity(path) : null, base })
+          const made = branch ? worktreeAddCreatedBranch(err) && (await branchExists(root, branch).catch(() => false)) : false
+          if (there || made) claim({ worktree: path, branch: made ? (branch ?? '') : '', identity: there ? worktreeIdentity(path) : null, base })
           throw err
         }
         claim({ worktree: path, branch: branch ?? '', identity: worktreeIdentity(path), base })

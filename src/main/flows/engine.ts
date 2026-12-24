@@ -8,7 +8,7 @@
 // or committed by this engine: only its programs are supervised.
 
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { lstat, readlink } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { AGENTS } from '../../shared/agents'
@@ -41,6 +41,7 @@ import {
   removeOwnedWorktree,
   sameWorktree,
   trashOwnedWorktree,
+  worktreeAddCreatedBranch,
   worktreeIdentity
 } from '../heats/git-ops'
 import type { CapturedTarget, DiffStat, ModulesClone } from '../heats/git-ops'
@@ -627,7 +628,8 @@ export class FlowEngine {
             stepRun.output = withSentence(stepRun.output, stuck)
             return this.endFailed(runtime)
           }
-          if (result.exitCode === 0) {
+          // A guard that stopped the agent said why on its last line; the work is half done whatever the exit code is.
+          if (result.exitCode === 0 && !result.refused) {
             stepRun.status = 'done'
           } else {
             stepRun.status = 'failed'
@@ -968,12 +970,12 @@ export class FlowEngine {
         } catch {
           // Git removed it, or it holds something: either way it is no longer a folder we made empty.
         }
-        // The branch did not exist a moment ago (looked at above, under the lock), so one that is there now is git's.
+        // The branch is adopted only when the failed add created it itself; one somebody else won first is left alone.
         const folder = await lstat(path).then(
           () => true,
           () => false
         )
-        const made = branch !== null && (await branchExists(root, branch).catch(() => false))
+        const made = branch !== null && worktreeAddCreatedBranch(err) && (await branchExists(root, branch).catch(() => false))
         if (!folder && !made) throw err
         return { identity: folder ? worktreeIdentity(path) : null, left: { detail: gitDetail(err), folder, branch: made } }
       }
@@ -1207,7 +1209,7 @@ export class FlowEngine {
           held?: unknown
           parked?: unknown
         }
-        const run = this.recovered(saved)
+        const run = this.recovered(saved, () => Math.round(statSync(join(this.runsDir(), file)).mtimeMs))
         const own = asOwned(owned)
         if (own) this.owned.set(run.id, own)
         // Runs saved before the field existed are isolated when they own a worktree or a branch.
@@ -1228,13 +1230,17 @@ export class FlowEngine {
     return this.prune(runs)
   }
 
-  /** A run interrupted by a quit never finished: it loads as stopped, its open steps as skipped. */
-  private recovered(run: FlowRun): FlowRun {
+  /**
+   * A run interrupted by a quit never finished: it loads as stopped, its open steps as skipped. It ended
+   * when it was last heard of, which is when its file was last saved.
+   */
+  private recovered(run: FlowRun, lastSaved: () => number): FlowRun {
     if (run.status !== 'running' && run.status !== 'waiting') return run
     const next = clone(run)
     next.status = 'stopped'
+    next.endedAt = lastSaved()
     for (const step of next.steps) {
-      if (step.status === 'running' || step.status === 'waiting') step.status = 'skipped'
+      if (step.status === 'running' || step.status === 'waiting' || step.status === 'pending') step.status = 'skipped'
     }
     return next
   }

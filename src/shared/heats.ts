@@ -31,9 +31,16 @@ export interface GateResult {
 
 export type LanePhase = 'queued' | 'preparing' | 'running' | 'checking' | 'done'
 
+export interface TestCount {
+  cases: number
+  assertions: number
+  /** How many groups or tests are marked to be left out while they still count as cases. Absent when none is. */
+  skipped?: number
+}
+
 export interface TestCounts {
   /** Test file path to the number of test cases and assertions it contains. */
-  [path: string]: { cases: number; assertions: number }
+  [path: string]: TestCount
 }
 
 export interface LaneState {
@@ -54,12 +61,18 @@ export interface LaneState {
   exitCode: number | null
   durationMs: number | null
   timedOut: boolean
+  /** Why a guard (the daily budget, the loop guard) did not start the agent or stopped it. */
+  refused?: string
   diff: { files: number; added: number; removed: number }
   tokens: number | null
   latest: string
   checks: CheckResult[]
   /** Test counts in the lane after it finished (for the integrity gate). */
   tests: TestCounts | null
+  /** Test files of the base commit whose content the lane changed. */
+  testsEdited?: string[]
+  /** Checks whose package.json script the lane changed, so they did not run what the baseline ran. */
+  checksEdited?: string[]
   gates: GateResult[]
   error: string | null
 }
@@ -116,14 +129,24 @@ const JS_NOT_CODE =
 const PYTHON_NOT_CODE =
   /"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|("""[\s\S]*|'''[\s\S]*)|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|#[^\r\n]*|("(?:\\[\s\S]|[^"\\\r\n])*|'(?:\\[\s\S]|[^'\\\r\n])*)/g
 
+// Marks that switch tests off while their `it(` or `def test_` stays. `it.skip(` is not one: it is no case any more.
+const JS_SKIPPED = /\b(?:describe|suite|context)(?:\.\w+)*\.(?:skip|only)\b|\b[xf]describe\s*\(/g
+const PYTHON_SKIPPED = /\b(?:pytest\.mark|unittest)\.skip\b/g
+
 /** Counts familiar test and assertion markers, ignoring comments and strings in Python and JS/TS files. */
-export function countTests(text: string, path: string): { cases: number; assertions: number } {
+export function countTests(text: string, path: string): TestCount {
   let code = text
-  if (/\.py$/i.test(path)) code = code.replace(PYTHON_NOT_CODE, ' $1$2')
-  else if (/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(path)) code = code.replace(JS_NOT_CODE, ' $1')
+  let skipped = 0
+  if (/\.py$/i.test(path)) {
+    code = code.replace(PYTHON_NOT_CODE, ' $1$2')
+    skipped = (code.match(PYTHON_SKIPPED) ?? []).length
+  } else if (/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(path)) {
+    code = code.replace(JS_NOT_CODE, ' $1')
+    skipped = (code.match(JS_SKIPPED) ?? []).length
+  }
   const cases = (code.match(/\b(?:it|test)\s*\(|\bdef test_|\bfunc Test/g) ?? []).length
   const assertions = (code.match(/\bexpect\s*\(|\bassert/g) ?? []).length
-  return { cases, assertions }
+  return { cases, assertions, ...(skipped > 0 ? { skipped } : {}) }
 }
 
 /** Check names that appear more than once. */
@@ -141,18 +164,19 @@ const SECONDS = (ms: number | null): string => (ms === null ? '?' : `${Math.roun
 
 /** Evaluates the five gates for one finished lane. */
 export function evaluateGates(
-  lane: Pick<LaneState, 'exitCode' | 'timedOut' | 'diff' | 'checks' | 'tests'>,
+  lane: Pick<LaneState, 'exitCode' | 'timedOut' | 'refused' | 'diff' | 'checks' | 'tests' | 'testsEdited' | 'checksEdited'>,
   checks: CheckSpec[],
   baseline: CheckResult[],
   baselineTests: TestCounts | null
 ): GateResult[] {
   const gates: GateResult[] = []
 
-  const finished = lane.exitCode === 0 && !lane.timedOut
+  const finished = lane.exitCode === 0 && !lane.timedOut && !lane.refused
+  const refused = lane.refused?.split('\n')[0]?.replace(/\.$/, '')
   gates.push({
     id: 'finished',
     passed: finished,
-    detail: finished ? 'finished' : lane.timedOut ? 'ran out of time' : `exited with code ${lane.exitCode ?? 'none'}`
+    detail: finished ? 'finished' : refused ? refused : lane.timedOut ? 'ran out of time' : `exited with code ${lane.exitCode ?? 'none'}`
   })
 
   const changed = lane.diff.files > 0
@@ -163,6 +187,8 @@ export function evaluateGates(
   const failedRequired = required.filter((c) => !result(c.name)?.passed).map((c) => c.name)
   // Results are matched to checks by name, so a repeated name could hide a failure behind a pass.
   const repeated = duplicateNames(checks)
+  const rewritten = lane.checksEdited ?? []
+  const scripts = rewritten.length === 0 ? '' : `, but it edited the ${rewritten.length === 1 ? 'script' : 'scripts'} that ${rewritten.join(', ')} ${rewritten.length === 1 ? 'runs' : 'run'}`
   gates.push({
     id: 'checks',
     passed: failedRequired.length === 0 && repeated.length === 0,
@@ -170,7 +196,7 @@ export function evaluateGates(
       repeated.length > 0
         ? `check names repeat: ${repeated.join(', ')}`
         : failedRequired.length === 0
-          ? 'required checks pass'
+          ? `required checks pass${scripts}`
           : `failing: ${failedRequired.join(', ')}`
   })
 
@@ -191,12 +217,17 @@ export function evaluateGates(
       if (!after) problems.push(`deleted ${path}`)
       else if (after.cases < before.cases) problems.push(`fewer tests in ${path}`)
       else if (after.assertions < before.assertions) problems.push(`fewer assertions in ${path}`)
+      else if ((after.skipped ?? 0) > (before.skipped ?? 0)) problems.push(`more skipped tests in ${path}`)
     }
   }
+  const edited = lane.testsEdited ?? []
+  const more = edited.length > 3 ? ` and ${edited.length - 3} more` : ''
+  // An edit can be part of the task, so it does not fail the lane, but the person who merges should look at it.
+  const intact = edited.length === 0 ? 'tests left intact' : `no tests removed, but it edited ${edited.slice(0, 3).join(', ')}${more}`
   gates.push({
     id: 'integrity',
     passed: problems.length === 0,
-    detail: problems.length === 0 ? 'tests left intact' : problems.join('; ')
+    detail: problems.length === 0 ? intact : problems.join('; ')
   })
   return gates
 }
