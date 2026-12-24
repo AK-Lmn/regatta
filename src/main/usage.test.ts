@@ -162,7 +162,7 @@ describe('readUsage', () => {
       { timestamp: iso(NOW - DAY), payload: { info: { total_token_usage: { input_tokens: 400, output_tokens: 50 } } } }
     ], home)
     rollout('2026-06', '15', 'rollout-b.jsonl', [
-      { timestamp: iso(NOW - 20 * HOUR), payload: { info: { total_token_usage: { input_tokens: 5, output_tokens: 5 } } } }
+      { timestamp: iso(NOW - 2 * HOUR), payload: { info: { total_token_usage: { input_tokens: 5, output_tokens: 5 } } } }
     ], home)
     // Last month is not read at all.
     rollout('2026-05', '30', 'rollout-old.jsonl', [

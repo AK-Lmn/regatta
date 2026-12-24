@@ -210,8 +210,8 @@ describe('BudgetGuard', () => {
 
     // Claude gets usage (1000) + ledger (400) = 1400
     expect(claudeState?.usedToday).toBe(1400)
-    // Codex gets usage (2000) only, ledger not added
-    expect(codexState?.usedToday).toBe(2000)
+    // Codex writes no ledger entry; its lower bound is the pre-run 2000 plus the 600 this run reported.
+    expect(codexState?.usedToday).toBe(2600)
     // Fake gets ledger (300)
     expect(fakeState?.usedToday).toBe(300)
 
@@ -579,8 +579,9 @@ describe('BudgetGuard review regressions', () => {
     }
   })
 
-  it('never lets a scan that began before a Codex run ended become the fresh usage after it', async () => {
+  it('does not use a scan already in flight as a Codex preflight', async () => {
     let clock = NOW
+    let tokensToday = 100
     let calls = 0
     let releaseSlow!: (summary: UsageSummary) => void
     const slow = new Promise<UsageSummary>((resolve) => {
@@ -589,8 +590,55 @@ describe('BudgetGuard review regressions', () => {
     const { guard, dataDir } = await makeTempGuard({
       usage: async () => {
         calls += 1
-        if (calls === 1) return codexSummary(100, clock)
-        return slow
+        if (calls === 2) return slow
+        return codexSummary(tokensToday, clock)
+      },
+      now: () => clock
+    })
+    try {
+      guard.set('codex', 1000)
+      await guard.states()
+      expect(calls).toBe(1)
+      clock += 61_000
+      const states = guard.states()
+      await vi.waitFor(() => expect(calls).toBe(2))
+
+      const { run, runs } = driven()
+      const wrapped = guard.wrap(run)
+      const first = wrapped(makeOpts('codex'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      tokensToday = 1100
+      const second = wrapped(makeOpts('codex'))
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      if (runs[1]) runs[1].end(10)
+      const secondResult = await second.done
+      expect(calls).toBeGreaterThanOrEqual(4)
+      expect(runs).toHaveLength(1)
+      expect(secondResult.refused).toContain('Not started')
+
+      releaseSlow(codexSummary(100, clock))
+      await states
+      runs[0]!.end(1000)
+      await first.done
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('never lets a scan that began before a Codex run ended become the fresh usage after it', async () => {
+    let clock = NOW
+    let calls = 0
+    let releaseSlow!: (summary: UsageSummary) => void
+    const slow = new Promise<UsageSummary>((resolve) => {
+      releaseSlow = resolve
+    })
+    let ended = false
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () => {
+        calls += 1
+        if (calls <= 2) return codexSummary(100, clock)
+        if (calls === 3) return slow
+        return codexSummary(ended ? 5000 : 100, clock)
       },
       now: () => clock
     })
@@ -598,12 +646,16 @@ describe('BudgetGuard review regressions', () => {
       guard.set('codex', 1000)
       const { run, runs } = driven()
       const wrapped = guard.wrap(run)
+      await guard.states()
+      expect(calls).toBe(1)
       const first = wrapped(makeOpts('codex'))
       await vi.waitFor(() => expect(runs).toHaveLength(1))
+      expect(calls).toBe(2)
       clock += 61_000
       const states = guard.states()
-      await vi.waitFor(() => expect(calls).toBeGreaterThanOrEqual(2))
+      await vi.waitFor(() => expect(calls).toBe(3))
       runs[0]!.end(4900)
+      ended = true
       releaseSlow(codexSummary(100, clock))
       await first.done
       await states
