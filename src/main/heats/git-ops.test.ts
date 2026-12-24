@@ -16,6 +16,7 @@ import {
   commitAll,
   commitCount,
   countTestsAt,
+  createBranchIfFree,
   currentBranch,
   diffBetween,
   diffFrom,
@@ -225,6 +226,21 @@ describe('dirtyTracked failing', () => {
 })
 
 describe('branches and history', () => {
+  it('never follows a symbolic ref when claiming a free branch name', async () => {
+    const repo = makeRepo()
+    const targetTip = sh(['rev-parse', 'HEAD'], repo).trim()
+    sh(['branch', 'target', targetTip], repo)
+    writeFileSync(join(repo, 'README.md'), '# regatta\nmore\n')
+    sh(['add', 'README.md'], repo)
+    sh([...IDENTITY, 'commit', '-m', 'second commit'], repo)
+    const base = sh(['rev-parse', 'HEAD'], repo).trim()
+    sh(['symbolic-ref', 'refs/heads/regatta/racey', 'refs/heads/target'], repo)
+
+    expect(await createBranchIfFree(repo, 'regatta/racey', base)).toBe(false)
+    expect(sh(['rev-parse', 'target'], repo).trim()).toBe(targetTip)
+    expect(sh(['symbolic-ref', 'refs/heads/regatta/racey'], repo).trim()).toBe('refs/heads/target')
+  }, 30000)
+
   it('names the branch, and says null on a detached HEAD', async () => {
     const repo = makeRepo()
     expect(await currentBranch(repo)).toBe('main')

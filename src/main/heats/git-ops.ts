@@ -562,7 +562,7 @@ export async function branchCheckedOut(cwd: string, branch: string): Promise<boo
  */
 export async function createBranchIfFree(root: string, branch: string, base: string): Promise<boolean> {
   try {
-    await git(['update-ref', `refs/heads/${branch}`, base, ''], root)
+    await git(['update-ref', '--no-deref', `refs/heads/${branch}`, base, ''], root)
     return true
   } catch (err) {
     if (await branchExists(root, branch).catch(() => false)) return false
