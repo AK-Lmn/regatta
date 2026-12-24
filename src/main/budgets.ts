@@ -92,6 +92,8 @@ export class BudgetGuard {
   private cachedUsage: { summary: UsageSummary; fetchedAt: number } | null = null
   private inflightUsage: Promise<UsageSummary> | null = null
   private lastLevels: Map<AgentKind, BudgetLevel> | null = null
+  /** What each run that has not ended yet reported so far. A run moves to the ledger when it ends. */
+  private readonly running = new Map<symbol, { agent: AgentKind; tokens: number }>()
 
   constructor(private readonly deps: BudgetDeps) {
     this.file = join(deps.dataDir, BUDGETS_FILE)
@@ -195,10 +197,17 @@ export class BudgetGuard {
     this.save()
   }
 
-  private async usedTodayFor(agent: AgentKind, summary?: UsageSummary): Promise<number> {
-    const u = summary ?? (await this.getUsage())
-    const fromUsage = u.agents.find((a) => a.agent === agent)?.tokensToday ?? 0
-    return fromUsage + this.ledgerToday(agent)
+  /** What runs of this agent that are still going have used. Codex writes that to its own files, like the ledger's. */
+  private runningNow(agent: AgentKind): number {
+    if (agent === 'codex') return 0
+    let tokens = 0
+    for (const run of this.running.values()) if (run.agent === agent) tokens += run.tokens
+    return tokens
+  }
+
+  private usedToday(agent: AgentKind, summary: UsageSummary): number {
+    const fromUsage = summary.agents.find((a) => a.agent === agent)?.tokensToday ?? 0
+    return fromUsage + this.ledgerToday(agent) + this.runningNow(agent)
   }
 
   private buildStates(summary: UsageSummary): BudgetState[] {
@@ -206,8 +215,7 @@ export class BudgetGuard {
     const list: BudgetState[] = []
     for (const [agent, budget] of entries) {
       if (typeof budget !== 'number' || !Number.isFinite(budget) || budget <= 0) continue
-      const fromUsage = summary.agents.find((a) => a.agent === agent)?.tokensToday ?? 0
-      const usedToday = fromUsage + this.ledgerToday(agent)
+      const usedToday = this.usedToday(agent, summary)
       list.push({
         agent,
         budget,
@@ -295,7 +303,7 @@ export class BudgetGuard {
       const done = (async (): Promise<RunResult> => {
         const summary = await this.getUsage()
         const budget = this.data.daily[agent]
-        const baseUsed = await this.usedTodayFor(agent, summary)
+        const baseUsed = this.usedToday(agent, summary)
 
         if (budget !== undefined && baseUsed > budget) {
           const name = this.deps.agentName(agent)
@@ -330,20 +338,24 @@ export class BudgetGuard {
           inner?.stop()
         }
 
+        const self = Symbol(agent)
         inner = run({
           ...opts,
           onActivity: (line: string) => {
             if (guardReason !== null) return
             onActivity(line)
           },
-          onTokens: (total: number) => {
+          onTokens: (total: number, final = false) => {
             latestTokens = total
+            this.running.set(self, { agent, tokens: Math.max(0, total) })
             if (guardReason === null) {
-              onTokens(total)
+              onTokens(total, final)
             }
+            // The last count comes with the finished work: stopping now would save nothing and lose that work.
+            if (final) return
             const currentBudget = this.data.daily[agent]
             if (guardReason === null && currentBudget !== undefined) {
-              const projected = baseUsed + Math.max(0, total)
+              const projected = agent === 'codex' ? baseUsed + Math.max(0, total) : this.usedToday(agent, summary)
               if (projected > currentBudget) {
                 const name = this.deps.agentName(agent)
                 const msg = `Stopped: ${name} passed its daily budget (${projected} of ${currentBudget} tokens).`
@@ -382,7 +394,14 @@ export class BudgetGuard {
           inner.stop()
         }
 
-        const result = await inner.done
+        let result: RunResult
+        try {
+          result = await inner.done
+        } finally {
+          this.running.delete(self)
+          // What a Codex run used is only in the files usage is read from, so they are read again.
+          if (agent === 'codex') this.cachedUsage = null
+        }
         const finalTokens = result.tokens ?? latestTokens
         if (finalTokens !== null && finalTokens > 0) {
           this.addLedgerTokens(agent, finalTokens)

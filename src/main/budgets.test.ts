@@ -302,6 +302,87 @@ describe('BudgetGuard', () => {
     expect(states[0]?.usedToday).toBe(1100)
   })
 
+  /** A run the test drives: it reports tokens when told to, and ends when told to or when it is stopped. */
+  function drivenRuns(): { run: (opts: RunOptions) => RunHandle; runs: { opts: RunOptions; stopped: boolean; end: (tokens: number) => void }[] } {
+    const runs: { opts: RunOptions; stopped: boolean; end: (tokens: number) => void }[] = []
+    return {
+      runs,
+      run: (opts) => {
+        let settle!: (result: RunResult) => void
+        const done = new Promise<RunResult>((resolve) => {
+          settle = resolve
+        })
+        const entry = {
+          opts,
+          stopped: false,
+          end: (tokens: number) => settle({ exitCode: 0, durationMs: 1, tokens, stopped: false })
+        }
+        runs.push(entry)
+        return {
+          done,
+          stop: () => {
+            entry.stopped = true
+            settle({ exitCode: null, durationMs: 1, tokens: null, stopped: true })
+          }
+        }
+      }
+    }
+  }
+
+  it('counts what other runs of the same agent have used so far, not only what was used when a run started', async () => {
+    const { guard } = makeGuard()
+    guard.set('claude', 1000)
+    const { run, runs } = drivenRuns()
+    const wrapped = guard.wrap(run)
+    const first = wrapped(makeOpts('claude'))
+    const second = wrapped(makeOpts('claude'))
+    await vi.waitFor(() => expect(runs).toHaveLength(2))
+    runs[0]!.opts.onTokens(800)
+    runs[1]!.opts.onTokens(150)
+    expect(runs.map((r) => r.stopped)).toEqual([false, false])
+    runs[1]!.opts.onTokens(300)
+    expect(runs.map((r) => r.stopped)).toEqual([false, true])
+    expect((await second.done).refused).toBe('Stopped: Claude Code passed its daily budget (1100 of 1000 tokens).')
+    // What a run that ended used still counts, and once.
+    const third = wrapped(makeOpts('claude'))
+    expect((await third.done).refused).toBe('Not started: Claude Code is past its daily budget (1100 of 1000 tokens).')
+    runs[0]!.end(800)
+    await first.done
+    expect((await guard.states())[0]?.usedToday).toBe(1100)
+  })
+
+  it('looks at the usage of Codex again after a Codex run, whose tokens are only there', async () => {
+    let tokensToday = 100
+    const { guard } = makeGuard({
+      usage: async () => emptySummary({ agents: [{ agent: 'codex', runs: 1, tokensToday, tokensMonth: tokensToday, daily: [], reported: true }] })
+    })
+    guard.set('codex', 1000)
+    const { run, runs } = drivenRuns()
+    const wrapped = guard.wrap(run)
+    const first = wrapped(makeOpts('codex'))
+    await vi.waitFor(() => expect(runs).toHaveLength(1))
+    tokensToday = 5000
+    runs[0]!.end(4900)
+    await first.done
+    expect((await guard.states())[0]?.level).toBe('over')
+    expect((await wrapped(makeOpts('codex')).done).refused).toBe('Not started: Codex is past its daily budget (5000 of 1000 tokens).')
+  })
+
+  it('lets a run keep its result when only its final count passes the budget', async () => {
+    const { guard } = makeGuard()
+    guard.set('claude', 1000)
+    const { run, runs } = drivenRuns()
+    const seen: number[] = []
+    const handle = guard.wrap(run)(makeOpts('claude', { onTokens: (total) => seen.push(total) }))
+    await vi.waitFor(() => expect(runs).toHaveLength(1))
+    runs[0]!.opts.onTokens(1200, true)
+    expect(runs[0]!.stopped).toBe(false)
+    runs[0]!.end(1200)
+    expect(await handle.done).toMatchObject({ exitCode: 0, stopped: false, tokens: 1200 })
+    expect(seen).toEqual([1200])
+    expect((await guard.states())[0]?.level).toBe('over')
+  })
+
   it('stops a run when the same failing command fails the same way 3 times in a row, ignoring durations', async () => {
     const { guard } = makeGuard()
     const base25 = Array.from({ length: 25 }, (_, i) => `failure line ${i + 1}`).join('\n')

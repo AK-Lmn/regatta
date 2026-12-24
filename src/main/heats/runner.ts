@@ -15,7 +15,8 @@ export interface RunOptions {
   env: Record<string, string>
   allowCommands: boolean
   onActivity: (line: string) => void
-  onTokens: (total: number) => void
+  /** The tokens used so far. `final` is true for the count an agent gives with its finished work. */
+  onTokens: (total: number, final?: boolean) => void
   /** Told about each command the agent ran. */
   onCommand?: (c: { command: string; failed: boolean; output: string }) => void
 }
@@ -114,10 +115,21 @@ function parseClaudeBlock(
   return undefined
 }
 
+/** Input, output and cache writes. Cache reads do not count, here or in Usage. */
+function claudeTokens(usage: Record<string, unknown>): number {
+  const count = (key: string): number => (typeof usage[key] === 'number' ? usage[key] : 0)
+  return count('input_tokens') + count('output_tokens') + count('cache_creation_input_tokens')
+}
+
+/**
+ * `replies` collects the tokens of each reply by its message id, for a count while the run goes on: a reply
+ * comes as several lines with the same id. The result line at the end has the total.
+ */
 function parseClaudeStreamJson(
   line: string,
-  pendingBash?: Map<string, string>
-): { activity?: string; tokens?: number; commands?: ParsedCommand[] } {
+  pendingBash?: Map<string, string>,
+  replies?: Map<string, number>
+): { activity?: string; tokens?: number; final?: boolean; commands?: ParsedCommand[] } {
   try {
     const data = JSON.parse(line)
     const commands: ParsedCommand[] = []
@@ -136,16 +148,18 @@ function parseClaudeStreamJson(
     }
 
     let tokens: number | undefined
-    if (data.type === 'result' && data.usage) {
-      const input = data.usage.input_tokens ?? 0
-      const output = data.usage.output_tokens ?? 0
-      const cacheWrite = data.usage.cache_creation_input_tokens ?? 0
-      tokens = input + output + cacheWrite
+    const final = data.type === 'result'
+    if (final && data.usage) tokens = claudeTokens(data.usage)
+    else if (replies && data.type === 'assistant' && data.message?.usage && typeof data.message.id === 'string') {
+      const id: string = data.message.id
+      replies.set(id, Math.max(replies.get(id) ?? 0, claudeTokens(data.message.usage)))
+      tokens = [...replies.values()].reduce((sum, count) => sum + count, 0)
     }
 
-    const out: { activity?: string; tokens?: number; commands?: ParsedCommand[] } = {}
+    const out: { activity?: string; tokens?: number; final?: boolean; commands?: ParsedCommand[] } = {}
     if (activity) out.activity = activity
     if (tokens !== undefined) out.tokens = tokens
+    if (tokens !== undefined && final) out.final = true
     if (commands.length > 0) out.commands = commands
     return out
   } catch {
@@ -153,7 +167,7 @@ function parseClaudeStreamJson(
   return {}
 }
 
-function parseCodexJson(line: string): { activity?: string; tokens?: number; command?: ParsedCommand } {
+function parseCodexJson(line: string): { activity?: string; tokens?: number; final?: boolean; command?: ParsedCommand } {
   try {
     const data = JSON.parse(line)
     if (data.type === 'item.completed' && data.item && typeof data.item === 'object') {
@@ -181,7 +195,7 @@ function parseCodexJson(line: string): { activity?: string; tokens?: number; com
       const usage = data.usage as Record<string, unknown>
       const input = typeof usage['input_tokens'] === 'number' && Number.isFinite(usage['input_tokens']) ? usage['input_tokens'] : 0
       const output = typeof usage['output_tokens'] === 'number' && Number.isFinite(usage['output_tokens']) ? usage['output_tokens'] : 0
-      return { tokens: input + output }
+      return { tokens: input + output, final: true }
     }
     if (data.message) {
       return { activity: String(data.message).trim() }
@@ -274,6 +288,7 @@ export function runAgent(opts: RunOptions): RunHandle {
   let child: ChildProcess | null = null
   let group: GroupSupervisor | null = null
   const pendingBash = new Map<string, string>()
+  const replies = new Map<string, number>()
   const startTime = Date.now()
 
   const donePromise = new Promise<RunResult>((resolve) => {
@@ -288,7 +303,7 @@ export function runAgent(opts: RunOptions): RunHandle {
 
     const handleLine = (line: string, stream: 'stdout' | 'stderr') => {
       if (agent === 'claude' && stream === 'stdout') {
-        const parsed = parseClaudeStreamJson(line, pendingBash)
+        const parsed = parseClaudeStreamJson(line, pendingBash, replies)
         if (parsed.activity) {
           const cleaned = cleanLine(parsed.activity)
           if (cleaned) onActivity(cleaned)
@@ -296,9 +311,9 @@ export function runAgent(opts: RunOptions): RunHandle {
         if (parsed.commands && onCommand) {
           for (const cmd of parsed.commands) onCommand(cmd)
         }
-        if (parsed.tokens != null && parsed.tokens !== tokens) {
+        if (parsed.tokens != null && (parsed.final || parsed.tokens !== tokens)) {
           tokens = parsed.tokens
-          onTokens(tokens)
+          onTokens(tokens, parsed.final ?? false)
         }
         return
       }
@@ -314,7 +329,8 @@ export function runAgent(opts: RunOptions): RunHandle {
         }
         if (parsed.tokens != null && parsed.tokens !== tokens) {
           tokens = parsed.tokens
-          onTokens(tokens)
+          // `codex exec` runs one turn and counts it once, when the turn is over.
+          onTokens(tokens, parsed.final ?? false)
         }
         return
       }
