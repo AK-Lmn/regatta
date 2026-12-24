@@ -181,6 +181,42 @@ describe('readUsage', () => {
     expect(codex!.tokensMonth).toBe(460)
   })
 
+
+  it('charges Codex increases to the local day each increase was reported, across midnight', async () => {
+    const home = tempHome()
+    const before = new Date(2026, 5, 15, 23, 50).getTime()
+    const after = new Date(2026, 5, 16, 0, 10).getTime()
+    const now = new Date(2026, 5, 16, 0, 20).getTime()
+    rollout('2026-06', '15', 'rollout-cross.jsonl', [
+      { timestamp: iso(before), payload: { info: { total_token_usage: { input_tokens: 70, output_tokens: 30 } } } },
+      { timestamp: iso(after), payload: { info: { total_token_usage: { input_tokens: 100, output_tokens: 50 } } } }
+    ], home)
+
+    const summary = await readUsage(deps({ home: () => home, now: () => now }))
+    const codex = summary.agents.find((a) => a.agent === 'codex')
+    expect(codex?.tokensToday).toBe(50)
+    expect(codex?.daily[12]).toBe(100)
+    expect(codex?.daily[13]).toBe(50)
+  })
+
+  it('starts again from a lower Codex cumulative count without making a negative day', async () => {
+    const home = tempHome()
+    const before = new Date(2026, 5, 15, 23, 50).getTime()
+    const drop = new Date(2026, 5, 16, 0, 5).getTime()
+    const rise = new Date(2026, 5, 16, 0, 10).getTime()
+    const now = new Date(2026, 5, 16, 0, 20).getTime()
+    rollout('2026-06', '15', 'rollout-drop.jsonl', [
+      { timestamp: iso(before), payload: { info: { total_token_usage: { input_tokens: 100, output_tokens: 50 } } } },
+      { timestamp: iso(drop), payload: { info: { total_token_usage: { input_tokens: 15, output_tokens: 5 } } } },
+      { timestamp: iso(rise), payload: { info: { total_token_usage: { input_tokens: 35, output_tokens: 15 } } } }
+    ], home)
+
+    const summary = await readUsage(deps({ home: () => home, now: () => now }))
+    const codex = summary.agents.find((a) => a.agent === 'codex')
+    expect(codex?.daily[12]).toBe(150)
+    expect(codex?.tokensToday).toBe(30)
+  })
+
   it('includes previous month Codex days in the 14-day chart on the 1st while counting runs and tokensMonth for the current month only', async () => {
     const home = tempHome()
     const octFirst = new Date(2026, 9, 1, 12, 0, 0).getTime()

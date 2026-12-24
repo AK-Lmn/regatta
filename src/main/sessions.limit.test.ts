@@ -50,8 +50,9 @@ function agent(kind: DetectedAgent['kind']): DetectedAgent {
 }
 
 /** A pane with a real screen, and the relay on top of it, as the app has them. */
-async function setup(): Promise<{
+async function setup(stepStart?: () => Promise<void> | void): Promise<{
   id: string
+  manager: InstanceType<typeof SessionManager>
   relay: InstanceType<typeof RelayService>
   limit: () => LimitInfo | null
   pane: FakePty
@@ -67,7 +68,8 @@ async function setup(): Promise<{
     quietAfterSec: () => 60,
     createWorktree: async () => {
       throw new Error('not used')
-    }
+    },
+    ...(stepStart ? { steps: { start: stepStart, end: () => undefined } } : {})
   })
   managers.push(manager)
   const relay = new RelayService({ sessions: manager, emitLimit: () => undefined })
@@ -75,6 +77,7 @@ async function setup(): Promise<{
   const pane = ptys.at(-1)!
   return {
     id,
+    manager,
     relay,
     limit: () => manager.get(id)!.limit,
     pane,
@@ -173,5 +176,82 @@ describe('a scheduled resume and the message on the screen', () => {
     await print('Usage limit reached. Try again in 5h.\r\n')
     expect(limit()).toMatchObject({ resumeScheduled: false, resetsAt: expect.any(Number) as number })
     expect(limit()!.resetsAt! - Date.now()).toBeGreaterThan(4 * HOUR)
+  })
+})
+
+describe('one planned continue per limit', () => {
+  it('does not offer an immediate second continue after the first one was sent', async () => {
+    const { id, relay, limit, print, pane } = await setup()
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    const wait = limit()!.resetsAt! + 30_000 - Date.now()
+    await vi.advanceTimersByTimeAsync(wait + 100)
+    expect(pane.written).toEqual(['continue', '\r'])
+    expect(limit()).toBeNull()
+
+    if (limit()) relay.resumeLater(id)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(pane.written).toEqual(['continue', '\r'])
+  })
+
+
+  it('writes nothing when the pane is closed before the reset', async () => {
+    const { id, manager, relay, limit, print, pane } = await setup()
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    const wait = limit()!.resetsAt! + 30_000 - Date.now()
+    manager.remove(id)
+    await vi.advanceTimersByTimeAsync(wait + 200)
+    expect(pane.written).toEqual([])
+  })
+
+  it('cancels the timer as soon as user input is accepted, even while that input waits for its checkpoint', async () => {
+    let releaseStep!: () => void
+    const stepReady = new Promise<void>((resolve) => {
+      releaseStep = resolve
+    })
+    const { id, relay, limit, print, pane, type } = await setup(() => stepReady)
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    const wait = limit()!.resetsAt! + 30_000 - Date.now()
+
+    await vi.advanceTimersByTimeAsync(wait - 100)
+    type('mine\r')
+    expect(pane.written).toEqual([])
+    await vi.advanceTimersByTimeAsync(150)
+    releaseStep()
+    await vi.advanceTimersByTimeAsync(200)
+    expect(pane.written).toEqual(['mine\r'])
+  })
+
+  it('does not press Enter when the person types during the text and Enter gap', async () => {
+    const { id, relay, limit, print, pane, type } = await setup()
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    const wait = limit()!.resetsAt! + 30_000 - Date.now()
+    await vi.advanceTimersByTimeAsync(wait)
+    expect(pane.written).toEqual(['continue'])
+
+    type('x')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(pane.written).toEqual(['continue', 'x'])
+  })
+
+  it('drops every queued part of the plan after user input cancels it', async () => {
+    let releaseStep!: () => void
+    const stepReady = new Promise<void>((resolve) => {
+      releaseStep = resolve
+    })
+    const { id, manager, relay, limit, print, pane, type } = await setup(() => stepReady)
+    manager.write(id, 'seed\r', false)
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    const wait = limit()!.resetsAt! + 30_000 - Date.now()
+    await vi.advanceTimersByTimeAsync(wait)
+
+    type('x')
+    releaseStep()
+    await vi.advanceTimersByTimeAsync(200)
+    expect(pane.written).toEqual(['seed\r', 'x'])
   })
 })

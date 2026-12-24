@@ -481,3 +481,195 @@ describe('BudgetGuard', () => {
     expect(a).toBe(b)
   })
 })
+
+describe('BudgetGuard review regressions', () => {
+  function driven(): { run: (opts: RunOptions) => RunHandle; runs: { opts: RunOptions; stopped: boolean; end: (tokens: number) => void }[] } {
+    const runs: { opts: RunOptions; stopped: boolean; end: (tokens: number) => void }[] = []
+    return {
+      runs,
+      run: (opts) => {
+        let settle!: (result: RunResult) => void
+        const done = new Promise<RunResult>((resolve) => {
+          settle = resolve
+        })
+        const entry = {
+          opts,
+          stopped: false,
+          end: (tokens: number) => settle({ exitCode: 0, durationMs: 1, tokens, stopped: false })
+        }
+        runs.push(entry)
+        return {
+          done,
+          stop: () => {
+            entry.stopped = true
+            settle({ exitCode: null, durationMs: 1, tokens: null, stopped: true })
+          }
+        }
+      }
+    }
+  }
+
+  function codexSummary(tokensToday: number, clock: number): UsageSummary {
+    return emptySummary({
+      agents: [{ agent: 'codex', runs: 1, tokensToday, tokensMonth: tokensToday, daily: [], reported: true }],
+      checkedAt: clock
+    })
+  }
+
+  async function makeTempGuard(overrides: Partial<BudgetDeps>): Promise<{ guard: BudgetGuard; dataDir: string }> {
+    const dataDir = await mkdtemp(join(tmpdir(), 'regatta-budget-review-'))
+    const guard = new BudgetGuard({
+      dataDir,
+      usage: async () => emptySummary(),
+      agentName: (agent) => AGENTS[agent]?.name ?? agent,
+      emit: () => undefined,
+      now: () => NOW,
+      ...overrides
+    })
+    return { guard, dataDir }
+  }
+
+  it('refuses a new positive-token run when the budget is exactly full', async () => {
+    const { guard, dataDir } = await makeTempGuard({})
+    try {
+      guard.set('claude', 1000)
+      const { run, runs } = driven()
+      const wrapped = guard.wrap(run)
+      const first = wrapped(makeOpts('claude'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      runs[0]!.opts.onTokens(1000)
+      runs[0]!.end(1000)
+      const firstResult = await first.done
+      const second = wrapped(makeOpts('claude'))
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      if (runs[1]) runs[1].end(10)
+      const secondResult = await second.done
+      expect(firstResult.stopped).toBe(false)
+      expect(runs).toHaveLength(1)
+      expect(secondResult.refused).toContain('budget is full')
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('uses current Codex usage for a parallel start inside the usage-cache window', async () => {
+    const clock = NOW
+    let tokensToday = 100
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () => codexSummary(tokensToday, clock),
+      now: () => clock
+    })
+    try {
+      guard.set('codex', 1000)
+      const { run, runs } = driven()
+      const wrapped = guard.wrap(run)
+      const first = wrapped(makeOpts('codex'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      tokensToday = 1100
+      const second = wrapped(makeOpts('codex'))
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      if (runs[1]) runs[1].end(10)
+      const secondResult = await second.done
+      expect(runs).toHaveLength(1)
+      expect(secondResult.refused).toContain('Not started')
+      runs[0]!.end(1000)
+      await first.done
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('never lets a scan that began before a Codex run ended become the fresh usage after it', async () => {
+    let clock = NOW
+    let calls = 0
+    let releaseSlow!: (summary: UsageSummary) => void
+    const slow = new Promise<UsageSummary>((resolve) => {
+      releaseSlow = resolve
+    })
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () => {
+        calls += 1
+        if (calls === 1) return codexSummary(100, clock)
+        return slow
+      },
+      now: () => clock
+    })
+    try {
+      guard.set('codex', 1000)
+      const { run, runs } = driven()
+      const wrapped = guard.wrap(run)
+      const first = wrapped(makeOpts('codex'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      clock += 61_000
+      const states = guard.states()
+      await vi.waitFor(() => expect(calls).toBeGreaterThanOrEqual(2))
+      runs[0]!.end(4900)
+      releaseSlow(codexSummary(100, clock))
+      await first.done
+      await states
+
+      const second = wrapped(makeOpts('codex'))
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      if (runs[1]) runs[1].end(10)
+      const secondResult = await second.done
+      expect(runs).toHaveLength(1)
+      expect(secondResult.refused).toContain('Not started')
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('writes tokens reported before and after midnight to their own ledger days', async () => {
+    let clock = new Date(2026, 5, 15, 23, 50).getTime()
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () =>
+        emptySummary({
+          agents: [{ agent: 'claude', runs: 1, tokensToday: 900, tokensMonth: 900, daily: [], reported: true }],
+          checkedAt: clock
+        }),
+      now: () => clock
+    })
+    try {
+      guard.set('claude', 1000)
+      const { run, runs } = driven()
+      const handle = guard.wrap(run)(makeOpts('claude'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      runs[0]!.opts.onTokens(100)
+      clock += 20 * 60_000
+      runs[0]!.opts.onTokens(150)
+      runs[0]!.end(150)
+      await handle.done
+      const raw = JSON.parse(await readFile(join(dataDir, 'budgets.json'), 'utf8')) as { ledger: Record<string, Record<string, number>> }
+      expect(raw.ledger['2026-06-15']?.claude ?? 0).toBe(100)
+      expect(raw.ledger['2026-06-16']?.claude ?? 0).toBe(50)
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('starts again from a lower cumulative count without making a negative day', async () => {
+    let clock = new Date(2026, 5, 15, 23, 50).getTime()
+    const { guard, dataDir } = await makeTempGuard({
+      usage: async () => emptySummary({ checkedAt: clock }),
+      now: () => clock
+    })
+    try {
+      guard.set('claude', 1000)
+      const { run, runs } = driven()
+      const handle = guard.wrap(run)(makeOpts('claude'))
+      await vi.waitFor(() => expect(runs).toHaveLength(1))
+      runs[0]!.opts.onTokens(100)
+      clock += 20 * 60_000
+      runs[0]!.opts.onTokens(20)
+      clock += 10 * 60_000
+      runs[0]!.opts.onTokens(50)
+      runs[0]!.end(50)
+      await handle.done
+      const raw = JSON.parse(await readFile(join(dataDir, 'budgets.json'), 'utf8')) as { ledger: Record<string, Record<string, number>> }
+      expect(raw.ledger['2026-06-15']?.claude ?? 0).toBe(100)
+      expect(raw.ledger['2026-06-16']?.claude ?? 0).toBe(30)
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+})

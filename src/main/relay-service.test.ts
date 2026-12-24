@@ -1,7 +1,7 @@
 // RelayService against a fake session manager: schedules, cancels and the carry-over brief.
 
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -191,6 +191,43 @@ describe('RelayService: continue in another agent', () => {
     expect(typed).toContain('Carry on from here.')
     expect(typed.endsWith('\r')).toBe(true)
   })
+
+
+  it('cancels the old pane timer as soon as a handoff starts, even while git is slow', async () => {
+    vi.useFakeTimers({ now: new Date(2026, 9, 14, 10, 0, 0) })
+    const bin = mkdtempSync(join(tmpdir(), 'regatta-relay-git-'))
+    const oldPath = process.env['PATH']
+    try {
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+      const wrapper = `#!/bin/sh
+case "$1" in
+  status|diff) sleep 0.5; exit 0 ;;
+esac
+exec '${realGit}' "$@"
+`
+      const wrapperPath = join(bin, 'git')
+      writeFileSync(wrapperPath, wrapper)
+      chmodSync(wrapperPath, 0o755)
+      process.env['PATH'] = `${bin}:${oldPath ?? ''}`
+
+      const info = { ...session('aaa', { ...LIMIT, resetsAt: Date.now() + 3_600_000 }) }
+      const s = fakeSessions([info])
+      const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+      relay.resumeLater('aaa')
+      const wait = info.limit!.resetsAt! + 30_000 - Date.now()
+
+      const moving = relay.continueIn('aaa', 'codex')
+      await vi.advanceTimersByTimeAsync(wait)
+      expect(s.written).toEqual([])
+      vi.useRealTimers()
+      await moving
+    } finally {
+      vi.useRealTimers()
+      if (oldPath === undefined) delete process.env['PATH']
+      else process.env['PATH'] = oldPath
+      rmSync(bin, { recursive: true, force: true })
+    }
+  }, 30000)
 
   it('preserves the leading status column for both unstaged files in the brief', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'regatta-relay-status-'))

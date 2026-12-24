@@ -1,7 +1,7 @@
 // Worktree helpers against real git repositories in temp folders.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -65,6 +65,49 @@ describe('createWorktree', () => {
     expect(second.path).not.toBe(first.path)
     expect(second.path.endsWith('/twin-2')).toBe(true)
     expect(existsSync(second.path)).toBe(true)
+  }, 30000)
+
+  it('never deletes a branch another actor created in the worktree-add race', async () => {
+    const repo = makeRepo()
+    const bin = temp('regatta-git-race-bin-')
+    const oldPath = process.env['PATH']
+    try {
+      const head = sh(['rev-parse', 'HEAD'], repo).trim()
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+      const wrapper = `#!/bin/sh
+case " $* " in
+  *" update-ref refs/heads/regatta/racey "*)
+    '${realGit}' branch regatta/racey HEAD 2>/dev/null || true
+    ;;
+esac
+if [ "$1" = worktree ] || [ "$3" = worktree ]; then
+  branch=""
+  want=""
+  for arg in "$@"; do
+    if [ "$want" = yes ]; then branch="$arg"; want=""; fi
+    if [ "$arg" = -b ]; then want=yes; fi
+  done
+  if [ "$branch" = regatta/racey ]; then
+    '${realGit}' branch "$branch" HEAD 2>/dev/null || true
+  fi
+fi
+exec '${realGit}' "$@"
+`
+      const wrapperPath = join(bin, 'git')
+      writeFileSync(wrapperPath, wrapper)
+      chmodSync(wrapperPath, 0o755)
+      process.env['PATH'] = `${bin}:${oldPath ?? ''}`
+
+      try {
+        await createWorktree(repo, 'racey')
+      } catch {
+        // A collision may make the creation fail. What matters is whose branch survives.
+      }
+      expect(sh(['rev-parse', 'refs/heads/regatta/racey'], repo).trim()).toBe(head)
+    } finally {
+      if (oldPath === undefined) delete process.env['PATH']
+      else process.env['PATH'] = oldPath
+    }
   }, 30000)
 })
 
