@@ -58,9 +58,19 @@ interface Session {
   limitHandled: boolean
 }
 
-/** True when two limit readings describe the same message on screen. */
-function sameLimit(a: LimitInfo | null, b: LimitInfo | null): boolean {
-  return a?.text === b?.text && a?.resetsAt === b?.resetsAt
+/** How far apart two readings of one counted down reset time ("in 2h 10m", then "in 2h 9m") can be. */
+const SAME_RESET_MS = 2 * 60_000
+
+/**
+ * True when `found` is the message `known` was read from. "Try again in 2h" gives a later time at every
+ * look, so the first reading stands until its time has come (or the resume it was scheduled for was sent).
+ */
+function sameLimit(found: LimitInfo, known: LimitInfo | null): boolean {
+  if (!known) return false
+  if (found.text === known.text && found.resetsAt === known.resetsAt) return true
+  if (found.resetsAt === null || known.resetsAt === null) return false
+  if (!known.resumeScheduled && known.resetsAt <= Date.now()) return false
+  return found.text === known.text || Math.abs(found.resetsAt - known.resetsAt) <= SAME_RESET_MS
 }
 
 export interface SessionDeps {

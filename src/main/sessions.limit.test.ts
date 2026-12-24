@@ -1,0 +1,164 @@
+// The usage limit on a session's screen together with the relay's schedule: what the card says is what happens.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { DetectedAgent, LimitInfo } from '../shared/types'
+
+interface FakePty {
+  written: string[]
+  print: (data: string) => void
+}
+
+const ptys: FakePty[] = []
+
+vi.mock('@lydell/node-pty', () => ({
+  spawn: vi.fn(() => {
+    const listeners: ((data: string) => void)[] = []
+    const written: string[] = []
+    ptys.push({ written, print: (data) => listeners.forEach((listener) => listener(data)) })
+    return {
+      pid: 4242,
+      write: (data: string) => written.push(data),
+      resize: () => undefined,
+      kill: () => undefined,
+      onData: (listener: (data: string) => void) => listeners.push(listener),
+      onExit: () => undefined
+    }
+  })
+}))
+
+const { SessionManager } = await import('./sessions')
+const { RelayService } = await import('./relay-service')
+
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const managers: InstanceType<typeof SessionManager>[] = []
+
+function agent(kind: DetectedAgent['kind']): DetectedAgent {
+  return {
+    kind,
+    name: kind,
+    short: kind,
+    command: kind,
+    args: [],
+    monogram: 'AG',
+    color: '#000000',
+    signals: 'output',
+    installed: true,
+    path: `/bin/${kind}`,
+    version: null
+  }
+}
+
+/** A pane with a real screen, and the relay on top of it, as the app has them. */
+async function setup(): Promise<{
+  id: string
+  relay: InstanceType<typeof RelayService>
+  limit: () => LimitInfo | null
+  pane: FakePty
+  print: (text: string) => Promise<void>
+  type: (text: string) => void
+}> {
+  const manager = new SessionManager({
+    env: () => ({}),
+    agents: () => [agent('codex'), agent('gemini')],
+    hooks: { claudeSettings: () => '{}', codexArgs: () => [] } as never,
+    workspaceRoot: () => '/tmp',
+    emit: () => undefined,
+    quietAfterSec: () => 60,
+    createWorktree: async () => {
+      throw new Error('not used')
+    }
+  })
+  managers.push(manager)
+  const relay = new RelayService({ sessions: manager, emitLimit: () => undefined })
+  const { id } = await manager.create({ agent: 'codex', cols: 100, rows: 20 })
+  const pane = ptys.at(-1)!
+  return {
+    id,
+    relay,
+    limit: () => manager.get(id)!.limit,
+    pane,
+    print: async (text) => {
+      pane.print(text)
+      await vi.advanceTimersByTimeAsync(500)
+    },
+    type: (text) => manager.write(id, text)
+  }
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ now: new Date(2026, 9, 14, 10, 0, 0, 0) })
+})
+
+afterEach(() => {
+  for (const manager of managers.splice(0)) manager.disposeAll()
+  ptys.length = 0
+  vi.useRealTimers()
+})
+
+describe('a scheduled resume and the message on the screen', () => {
+  it('stays scheduled, for the same time, while the pane keeps drawing under a relative reset time', async () => {
+    const { id, relay, limit, print, pane } = await setup()
+    await print('Usage limit reached. Try again in 2h 10m.\r\n')
+    const resetsAt = limit()!.resetsAt!
+    relay.resumeLater(id)
+    await vi.advanceTimersByTimeAsync(5 * MINUTE)
+    await print('> \r\n')
+    expect(limit()).toMatchObject({ resumeScheduled: true, resetsAt })
+    await vi.advanceTimersByTimeAsync(2 * HOUR + 7 * MINUTE)
+    expect(pane.written).toEqual(['continue', '\r'])
+  })
+
+  it('stays scheduled while the message counts down', async () => {
+    const { id, relay, limit, print } = await setup()
+    await print('Usage limit reached. Try again in 2h 10m.')
+    relay.resumeLater(id)
+    await vi.advanceTimersByTimeAsync(MINUTE)
+    await print('\r\x1b[2KUsage limit reached. Try again in 2h 9m.')
+    expect(limit()?.resumeScheduled).toBe(true)
+  })
+
+  it('is cancelled by typing, also after the pane drew something', async () => {
+    const { id, relay, print, pane, type } = await setup()
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    await vi.advanceTimersByTimeAsync(5 * MINUTE)
+    await print('> \r\n')
+    type('my own words')
+    await vi.advanceTimersByTimeAsync(2 * HOUR)
+    expect(pane.written).toEqual(['my own words'])
+  })
+
+  it('types nothing once the message, and the card with it, is gone', async () => {
+    const { id, relay, limit, print, pane } = await setup()
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    await print('\x1b[2J\x1b[HWorking again on another account\r\n')
+    expect(limit()).toBeNull()
+    await vi.advanceTimersByTimeAsync(2 * HOUR)
+    expect(pane.written).toEqual([])
+  })
+
+  it('types nothing into the old pane after its work went to another agent', async () => {
+    const { id, relay, print, pane } = await setup()
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    const moved = relay.continueIn(id, 'gemini')
+    // Git is asked for the brief first, in real time.
+    await vi.waitFor(() => expect(ptys).toHaveLength(2))
+    await vi.advanceTimersByTimeAsync(5_000)
+    await moved
+    await vi.advanceTimersByTimeAsync(2 * HOUR)
+    expect(pane.written).toEqual([])
+  })
+
+  it('takes a second limit for a new one', async () => {
+    const { id, relay, limit, print } = await setup()
+    await print('Usage limit reached. Try again in 1h.\r\n')
+    relay.resumeLater(id)
+    await vi.advanceTimersByTimeAsync(HOUR + 2 * MINUTE)
+    await print('Usage limit reached. Try again in 5h.\r\n')
+    expect(limit()).toMatchObject({ resumeScheduled: false, resetsAt: expect.any(Number) as number })
+    expect(limit()!.resetsAt! - Date.now()).toBeGreaterThan(4 * HOUR)
+  })
+})
