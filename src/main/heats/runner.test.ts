@@ -272,13 +272,13 @@ describe('parseClaudeStreamJson', () => {
     expect(res.commands?.[0]?.output.endsWith('TAIL')).toBe(true)
   })
 
-  it('extracts tokens from result', () => {
+  it('extracts tokens from result without counting cache reads', () => {
     const line = JSON.stringify({
       type: 'result',
       usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 }
     })
     const result = parseClaudeStreamJson(line)
-    expect(result.tokens).toBe(165)
+    expect(result.tokens).toBe(155)
   })
 
   it('handles missing optional token fields', () => {

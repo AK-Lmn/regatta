@@ -139,9 +139,8 @@ function parseClaudeStreamJson(
     if (data.type === 'result' && data.usage) {
       const input = data.usage.input_tokens ?? 0
       const output = data.usage.output_tokens ?? 0
-      const cacheRead = data.usage.cache_read_input_tokens ?? 0
       const cacheWrite = data.usage.cache_creation_input_tokens ?? 0
-      tokens = input + output + cacheRead + cacheWrite
+      tokens = input + output + cacheWrite
     }
 
     const out: { activity?: string; tokens?: number; commands?: ParsedCommand[] } = {}
