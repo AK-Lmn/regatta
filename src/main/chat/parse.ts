@@ -89,11 +89,22 @@ export function parseCodexLine(line: string): TurnEvent[] {
   const tokens = findTokens(data)
   if (tokens !== null) events.push({ kind: 'tokens', tokens })
 
-  const refusal = findRefusal(data)
+  const refusal = findRefusal(refusable(data))
   if (refusal) events.push({ kind: 'write-request', summary: truncate(refusal, SUMMARY_LENGTH) })
 
   for (const event of codexActivity(data)) events.push(event)
   return events
+}
+
+/**
+ * The part of a line that can tell of a refused write. For a command that is what it printed when it failed:
+ * its own text, and the output of one that went well, can be about anything.
+ */
+function refusable(data: Record<string, unknown>): unknown {
+  const item = record(data['item'])
+  if (item?.['type'] !== 'command_execution') return data
+  const code = item['exit_code']
+  return typeof code === 'number' && code !== 0 ? { output: item['aggregated_output'] } : null
 }
 
 /** The patch codex is about to apply, the command it is about to run, or what it said. */

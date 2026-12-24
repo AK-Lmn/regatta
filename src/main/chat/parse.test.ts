@@ -133,6 +133,22 @@ describe('codex json', () => {
   })
 })
 
+describe('codex commands and write requests', () => {
+  const command = (item: Record<string, unknown>): string[] =>
+    parseCodexLine(JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', ...item } })).map((e) => e.kind)
+
+  it('does not take what a command printed or searched for as a refused write', () => {
+    const printed = 'Mount it read-only when nobody has to write a file.'
+    expect(command({ command: 'cat docs/mount.md', aggregated_output: printed, exit_code: 0 })).toEqual([])
+    expect(command({ command: 'rg "read-only" docs/file.md', aggregated_output: '', exit_code: null })).toEqual([])
+    expect(command({ command: 'rg "read-only" docs/file.md', aggregated_output: '', exit_code: 1 })).toEqual([])
+  })
+
+  it('still asks after a command that the sandbox refused', () => {
+    expect(command({ command: 'touch a.txt', aggregated_output: 'touch: a.txt: Read-only file system', exit_code: 1 })).toEqual(['write-request'])
+  })
+})
+
 describe('test agent lines', () => {
   it('keeps the session id', () => {
     expect(parseFakeLine('SESSION: 2f8c-1234')).toEqual([{ kind: 'session', id: '2f8c-1234' }])
