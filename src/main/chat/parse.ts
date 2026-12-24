@@ -137,7 +137,7 @@ function codexActivity(data: Record<string, unknown>): TurnEvent[] {
 
   const type = text(data['type']) ?? ''
   if (type === 'error' || type === 'stream_error' || type === 'turn_failed' || type === 'turn.failed') {
-    const body = text(data['message']) ?? text(record(data['error'])?.['message'])
+    const body = text(data['message']) ?? text(record(data['error'])?.['message']) ?? text(msg?.['message'])
     return [{ kind: 'error', text: body ?? 'Codex reported an error.' }]
   }
   const message = codexMessage(data, msg, item, msgType, itemType)

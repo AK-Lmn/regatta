@@ -120,6 +120,8 @@ describe('codex json', () => {
   it('reads the error of a failed turn, also when the line has no text', () => {
     const failed = JSON.stringify({ type: 'turn.failed', error: { message: 'stream disconnected' } })
     expect(parseCodexLine(failed)).toEqual([{ kind: 'error', text: 'stream disconnected' }])
+    const inside = JSON.stringify({ type: 'error', msg: { message: 'stream disconnected' } })
+    expect(parseCodexLine(inside)).toEqual([{ kind: 'error', text: 'stream disconnected' }])
     expect(parseCodexLine(JSON.stringify({ type: 'turn.failed' }))).toEqual([{ kind: 'error', text: 'Codex reported an error.' }])
   })
 
