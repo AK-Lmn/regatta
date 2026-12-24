@@ -108,10 +108,16 @@ export function isTestFile(path: string): boolean {
   )
 }
 
-/** Counts test cases and assertions in one file's text. */
-export function countTests(text: string): { cases: number; assertions: number } {
-  const cases = (text.match(/\b(?:it|test)\s*\(|\bdef test_|\bfunc Test/g) ?? []).length
-  const assertions = (text.match(/\bexpect\s*\(|\bassert/g) ?? []).length
+/** Counts familiar test and assertion markers, ignoring comments and strings in Python and JS/TS files. */
+export function countTests(text: string, path: string): { cases: number; assertions: number } {
+  let code = text
+  if (/\.py$/i.test(path)) {
+    code = code.replace(/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|#[^\r\n]*/g, ' ')
+  } else if (/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(path)) {
+    code = code.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60/g, ' ')
+  }
+  const cases = (code.match(/\b(?:it|test)\s*\(|\bdef test_|\bfunc Test/g) ?? []).length
+  const assertions = (code.match(/\bexpect\s*\(|\bassert/g) ?? []).length
   return { cases, assertions }
 }
 

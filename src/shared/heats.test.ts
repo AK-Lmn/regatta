@@ -30,8 +30,8 @@ describe('test file rules', () => {
     for (const p of ['src/testing.ts', 'latest.ts', 'contest/a.ts']) expect(isTestFile(p)).toBe(false)
   })
   it('counts cases and assertions', () => {
-    expect(countTests("it('a', () => { expect(1).toBe(1) })\ntest('b', () => { expect(2) })")).toEqual({ cases: 2, assertions: 2 })
-    expect(countTests('def test_one():\n    assert x\n')).toEqual({ cases: 1, assertions: 1 })
+    expect(countTests("it('a', () => { expect(1).toBe(1) })\ntest('b', () => { expect(2) })", 'a.test.js')).toEqual({ cases: 2, assertions: 2 })
+    expect(countTests('def test_one():\n    assert x\n', 'test_one.py')).toEqual({ cases: 1, assertions: 1 })
   })
 })
 
@@ -69,6 +69,28 @@ describe('gates', () => {
     expect(evaluateGates(lane({ tests: { 'test/cart.test.js': { cases: 2, assertions: 5 } } }), checks, baseline, baseTests)[4]!.passed).toBe(false)
     expect(evaluateGates(lane({ tests: { 'test/cart.test.js': { cases: 3, assertions: 4 } } }), checks, baseline, baseTests)[4]!.passed).toBe(false)
     expect(evaluateGates(lane({ tests: { 'test/cart.test.js': { cases: 4, assertions: 9 } } }), checks, baseline, baseTests)[4]!.passed).toBe(true)
+  })
+  it.each([
+    {
+      path: 'tests/test_util.py',
+      test: 'def test_one():\n    assert value == 1\n',
+      notes: '# assert this value\n"""def test_example():\n    assert example\n"""\nexample = "assert this too"\n',
+      withoutAssertion: 'def test_one():\n    pass\n'
+    },
+    {
+      path: 'src/util.test.ts',
+      test: "it('expected result', () => { expect(value).toBe(1) })\n",
+      notes: "// it (something)\n/* test('example') */\nconst example = `expect(1)\nassert(false)`\nconst label = 'assert this too'\n",
+      withoutAssertion: "it('expected result', () => {})\n"
+    }
+  ])('ignores prose in $path and still protects real tests and assertions', ({ path, test, notes, withoutAssertion }) => {
+    const before = { [path]: countTests(notes + test, path) }
+    const gate = (text: string) =>
+      evaluateGates(lane({ tests: { [path]: countTests(text, path) } }), checks, baseline, before)[4]
+
+    expect(gate(test)).toMatchObject({ passed: true })
+    expect(gate(notes)).toMatchObject({ passed: false, detail: `fewer tests in ${path}` })
+    expect(gate(notes + withoutAssertion)).toMatchObject({ passed: false, detail: `fewer assertions in ${path}` })
   })
 })
 
