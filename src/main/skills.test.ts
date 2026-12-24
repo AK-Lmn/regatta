@@ -213,6 +213,14 @@ describe('import', () => {
     await expect(store.import(file)).resolves.toHaveLength(1)
   })
 
+  it('preserves dividers in a skill without front matter', async () => {
+    const { store, home } = setup()
+    const body = 'Step one.\n---\nStep two.\n---\nStep three.'
+    const file = writeSkillFile(home, 'steps', body)
+    const imported = await store.import(file)
+    expect(imported[0]!.instructions).toBe(body)
+  })
+
   it('adds a suffix when the name is taken', async () => {
     const { store, home } = setup()
     store.save({ name: 'Alpha', description: '', instructions: 'Mine.' })

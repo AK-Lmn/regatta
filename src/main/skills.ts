@@ -165,11 +165,10 @@ interface FrontMatter {
 function readSkillFile(file: string): FrontMatter | null {
   try {
     const lines = readFileSync(file, 'utf8').split('\n')
-    const first = lines.findIndex((line) => line.trim() === '---')
-    const second = first === -1 ? -1 : lines.findIndex((line, i) => i > first && line.trim() === '---')
+    const second = lines[0]?.trim() === '---' ? lines.findIndex((line, i) => i > 0 && line.trim() === '---') : -1
     const meta: Record<string, string> = {}
-    if (first !== -1 && second !== -1) {
-      for (const line of lines.slice(first + 1, second)) {
+    if (second !== -1) {
+      for (const line of lines.slice(1, second)) {
         const idx = line.indexOf(':')
         if (idx === -1) continue
         const key = line.slice(0, idx).trim()
