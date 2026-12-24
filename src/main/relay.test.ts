@@ -136,13 +136,37 @@ describe('detectLimit: reset times', () => {
   it('does not invent a reset out of the size of the limit', () => {
     expect(detectLimit('5-hour limit reached', NOW)?.resetsAt).toBeNull()
   })
+
+  it('reads a weekday and clock time as the next such day', () => {
+    expect(detectLimit("You've hit your weekly limit. resets Mon 12:00am", NOW)?.resetsAt).toBe(new Date(2026, 9, 19, 0, 0, 0, 0).getTime())
+  })
+
+  it('reads a month and day in a named time zone as the next such day', () => {
+    const found = detectLimit("You've hit your weekly limit. resets Sep 18 at 3am (America/Los_Angeles)", NOW)
+    expect(found?.resetsAt).toBe(Date.UTC(2027, 8, 18, 10, 0, 0, 0))
+  })
+
+  it('reads a month and day without a year in local time', () => {
+    expect(detectLimit("You've hit your weekly limit. Resets Oct 20, 5pm", NOW)?.resetsAt).toBe(new Date(2026, 9, 20, 17, 0, 0, 0).getTime())
+  })
+
+  it('reads a full date in local time', () => {
+    expect(detectLimit('usage limit reached. Try again at Oct 20th, 2026 3:15 PM', NOW)?.resetsAt).toBe(new Date(2026, 9, 20, 15, 15, 0, 0).getTime())
+  })
+
+  it('gives no time for a date it cannot read or one already past', () => {
+    expect(detectLimit('usage limit reached. resets Oct 99, 5pm', NOW)?.resetsAt).toBeNull()
+    expect(detectLimit('usage limit reached. Try again at Oct 20th, 2020 3:15 PM', NOW)?.resetsAt).toBeNull()
+    expect(detectLimit('usage limit reached. resets Sep 18 at 3am (Nowhere/Such_Place)', NOW)?.resetsAt).toBeNull()
+  })
 })
 
 describe('formatResetTime', () => {
   it('does not take the length of a turn or of a command for the wait', () => {
     const weekly = "You've hit your weekly limit. Resets Oct 20, 5pm"
-    expect(detectLimit(`${weekly}\n\nBaked for 12m 3s\n\n>`, NOW)?.resetsAt).toBeNull()
-    expect(detectLimit(`Ran the tests in 3m\n${weekly}\n>`, NOW)?.resetsAt).toBeNull()
+    const expected = new Date(2026, 9, 20, 17, 0, 0, 0).getTime()
+    expect(detectLimit(`${weekly}\n\nBaked for 12m 3s\n\n>`, NOW)?.resetsAt).toBe(expected)
+    expect(detectLimit(`Ran the tests in 3m\n${weekly}\n>`, NOW)?.resetsAt).toBe(expected)
   })
 
   it('writes a wall clock time', () => {
