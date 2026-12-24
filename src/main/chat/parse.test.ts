@@ -117,9 +117,10 @@ describe('codex json', () => {
     expect(parseCodexLine(line)).toEqual([{ kind: 'error', text: 'stream disconnected' }])
   })
 
-  it('still reads a normal agent message as a message', () => {
-    const line = JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'All done.' } })
-    expect(parseCodexLine(line)).toEqual([{ kind: 'message', text: 'All done.' }])
+  it('reads the error of a failed turn, also when the line has no text', () => {
+    const failed = JSON.stringify({ type: 'turn.failed', error: { message: 'stream disconnected' } })
+    expect(parseCodexLine(failed)).toEqual([{ kind: 'error', text: 'stream disconnected' }])
+    expect(parseCodexLine(JSON.stringify({ type: 'turn.failed' }))).toEqual([{ kind: 'error', text: 'Codex reported an error.' }])
   })
 
   it('reads a finished item as a message', () => {
