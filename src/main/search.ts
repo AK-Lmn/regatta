@@ -192,7 +192,7 @@ function searchNode(root: string, query: SearchQuery): SearchResult {
       const column = firstMatchColumn(lines[i] ?? '', query)
       if (column == null) continue
       matches.push({ path, line: i + 1, column, text: (lines[i] ?? '').slice(0, MAX_COLUMNS) })
-      if (matches.length >= limit) {
+      if (matches.length > limit) {
         truncated = true
         return
       }

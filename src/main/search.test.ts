@@ -72,6 +72,14 @@ describe('runSearch: node fallback', () => {
     expect(exact.matches).toHaveLength(1)
   })
 
+  it('reports all matches when the count equals the limit', async () => {
+    const root = makeRoot()
+    writeFileSync(join(root, 'two.txt'), 'needle one\nneedle two\n')
+    const result = await runSearch(root, { text: 'needle', limit: 2 }, noRgEnv)
+    expect(result.truncated).toBe(false)
+    expect(result.matches.map((m) => m.line)).toEqual([1, 2])
+  })
+
   it('stops at the limit and reports truncated', async () => {
     const root = makeRoot()
     writeFileSync(join(root, 'many.txt'), 'needle one\nneedle two\nneedle three\n')
