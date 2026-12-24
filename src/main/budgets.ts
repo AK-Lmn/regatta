@@ -192,7 +192,8 @@ export class BudgetGuard {
     const promise = (async (): Promise<UsageSummary> => {
       try {
         const summary = await this.deps.usage()
-        if (this.usageGeneration === generation && scan > this.cachedUsageScan) {
+        if (this.usageGeneration !== generation) return this.getUsage(fresh)
+        if (scan > this.cachedUsageScan) {
           this.cachedUsageScan = scan
           this.cachedUsage = { summary, fetchedAt: this.now() }
         }
