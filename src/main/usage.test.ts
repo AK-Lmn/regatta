@@ -114,6 +114,21 @@ describe('readUsage', () => {
     expect(claude!.daily.slice(0, 12)).toEqual(new Array(12).fill(0))
   })
 
+  it('counts a Claude reply once when it is written as several lines', async () => {
+    const home = tempHome()
+    const path = join(home, 'projects', 'repo', 'blocks.jsonl')
+    const line = (id: string, output: number): unknown => ({
+      type: 'assistant',
+      timestamp: iso(NOW - HOUR),
+      message: { id, usage: { input_tokens: 10, output_tokens: output, cache_creation_input_tokens: 100 } }
+    })
+    // One line per content block: the same message id, and the usage of the whole reply so far.
+    writeLines(path, [line('msg-1', 1), line('msg-1', 5), line('msg-1', 5), line('msg-2', 7)])
+    const summary = await readUsage(deps({ sessions: () => [makeSession({ transcriptPath: path })], home: () => home }))
+
+    expect(summary.agents.find((a) => a.agent === 'claude')!.tokensToday).toBe(10 + 5 + 100 + 10 + 7 + 100)
+  })
+
   it('skips a transcript that is not there and reports nothing when none can be read', async () => {
     const home = tempHome()
     const summary = await readUsage(

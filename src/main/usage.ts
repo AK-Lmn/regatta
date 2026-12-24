@@ -199,16 +199,24 @@ function storeCacheEntry(key: string, entry: UsageCacheEntry): void {
   }
 }
 
-/** Builds the line handler that buckets one Claude transcript's tokens by day. */
+/**
+ * Builds the line handler that buckets one Claude transcript's tokens by day. A reply is written as
+ * several lines, one per content block, each with the same message id and the usage of the whole reply
+ * so far: it counts once, with its highest count.
+ */
 function claudeLineToDays(days: Map<string, number>): LineHandler {
+  const counted = new Map<string, number>()
   return (line, mtime) => {
     const message = record(line['message'])
     const usage = message ? record(message['usage']) : null
     if (!usage) return
     const tokens =
       num(usage['input_tokens']) + num(usage['output_tokens']) + num(usage['cache_creation_input_tokens'])
-    if (tokens <= 0) return
-    addTokens(days, dayKey(epochMs(line['timestamp']) ?? mtime), tokens)
+    const id = message?.['id']
+    const before = typeof id === 'string' ? (counted.get(id) ?? 0) : 0
+    if (tokens <= before) return
+    if (typeof id === 'string') counted.set(id, tokens)
+    addTokens(days, dayKey(epochMs(line['timestamp']) ?? mtime), tokens - before)
   }
 }
 
