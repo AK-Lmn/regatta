@@ -26,6 +26,7 @@ import {
   dirtyTracked,
   gitFull,
   headSha,
+  innerRepositoryProblem,
   isAncestor,
   isRepoWithCommit,
   projectPrefix,
@@ -811,6 +812,8 @@ export class HeatEngine {
       const own = runtime.owned.get(lane.id)
       if (own) own.tip = committed
       lane.diff = await diffBetween(heat.root, base, committed)
+      const inner = await innerRepositoryProblem(heat.root, base, committed)
+      if (inner) throw new Error(inner)
       // Checks never run in the lane's own folder, which the user can open: they run in a temporary
       // worktree at the committed tip, so the lane stays exactly as it was committed.
       if (stopped()) return stopLane()

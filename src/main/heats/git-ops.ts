@@ -1079,6 +1079,34 @@ function splitLines(out: string, sep: string): string[] {
   return out.split(sep).filter((entry) => entry.length > 0)
 }
 
+/**
+ * The git repositories inside the folder that `to` brings in as a bare pointer (a gitlink) since it left
+ * `from`: a repository an agent made or cloned there. Its files are not in the commit, so a merge would
+ * bring in an empty folder. A submodule, which .gitmodules says where to fetch, is not one of them.
+ */
+async function innerRepositories(cwd: string, from: string, to: string): Promise<string[]> {
+  const raw = await git(['diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', `${from}...${to}`], cwd)
+  const fields = raw.split('\0')
+  const added: string[] = []
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const [before, after] = fields[i]!.split(' ')
+    if (after === '160000' && before !== ':160000') added.push(fields[i + 1]!)
+  }
+  if (added.length === 0) return []
+  const listed = await tryGit(['config', '--blob', `${to}:.gitmodules`, '-z', '--get-regexp', '^submodule\\..*\\.path$'], cwd)
+  const submodules = new Set((listed ?? '').split('\0').map((entry) => entry.slice(entry.indexOf('\n') + 1)))
+  return added.filter((path) => !submodules.has(path))
+}
+
+/** Why the change from `from` to `to` cannot be merged without losing files, or null when it can. */
+export async function innerRepositoryProblem(cwd: string, from: string, to: string): Promise<string | null> {
+  const found = await innerRepositories(cwd, from, to)
+  if (found.length === 0) return null
+  return found.length === 1
+    ? `${found[0]} is a git repository of its own, so a merge would bring in a pointer to it without its files. Remove its .git folder to make it part of the change.`
+    : `${found.join(', ')} are git repositories of their own, so a merge would bring in pointers to them without their files. Remove their .git folders to make them part of the change.`
+}
+
 /** How many commits `to` is ahead of `from`. */
 export async function commitCount(cwd: string, from: string, to: string): Promise<number> {
   const out = await tryGit(['rev-list', '--count', `${from}..${to}`], cwd)
@@ -3475,6 +3503,9 @@ export async function mergeIntoCurrentBranch(
   if (await isAncestor(root, testedSha, captured.head)) {
     return { fastForward: false, head: captured.head, alreadyMerged: true }
   }
+
+  const inner = await innerRepositoryProblem(root, captured.head, testedSha)
+  if (inner) throw new MergeRefused('failed', `${inner} Nothing was merged.`)
 
   let target = testedSha
   let fastForward = true
