@@ -565,6 +565,19 @@ describe('when the agent fails', () => {
   })
 })
 
+describe('when the agent is killed', () => {
+  it('does not end as if the reply were finished', async () => {
+    const script = stubScript('killed', ["process.stdout.write('Half of an ans\\n', () => process.kill(process.pid, 'SIGKILL'))", 'setInterval(() => {}, 1000)'])
+    const h = harness({ agents: [testAgent({ args: [script] })] })
+    const conversation = h.engine.create({ agent: 'fake' })
+    await h.engine.send(conversation.id, 'hello')
+
+    const done = byId(h, conversation.id)
+    expect(done.status).toBe('error')
+    expect(done.error).toMatch(/stopped before it finished/)
+  })
+})
+
 describe('a streaming reply', () => {
   it('streams into one assistant message and keeps the notes', async () => {
     const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })

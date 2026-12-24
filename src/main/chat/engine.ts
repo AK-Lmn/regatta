@@ -419,11 +419,12 @@ export class ChatEngine {
     if (!this.conversations.has(conversation.id)) return
 
     const stuck = turn.group.stuck
-    const failed = !turn.stopped && code !== null && code !== 0
+    // No code means a signal ended the agent: only a stop asked for here makes that an ordinary end.
+    const failed = !turn.stopped && code !== 0
     conversation.status = stuck || failed || spawnError ? 'error' : 'idle'
     conversation.error =
       spawnError ??
-      (stuck ? STUCK_TURN_ERROR : failed ? lastLine(turn.stderr) || `The agent stopped with code ${code}.` : null)
+      (stuck ? STUCK_TURN_ERROR : failed ? lastLine(turn.stderr) || (code === null ? 'The agent was stopped before it finished.' : `The agent stopped with code ${code}.`) : null)
     conversation.updatedAt = Date.now()
     this.persist(conversation)
     turn.lastEmit = Date.now()
