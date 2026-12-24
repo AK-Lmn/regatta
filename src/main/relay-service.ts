@@ -124,7 +124,7 @@ export class RelayService {
   private git(args: string[], cwd: string): Promise<string> {
     return new Promise((done) => {
       execFile('git', args, { cwd, env: withoutRepoRouting({ ...process.env }), timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
-        done(err ? '' : String(stdout).trim())
+        done(err ? '' : String(stdout).trimEnd())
       })
     })
   }
