@@ -452,9 +452,10 @@ export class SessionManager {
     if (interrupt) this.cancelQueued(s)
     let submitted = ''
     // CSI and SS3 key sequences can span writes. Filter only the label, never the PTY data.
+    // A write of nothing but ESC is the Escape key: what comes next is typed text, such as "Open".
     for (const ch of data) {
       if (ch === '\x1b') {
-        s.inputEscape = 'esc'
+        s.inputEscape = data === '\x1b' ? null : 'esc'
         continue
       }
       if (s.inputEscape === 'esc' && (ch === '[' || ch === 'O')) {

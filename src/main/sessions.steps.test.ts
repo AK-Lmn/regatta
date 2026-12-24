@@ -101,7 +101,8 @@ describe('step names from terminal input', () => {
   it.each([
     { chunks: ['fix\x1b[D\x1b[A it\r'], name: 'fix it' },
     { chunks: ['a\x1b[H\x1b[F\x1b[3~\x1bOH\x1bOFb\r'], name: 'ab' },
-    { chunks: ['\x1b', '[20', '0~pasted text\x1b[201', '~\r'], name: 'pasted text' },
+    { chunks: ['p\x1b', '[20', '0~asted text\x1b[201', '~\r'], name: 'pasted text' },
+    { chunks: ['\x1b', 'Open it\r'], name: 'Open it' },
     { chunks: ['test\x1b[', '1;5D\x1bO', 'A!\r'], name: 'test!' },
     { chunks: ['ab\x7f\x1b[', '\x03', 'new [text]\r'], name: 'new [text]' }
   ])('filters controls only from the label "$name"', async ({ chunks, name }) => {
