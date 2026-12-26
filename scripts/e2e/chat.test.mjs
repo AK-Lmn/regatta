@@ -22,7 +22,8 @@ export default async function chat() {
 
   await t.step('start a new chat', async () => {
     await win.click('[data-testid="chat-new"]')
-    await win.waitForSelector('[data-testid="chat-input"]', { timeout: 8000 })
+    // The draft already has a composer. Wait for the new chat before choosing its agent.
+    await win.waitForSelector('[data-testid="chat-row"]', { timeout: 8000 })
     t.check('composer appears', (await win.locator('[data-testid="chat-input"]').count()) === 1)
     await t.shot('02-new-chat')
   })
