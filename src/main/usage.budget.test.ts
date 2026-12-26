@@ -64,7 +64,7 @@ it.each([['claude', 'EIO'], ['codex', 'EIO'], ['claude', 'ENOENT'], ['codex', 'E
   const result = await start()
   expect(run).not.toHaveBeenCalled()
   expect(result.refused).toMatch(/could not read/i)
-  expect(result.refused).toContain(dirname(path))
+  expect(result.refused).not.toContain(dirname(path))
   const other = agent === 'claude' ? 'codex' : 'claude'
   guard.set(other, 1000)
   expect((await start(other)).stopped).toBe(false)
@@ -126,7 +126,8 @@ it('refuses a budgeted Codex start when a saved sign-in folder disappears', asyn
     agent: 'codex', command: 'echo', baseArgs: [], prompt: 'test', cwd: home, env: {}, allowCommands: false,
     onActivity: () => {}, onTokens: () => {}
   }).done
-  expect((await start()).refused).toContain(saved)
+  expect((await usage()).unreadable?.codex).toBe(saved)
+  expect((await start()).refused).toContain('could not read all usage')
   expect(run).not.toHaveBeenCalled()
   mkdirSync(saved)
   expect((await start()).refused).toBeUndefined()

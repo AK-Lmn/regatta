@@ -171,6 +171,22 @@ describe('BudgetGuard', () => {
     expect(result.refused).toContain('1100 of 1000')
   })
 
+  it('keeps unreadable folder names out of activity and refusal text shared with other agents', async () => {
+    const folder = join(dataDir, 'private-account')
+    const { guard } = makeGuard({
+      usage: async () => emptySummary({ incomplete: ['codex'], unreadable: { codex: folder } })
+    })
+    guard.set('codex', 1000)
+    const activity: string[] = []
+    const result = await guard.wrap(vi.fn())(makeOpts('codex', { onActivity: (line) => activity.push(line) })).done
+    expect(activity).toHaveLength(1)
+    for (const text of [activity[0], result.refused]) {
+      expect(text).toContain('could not read all usage')
+      expect(text).not.toContain(folder)
+      expect(text).toContain('Settings')
+    }
+  })
+
   it('caches deps.usage() for 60 seconds', async () => {
     let clock = NOW
     let calls = 0
