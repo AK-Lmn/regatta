@@ -81,7 +81,10 @@ it('distinguishes missing history from inaccessible transcripts and saved Codex 
     sessions: () => [{ agent: 'claude', transcriptPath: join(folder, 'session.jsonl') } as SessionInfo],
     codexHomes: () => [folder]
   })
+  // A new sign-in has a folder but no sessions yet.
+  mkdirSync(folder)
   expect((await scan()).incomplete).toBeUndefined()
+  rmSync(folder, { recursive: true })
   // A file in place of the parent folder makes stat and readdir fail even when run as root.
   writeFileSync(folder, '')
   const broken = await scan()
@@ -104,4 +107,28 @@ it.each(['claude', 'codex'] as const)('does not count a %s transcript deleted ju
   })
   expect(existsSync(path)).toBe(false)
   expect(summary.incomplete).toBeUndefined()
+})
+
+it('refuses a budgeted Codex start when a saved sign-in folder disappears', async () => {
+  home = mkdtempSync(join(tmpdir(), 'regatta-usage-budget-'))
+  const saved = join(home, 'work')
+  mkdirSync(saved)
+  const usage = () => readUsage({ home: () => home, sessions: () => [], codexHomes: () => [saved] })
+  const guard = new BudgetGuard({ dataDir: home, usage, agentName: (kind) => kind, emit: () => {} })
+  guard.set('codex', 1000)
+  await guard.states()
+  rmSync(saved, { recursive: true })
+  const run = vi.fn(() => ({
+    done: Promise.resolve({ exitCode: 0, durationMs: 1, tokens: null, stopped: false }),
+    stop: () => {}
+  }))
+  const start = () => guard.wrap(run)({
+    agent: 'codex', command: 'echo', baseArgs: [], prompt: 'test', cwd: home, env: {}, allowCommands: false,
+    onActivity: () => {}, onTokens: () => {}
+  }).done
+  expect((await start()).refused).toContain(saved)
+  expect(run).not.toHaveBeenCalled()
+  mkdirSync(saved)
+  expect((await start()).refused).toBeUndefined()
+  expect(run).toHaveBeenCalledTimes(1)
 })

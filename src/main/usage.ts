@@ -481,6 +481,13 @@ export async function readUsage(deps: UsageDeps): Promise<UsageSummary> {
     // stay those of the computer's own sign-in.
     for (const dir of new Set((deps.codexHomes?.() ?? []).map((d) => resolve(d)))) {
       if (dir === ownHome) continue
+      // A new account may have no sessions yet, but saving the sign-in creates its home.
+      try {
+        await nodeFsPromises.access(dir)
+      } catch {
+        codex.totals.unreadable ??= dir
+        continue
+      }
       const saved = await codexTotals(dir, now)
       codex.totals.unreadable ??= saved.totals.unreadable
       codex.totals.runs += saved.totals.runs
