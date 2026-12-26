@@ -11,9 +11,12 @@ import { useSessions } from '../../../store/sessions'
 import { AgentBadge } from '../../../components/marks'
 import { cx } from '../../../components/ui'
 
-function levelBadge(level: BudgetLevel | null): { text: string; className: string } {
+function levelBadge(level: BudgetLevel | 'partial' | null): { text: string; className: string } {
   if (level === 'over') {
     return { text: 'Over budget', className: 'border-st-failed/40 bg-st-failed/10 text-st-failed' }
+  }
+  if (level === 'partial') {
+    return { text: 'Partial total', className: 'border-st-waiting/40 bg-st-waiting/10 text-st-waiting' }
   }
   if (level === 'near') {
     return { text: 'Near budget', className: 'border-st-waiting/40 bg-st-waiting/10 text-st-waiting' }
@@ -120,7 +123,9 @@ export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): Re
         {prefs === null ? <p className="text-[12px] text-muted">Loading budgets…</p> : rows.map(({ agent, usedToday, state }) => {
           const savedBudget = prefs.daily[agent.kind]
           const inputValue = drafts[agent.kind] ?? (savedBudget !== undefined ? String(savedBudget) : '')
-          const badge = levelBadge(state?.level ?? null)
+          const partial = state?.incomplete || effectiveSummary?.incomplete?.includes(agent.kind)
+          const level = partial && state && state.level !== 'over' ? 'partial' : state?.level ?? null
+          const badge = levelBadge(level)
           return (
             <div
               key={agent.kind}
@@ -133,7 +138,7 @@ export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): Re
                 <span className="ml-2.5 text-[11.5px] text-muted tabular-nums">
                   {formatTokens(usedToday)} today
                 </span>
-                {effectiveSummary?.incomplete?.includes(agent.kind) && (
+                {partial && (
                   <p data-testid={`budget-partial-${agent.kind}`} className="mt-0.5 text-[11.5px] leading-relaxed text-st-waiting">
                     Could not read all usage. The real total may be higher.
                   </p>
@@ -152,7 +157,7 @@ export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): Re
               />
               <span
                 data-testid={`budget-state-${agent.kind}`}
-                data-state={state?.level ?? 'none'}
+                data-state={level ?? 'none'}
                 className={cx(
                   'inline-flex min-w-[96px] shrink-0 items-center justify-center rounded-full border px-2 py-0.5 text-[11px] font-medium',
                   badge.className

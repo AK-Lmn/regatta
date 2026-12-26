@@ -105,3 +105,12 @@ it('reports a failed usage request without claiming a successful empty check', a
   expect(html).not.toContain('Not reported by this CLI')
   expect(html).not.toContain('No CLI records yet')
 })
+
+it('warns about a partial budget total even after the separate usage summary recovered', async () => {
+  replies['budgets:states'] = [{ agent: 'claude', budget: 1000, usedToday: 100, level: 'ok', incomplete: true }]
+  const html = await show(() => BudgetsPanel({ summary: summary() }))
+  const row = part(html, 'budget-row-claude', 'budget-row-codex')
+  expect(row).toContain('100 today')
+  expect(row).toContain('Could not read all usage')
+  expect(row).not.toContain('Within budget')
+})

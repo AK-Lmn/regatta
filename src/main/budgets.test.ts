@@ -187,6 +187,29 @@ describe('BudgetGuard', () => {
     }
   })
 
+  it('keeps a partial flag with the cached budget total until the next complete scan', async () => {
+    let clock = NOW
+    let partial = true
+    const { guard, emitted } = makeGuard({
+      now: () => clock,
+      usage: async () => emptySummary({
+        checkedAt: clock,
+        agents: [{ agent: 'claude', runs: 1, tokensToday: 100, tokensMonth: 100, daily: [], reported: true }],
+        incomplete: partial ? ['claude'] : []
+      })
+    })
+    guard.set('claude', 1000)
+    await guard.states()
+    emitted.length = 0
+    partial = false
+    clock += 10_000
+    expect((await guard.states())[0]).toMatchObject({ usedToday: 100, incomplete: true })
+    clock += 51_000
+    expect((await guard.states())[0]?.incomplete).toBeFalsy()
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]?.[0]?.incomplete).toBeFalsy()
+  })
+
   it('caches deps.usage() for 60 seconds', async () => {
     let clock = NOW
     let calls = 0

@@ -84,7 +84,7 @@ export class BudgetGuard {
   /** Scan ordering, so a slow older scan never overwrites a newer one in the cache. */
   private usageScans = 0
   private cachedUsageScan = 0
-  private lastLevels: Map<AgentKind, BudgetLevel> | null = null
+  private lastStates: Map<AgentKind, BudgetState> | null = null
   /** What each run that has not ended yet reported so far, by day. A non-Codex run moves to the ledger when it ends. */
   private readonly running = new Map<symbol, TokenMeter>()
   /** Daily usage known from scans between runs plus subsequent tracked increases. */
@@ -261,6 +261,7 @@ export class BudgetGuard {
         agent,
         budget,
         usedToday,
+        ...(summary.incomplete?.includes(agent) ? { incomplete: true } : {}),
         level: computeLevel(usedToday, budget)
       })
     }
@@ -269,31 +270,13 @@ export class BudgetGuard {
   }
 
   private checkAndEmit(states: BudgetState[], forceEmit = false): void {
-    const nextLevels = new Map<AgentKind, BudgetLevel>()
-    for (const s of states) nextLevels.set(s.agent, s.level)
-
-    let changed = forceEmit
-    if (!changed && this.lastLevels !== null) {
-      if (this.lastLevels.size !== nextLevels.size) {
-        changed = true
-      } else {
-        for (const [agent, level] of nextLevels) {
-          if (this.lastLevels.get(agent) !== level) {
-            changed = true
-            break
-          }
-        }
-      }
-    } else if (!changed && this.lastLevels === null) {
-      for (const level of nextLevels.values()) {
-        if (level !== 'ok') {
-          changed = true
-          break
-        }
-      }
-    }
-
-    this.lastLevels = nextLevels
+    const previous = this.lastStates
+    const changed = forceEmit || (previous !== null && previous.size !== states.length) || states.some((state) => {
+      if (!previous) return state.level !== 'ok' || state.incomplete
+      const old = previous.get(state.agent)
+      return old?.level !== state.level || old.incomplete !== state.incomplete
+    })
+    this.lastStates = new Map(states.map((state) => [state.agent, state]))
     if (changed) {
       this.deps.emit(states)
     }
