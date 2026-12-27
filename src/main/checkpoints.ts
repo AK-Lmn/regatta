@@ -815,12 +815,20 @@ export class Checkpoints {
   private readonly tooBig = new Map<string, number>()
   /** Folders that are normally recorded in time and whose last snapshot was not. */
   private readonly late = new Set<string>()
+  /** Steps this run dropped, with their store, until its list is saved. A save takes no other step out of a list. */
+  private readonly dropped = new Map<string, string>()
+  /** Steps that are in no list on disk, because the save after them failed. */
+  private readonly unsaved = new Set<string>()
+  /** Stores whose last roll back or redo is over, but not in the list yet. Its record goes with the save that takes it in. */
+  private readonly finishedOps = new Set<string>()
   /** The version of each list (steps.json) on disk that this run has read or written, null for none. */
   private readonly read = new Map<string, string | null>()
   /** Why a list, or the storage itself, cannot be read at the moment. */
   private readonly unread = new Map<string, string>()
   /** The stores that were in the storage at the last look. */
   private stores = new Set<string>()
+  /** Stores that a link in the storage leads to, by their real name. */
+  private readonly linked = new Set<string>()
   /** The storage was there before, so when it is missing now it is away and not new. */
   private hadStorage = false
   /** Stores with an operation record of this run. Only that of an earlier run tells of a crash. */
@@ -877,16 +885,36 @@ export class Checkpoints {
   }
 
   private shadowDirFor(base: string, root: string): string {
-    return this.storeAt(base, createHash('sha1').update(root).digest('hex').slice(0, 12))
+    return this.storeAt(join(base, createHash('sha1').update(root).digest('hex').slice(0, 12)))
   }
 
-  /** One store has one name here, also when its folder is a link. */
-  private storeAt(base: string, name: string): string {
-    const dir = join(base, name)
+  /** One store has one name here, also when its folder is a link. Only a link that leads nowhere goes by its own name. */
+  private storeAt(dir: string): string {
     try {
-      return onDisk(dir)
+      const real = onDisk(dir)
+      if (real !== dir) this.linked.add(real)
+      return real
     } catch {
       return dir
+    }
+  }
+
+  /** Makes the folder of a new store. One that a link leads to is never new: when it is missing it is away. */
+  private makeStore(shadowDir: string): void {
+    if (existsSync(shadowDir)) return
+    const broken = brokenLink(shadowDir)
+    if (broken || this.linked.has(shadowDir)) {
+      throw new CheckpointError(`Checkpoint storage ${broken ?? `${shadowDir} is not there`}. Is its disk connected?`)
+    }
+    mkdirSync(shadowDir)
+  }
+
+  /** Steps recorded while the link of their store led nowhere get the real name of the store once the link works. */
+  private settleNames(): void {
+    const names = new Map<string, string>()
+    for (const step of this.allSteps.values()) {
+      if (!names.has(step.shadowDir)) names.set(step.shadowDir, this.storeAt(step.shadowDir))
+      step.shadowDir = names.get(step.shadowDir)!
     }
   }
 
@@ -982,7 +1010,7 @@ export class Checkpoints {
   }
 
   private async initStore(ctx: Ctx): Promise<void> {
-    mkdirSync(ctx.shadowDir, { recursive: true })
+    this.makeStore(ctx.shadowDir)
     mkdirSync(join(ctx.shadowDir, 'nohooks'), { recursive: true })
     writeShared(join(ctx.shadowDir, 'empty-attributes'), '')
     if (!existsSync(join(ctx.gitDir, 'HEAD'))) {
@@ -1437,6 +1465,27 @@ export class Checkpoints {
     }
   }
 
+  /** The records in a list on disk, or in its backup when it is missing or damaged. Throws when they cannot be read now. */
+  private readList(stepsFile: string): unknown[] {
+    const items = this.readHistory(stepsFile)
+    if (Array.isArray(items)) return items
+    if (items) this.log(`Checkpoint history ${stepsFile} is unreadable (${items.message}); looking for a backup`)
+    const backup = this.readHistory(`${stepsFile}.bak`)
+    if (items) {
+      try {
+        renameSync(stepsFile, `${stepsFile}.corrupt-${Date.now()}`)
+      } catch {
+        // keep going with the backup
+      }
+    }
+    if (Array.isArray(backup)) {
+      this.log(`Recovered ${backup.length} checkpoint steps from the backup of ${stepsFile}`)
+      return backup
+    }
+    if (items && backup) this.log(`The backup of ${stepsFile} is unreadable too (${backup.message}); that history is lost`)
+    return []
+  }
+
   /** Notes why something in the storage cannot be read, and logs it once. */
   private cannotRead(path: string, err: unknown): void {
     const why = `Could not read the checkpoint ${path === this.getBaseDir() ? 'storage' : 'history in'} ${path} (${errText(err)})`
@@ -1454,7 +1503,7 @@ export class Checkpoints {
       // By the same name as in `realBase`: a store under two names would lose what was saved before at the next step.
       const base = onDisk(given)
       const folders = readdirSync(base, { withFileTypes: true }).filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-      this.stores = new Set(folders.map((entry) => this.storeAt(base, entry.name)))
+      this.stores = new Set(folders.map((entry) => this.storeAt(join(base, entry.name))))
     } catch (err) {
       // Not there: a first start, or the storage is away, which `realBase` tells apart when something needs it.
       if (errCode(err) !== 'ENOENT') this.cannotRead(given, err)
@@ -1469,31 +1518,13 @@ export class Checkpoints {
   private readStore(shadowDir: string): boolean {
     const stepsFile = join(shadowDir, 'steps.json')
     const first = !this.read.has(shadowDir)
-    let items: unknown[] | null | Error
+    let items: unknown[]
     try {
-      let mark = markOf(stepsFile)
+      const mark = markOf(stepsFile)
       if (first ? !existsSync(shadowDir) : this.read.get(shadowDir) === mark) return true
-      items = this.readHistory(stepsFile)
-      if (items instanceof Error) {
-        this.log(`Checkpoint history ${stepsFile} is unreadable (${items.message}); looking for a backup`)
-        const backup = this.readHistory(`${stepsFile}.bak`)
-        try {
-          renameSync(stepsFile, `${stepsFile}.corrupt-${Date.now()}`)
-          mark = null
-        } catch {
-          // keep going with the backup
-        }
-        items = backup
-        if (items instanceof Error) {
-          this.log(`The backup of ${stepsFile} is unreadable too (${items.message}); that history is lost`)
-          items = null
-        } else if (items) this.log(`Recovered ${items.length} checkpoint steps from the backup of ${stepsFile}`)
-      } else if (items === null) {
-        items = this.readHistory(`${stepsFile}.bak`)
-        if (items instanceof Error) items = null
-        else if (items) this.log(`${stepsFile} was missing; recovered ${items.length} steps from its backup`)
-      }
-      this.read.set(shadowDir, mark)
+      items = this.readList(stepsFile)
+      // A damaged one was moved aside.
+      this.read.set(shadowDir, existsSync(stepsFile) ? mark : null)
       this.unread.delete(shadowDir)
     } catch (err) {
       this.cannotRead(shadowDir, err)
@@ -1505,12 +1536,13 @@ export class Checkpoints {
     } catch {
       // no folder recorded
     }
-    for (const item of items ?? []) {
+    for (const item of items) {
       const checked = this.validateStep(item, shadowDir, cwdFromTxt)
       if ('reason' in checked) {
-        this.log(`Dropped an invalid checkpoint record from ${stepsFile} (${checked.reason})`)
+        this.log(`Left out an invalid checkpoint record in ${stepsFile} (${checked.reason})`)
         continue
       }
+      if (this.dropped.get(checked.step.id) === shadowDir) continue
       // What this run knows about a step is newer. Only when its store is gone from the storage, this copy takes its place.
       const known = this.allSteps.get(checked.step.id)
       if (!known) this.allSteps.set(checked.step.id, checked.step)
@@ -1520,19 +1552,29 @@ export class Checkpoints {
     return true
   }
 
-  private saveSteps(shadowDir: string): boolean {
+  /**
+   * Adds what this run knows about the steps of a store to the list on disk. Whatever else is in that list stays, also a
+   * record this run keeps under another store or cannot read: only a step it dropped is taken out.
+   */
+  private saveSteps(store: string): boolean {
+    this.settleNames()
+    const shadowDir = this.storeAt(store)
     // Never replaces a list this run has not read, whatever the reason.
     if (!this.readStore(shadowDir)) return false
-    const stepsToSave = [...this.allSteps.values()].filter((s) => s.shadowDir === shadowDir)
-    stepsToSave.sort((a, b) => b.endedAt - a.endedAt)
     const stepsFile = join(shadowDir, 'steps.json')
     const tmp = `${stepsFile}.${process.pid}.tmp`
     try {
-      // Only this folder: one that is made with all its parents would hide a storage that is away.
-      if (!existsSync(shadowDir)) mkdirSync(shadowDir)
+      this.makeStore(shadowDir)
+      const list = new Map<unknown, Partial<StoredStep> | null>()
+      for (const item of this.readList(stepsFile) as (Partial<StoredStep> | null)[]) {
+        if (!item?.id || this.dropped.get(item.id) !== shadowDir) list.set(item?.id ?? item, item)
+      }
+      for (const step of this.allSteps.values()) if (step.shadowDir === shadowDir) list.set(step.id, step)
+      const endedAt = (item: Partial<StoredStep> | null): number => Number(item?.endedAt) || 0
+      const newestFirst = [...list.values()].sort((a, b) => endedAt(b) - endedAt(a))
       const fd = openSync(tmp, 'w')
       try {
-        writeSync(fd, JSON.stringify(stepsToSave.slice(0, this.maxSteps), null, 2))
+        writeSync(fd, JSON.stringify(newestFirst, null, 2))
         fsyncSync(fd)
       } finally {
         closeSync(fd)
@@ -1551,6 +1593,11 @@ export class Checkpoints {
       const mark = markOf(tmp)
       renameSync(tmp, stepsFile)
       this.read.set(shadowDir, mark)
+      for (const [id, from] of this.dropped) if (from === shadowDir) this.dropped.delete(id)
+      if (this.finishedOps.delete(shadowDir)) this.clearJournal(shadowDir)
+      for (const step of this.allSteps.values()) {
+        if (step.shadowDir === shadowDir && this.unsaved.delete(step.id)) this.deps.emitChanged(step.sessionId)
+      }
       fsyncDir(shadowDir)
       return true
     } catch (err) {
@@ -1564,6 +1611,11 @@ export class Checkpoints {
     }
   }
 
+  private drop(step: StoredStep): void {
+    this.allSteps.delete(step.id)
+    this.dropped.set(step.id, step.shadowDir)
+  }
+
   /** Drops the oldest steps beyond the limit from memory and releases their snapshots. */
   private async trim(ctx: Ctx): Promise<void> {
     const mine = [...this.allSteps.values()].filter((s) => s.shadowDir === ctx.shadowDir)
@@ -1573,7 +1625,7 @@ export class Checkpoints {
     const broken = mine.slice(0, this.maxSteps).filter((s) => s.failed !== undefined || s.unprotected !== undefined)
     gone.push(...broken.slice(this.maxFailedRecords))
     if (gone.length === 0) return
-    for (const s of gone) this.allSteps.delete(s.id)
+    for (const s of gone) this.drop(s)
     await this.dropRefs(ctx, gone.map((s) => s.id))
   }
 
@@ -1705,7 +1757,7 @@ export class Checkpoints {
     if (open.shared) step.shared = true
     this.allSteps.set(step.id, step)
     this.pruneBroken(open.shadowDir)
-    this.saveSteps(open.shadowDir)
+    if (!this.saveSteps(open.shadowDir)) this.unsaved.add(step.id)
     this.deps.emitChanged(open.sessionId)
   }
 
@@ -1718,7 +1770,7 @@ export class Checkpoints {
       .sort((a, b) => b.endedAt - a.endedAt)
     const gone = broken.slice(this.maxFailedRecords).filter((s) => !live.has(s.id) && s.id !== unfinished)
     if (gone.length === 0) return
-    for (const s of gone) this.allSteps.delete(s.id)
+    for (const s of gone) this.drop(s)
     const sample = gone[0]!
     void this.queueFor(shadowDir)
       .enqueue(async () => {
@@ -1756,7 +1808,7 @@ export class Checkpoints {
           await this.queueFor(shadowDir).enqueue(async () => {
             const mark = join(shadowDir, UNUSED_MARK)
             if (!existsSync(shadowDir) || existsSync(mark)) {
-              mkdirSync(shadowDir, { recursive: true })
+              this.makeStore(shadowDir)
               writeFileSync(mark, 'No step was recorded here yet. Regatta removes this folder when it stays unused.\n')
             }
             if (existsSync(join(shadowDir, 'index')) || this.tooBig.has(shadowDir) || !wanted()) return
@@ -1974,8 +2026,11 @@ export class Checkpoints {
         return
       }
       if (files.length === 0) {
-        const hadRecord = this.allSteps.delete(open.id)
-        if (hadRecord) this.saveSteps(open.shadowDir)
+        const record = this.allSteps.get(open.id)
+        if (record) {
+          this.drop(record)
+          this.saveSteps(open.shadowDir)
+        }
         await this.dropRefs(ctx, [open.id])
         return
       }
@@ -2006,7 +2061,7 @@ export class Checkpoints {
       if (existed.length > 0) step.existedPaths = existed
       this.allSteps.set(step.id, step)
       await this.trim(ctx)
-      this.saveSteps(open.shadowDir)
+      if (!this.saveSteps(open.shadowDir)) this.unsaved.add(step.id)
       this.deps.emitChanged(open.sessionId)
     })
   }
@@ -2036,6 +2091,7 @@ export class Checkpoints {
       if (step.partial && step.partialDirection) item.partialDirection = step.partialDirection
       if (step.skipped?.length) item.skipped = step.skipped
       if (step.skippedChanged) item.skippedChanged = step.skippedChanged
+      if (this.unsaved.has(step.id)) item.unsaved = true
       results.push(item)
     }
     const notice = this.notices.get(sessionId)
@@ -2452,6 +2508,7 @@ export class Checkpoints {
   /** Writes the intent of a roll back or redo to disk before anything is touched. Throws on failure. */
   private writeJournal(shadowDir: string, journal: Journal): void {
     this.ownJournals.add(shadowDir)
+    this.finishedOps.delete(shadowDir)
     const file = this.journalPath(shadowDir)
     const tmp = `${file}.${process.pid}.tmp`
     const fd = openSync(tmp, 'w')
@@ -2566,7 +2623,9 @@ export class Checkpoints {
       this.removeCrashLeftovers(step, journal.paths)
       // A crash before the first recorded write leaves only a retry, not a redo.
       step.rolledBack = journal.kind === 'redo' || step.rewoundPaths.length > 0
-      if (!this.saveSteps(shadowDir)) return
+      this.finishedOps.add(shadowDir)
+      this.saveSteps(shadowDir)
+      return
     }
     this.clearJournal(shadowDir)
   }
@@ -2619,10 +2678,15 @@ export class Checkpoints {
       }
     }
 
-    // One operation record per folder: an earlier operation whose history could not be saved must be
-    // recovered (on the next start) before another step is changed.
+    // One operation record per folder: an earlier operation must be in the saved history before another step is changed.
     const earlier = this.pendingJournalStep(step.shadowDir)
-    if (earlier && earlier !== step.id) {
+    if (earlier && earlier !== step.id && !this.saveSteps(step.shadowDir)) {
+      return refuse(
+        `An earlier roll back or redo in this folder could not be saved in ${step.shadowDir} yet. Make sure that Regatta can read and write there and that the disk has room, then try again. Keep Regatta open until then.`
+      )
+    }
+    // Only now: a restart loses the steps that are not saved.
+    if (earlier && earlier !== step.id && this.pendingJournalStep(step.shadowDir)) {
       return refuse('An earlier roll back or redo in this folder is not recorded yet. Restart Regatta to recover it, then try again.')
     }
 
@@ -3056,8 +3120,8 @@ export class Checkpoints {
         delete step.partialDirection
         delete step.rewoundPaths
       }
+      this.finishedOps.add(step.shadowDir)
       const saved = this.saveSteps(step.shadowDir)
-      if (saved) this.clearJournal(step.shadowDir)
       this.deps.emitChanged(step.sessionId)
 
       const results = step.files.map((f) => outcome.get(f.path)!).filter(Boolean)
@@ -3073,7 +3137,7 @@ export class Checkpoints {
       if (texts.length > 3) texts.splice(3, texts.length, `${texts.length - 3} more like this`)
       const stays = texts.length > 0 ? `${texts.join('; ')}. Move ${heldBack.size === 1 ? [...heldBack.keys()][0] : 'them'} away` : ''
       if (stays) summary += ` (${stays}, then use Retry)`
-      if (!saved) summary += ' (the history could not be saved; Regatta will recover it on the next start)'
+      if (!saved) summary += ' (the history could not be saved; Regatta tries again after the next step)'
       const result: RollbackResult = { stepId: step.id, files: results, verified: !partialNow && saved, summary, direction: dir }
       if (onlyHeld && saved) result.heldBack = stays
       return result
