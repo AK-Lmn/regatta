@@ -27,22 +27,40 @@ interface ToolError extends Error {
   stdout?: string
 }
 
-/** Runs a search tool without a shell. Exit code 1 means "no matches", not an error. */
-function runTool(cmd: string, args: string[], root: string, env: Record<string, string>): Promise<string> {
+/**
+ * Runs a search tool without a shell and reads the matches out of what it prints. The tool is stopped as soon as there
+ * are more than `limit`: a common word in a big project prints far more than anyone gets to see. Exit code 1 means "no
+ * matches", not an error.
+ */
+function runTool(cmd: string, args: string[], root: string, env: Record<string, string>, limit: number, read: (out: string) => SearchMatch[]): Promise<SearchMatch[]> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       cmd,
       args,
       { cwd: root, env, timeout: TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024 },
       (err, stdout) => {
-        if (err) {
-          const toolErr = err as ToolError
-          if (toolErr.code === 1) return resolve(typeof toolErr.stdout === 'string' ? toolErr.stdout : '')
-          return reject(err)
-        }
-        resolve(stdout)
+        if (enough) return resolve(enough)
+        if (err && (err as ToolError).code !== 1) return reject(err)
+        resolve(read(stdout))
       }
     )
+    let enough: SearchMatch[] | null = null
+    let out = ''
+    let lines = 0
+    let lookAt = limit
+    child.stdout?.on('data', (chunk: string) => {
+      if (enough) return
+      out += chunk
+      lines += chunk.split('\n').length - 1
+      if (lines <= lookAt) return
+      // Not every line is a match, so what is there is read again each time as many lines more have come.
+      const matches = read(out)
+      if (matches.length > limit) {
+        enough = matches
+        child.kill()
+      }
+      lookAt = lines * 2
+    })
   })
 }
 
@@ -77,7 +95,11 @@ async function searchRg(rg: string, root: string, query: SearchQuery, env: Recor
   if (!query.regex) args.push('--fixed-strings')
   if (!query.caseSensitive) args.push('--ignore-case')
   args.push('--', query.text, '.')
-  const out = await runTool(rg, args, root, env)
+  const matches = await runTool(rg, args, root, env, limit, parseRgOutput)
+  return { matches: matches.slice(0, limit), truncated: matches.length > limit, engine: 'rg' }
+}
+
+function parseRgOutput(out: string): SearchMatch[] {
   const matches: SearchMatch[] = []
   for (const line of out.split('\n')) {
     if (!line.trim()) continue
@@ -97,7 +119,7 @@ async function searchRg(rg: string, root: string, query: SearchQuery, env: Recor
     const column = (found >= 0 ? found : Number(sub?.start ?? 0)) + 1
     matches.push({ path: posix(data.path?.text ?? ''), line: Number(data.line_number ?? 0), column, text })
   }
-  return { matches: matches.slice(0, limit), truncated: matches.length > limit, engine: 'rg' }
+  return matches
 }
 
 async function searchGitGrep(root: string, query: SearchQuery, env: Record<string, string>): Promise<SearchResult> {
@@ -107,8 +129,7 @@ async function searchGitGrep(root: string, query: SearchQuery, env: Record<strin
   args.push(query.regex ? '-P' : '-F')
   if (!query.caseSensitive) args.push('-i')
   args.push('-e', query.text, '--', ':(exclude,glob)**/node_modules/**')
-  const out = await runTool('git', args, root, withoutRepoRouting(env))
-  const matches = parseGitGrepOutput(out)
+  const matches = await runTool('git', args, root, withoutRepoRouting(env), limit, parseGitGrepOutput)
   return { matches: matches.slice(0, limit), truncated: matches.length > limit, engine: 'git-grep' }
 }
 
