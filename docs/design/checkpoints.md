@@ -33,7 +33,9 @@ front and ends. A copy with app data of its own (`REGATTA_USER_DATA`) runs besid
 agents of both see the same project folder. If they work in it at the same time, a step of one copy can take in what the
 agent of the other did, and its roll back undoes that too. So give them different folders or lanes.
 
-An older version does not know this rule and can still write the same store, so no file of the store that a call needs for itself has a fixed name: the copy of the index, the ignore rules of one
+Where the lock cannot be made (a full disk, a read-only app data folder), Regatta opens without it and cannot tell whether
+another copy is open. An older version does not know the rule at all. Both can still write the same store, so no file of the
+store that a call needs for itself has a fixed name: the copy of the index, the ignore rules of one
 snapshot and the files of a roll back are called `<what>.<pid>-<random>.tmp`, and a snapshot removes those whose process no
 longer runs. Files that two copies read (`info/attributes`, `info/exclude`, the history) are replaced as a whole and only when
 they change. `git gc` keeps what is younger than an hour, since a snapshot has no ref until it is finished. The index has
