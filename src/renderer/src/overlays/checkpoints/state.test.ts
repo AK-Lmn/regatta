@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { CheckpointStep, RollbackResult } from '@shared/checkpoints'
-import { fileLabel, leftOutNote, viewResult, viewStep } from './state'
+import type { CheckpointStep, RollbackFile, RollbackResult } from '@shared/checkpoints'
+import { fileLabel, leftOutNote, planText, stepTime, viewResult, viewStep } from './state'
 
 function step(extra: Partial<CheckpointStep> = {}): CheckpointStep {
   return { id: 's', sessionId: 'x', agent: 'fake', label: 'l', startedAt: 1, endedAt: 2, start: 'a', end: 'b', files: [], rolledBack: false, ...extra }
@@ -55,6 +55,15 @@ describe('viewStep', () => {
     expect(v.partialNote).toMatch(/Redo is only partly done/)
   })
 
+  it('offers the rest of a step again that a later step had changed too', () => {
+    const v = viewStep(step({ rolledBack: true, waiting: 1 }))
+    expect(v).toMatchObject({ canRetry: true, retryDirection: 'rollback', canRedo: true, canRollback: false })
+    expect(v.partialNote).toBe('Partly rolled back: a later step changed one of the files too. Roll that step back first, then Retry.')
+    expect(viewStep(step({ rolledBack: true, waiting: 3 })).partialNote).toContain('3 of the files')
+    // An unfinished redo or roll back goes first.
+    expect(viewStep(step({ rolledBack: true, waiting: 1, partial: true, partialDirection: 'redo' })).retryDirection).toBe('redo')
+  })
+
   it('offers nothing for shared, unprotected and failed steps, and says why', () => {
     const shared = viewStep(step({ shared: true, blockedReason: 'Another agent was here.' }))
     expect(shared).toMatchObject({ canRollback: false, canRedo: false, canRetry: false })
@@ -93,5 +102,38 @@ describe('viewResult and fileLabel', () => {
     }
     expect(viewResult(r)).toMatchObject({ canRedo: true, retry: true, retryDirection: 'rollback' })
     expect(viewResult({ ...r, direction: 'redo' })).toMatchObject({ canRedo: false, retry: true, retryDirection: 'redo' })
+  })
+})
+
+describe('stepTime', () => {
+  const at = (year: number, month: number, day: number, hour = 14): number => new Date(year, month - 1, day, hour, 32).getTime()
+  const time = new Date(at(2026, 1, 2)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+
+  it('says the time today, and the day of anything older', () => {
+    const now = at(2026, 1, 2, 23)
+    expect(stepTime(at(2026, 1, 2), now)).toBe(time)
+    expect(stepTime(at(2026, 1, 1), now)).toBe(`Yesterday, ${time}`)
+    const older = stepTime(at(2025, 12, 30), now)
+    expect(older).toContain('30')
+    expect(older).toContain('2025')
+    expect(stepTime(at(2026, 1, 2), at(2026, 1, 9))).not.toContain('2026')
+  })
+
+  it('knows the day before one that is an hour shorter or longer', () => {
+    for (let day = 1; day <= 28; day++) for (const month of [3, 10, 11]) expect(stepTime(at(2026, month, day), at(2026, month, day + 1, 0))).toContain('Yesterday')
+  })
+})
+
+describe('planText', () => {
+  const plan = (...actions: RollbackFile['action'][]): RollbackFile[] => actions.map((action, i) => ({ path: `f${i}`, added: 0, removed: 0, action, note: '' }))
+
+  it('says how many files change and how many stay, and which it is that change', () => {
+    expect(planText(plan('rewound'))).toEqual({ text: 'Roll back this step? 1 file goes back to how it was before it.', changes: ['f0'] })
+    expect(planText(plan('rewound', 'kept', 'rewound'))).toEqual({
+      text: 'Roll back this step? 2 files go back to how they were before it. 1 file stays as it is.',
+      changes: ['f0', 'f2']
+    })
+    expect(planText(plan('kept', 'kept'))).toEqual({ text: 'All 2 files stay as they are.', changes: [] })
+    expect(planText(plan('kept')).text).toBe('The file stays as it is.')
   })
 })

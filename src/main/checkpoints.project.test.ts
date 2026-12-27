@@ -1,0 +1,329 @@
+// The steps of a whole project: of closed panes, from before a restart, and in which order they may come off.
+
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, describe, expect, it, vi } from 'vitest'
+import type { CheckpointStep, RollbackResult } from '../shared/checkpoints'
+import { Checkpoints } from './checkpoints'
+
+vi.setConfig({ testTimeout: 60_000 })
+
+const cleanup: string[] = []
+afterAll(() => cleanup.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+function temp(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-project-')))
+  cleanup.push(dir)
+  return dir
+}
+
+/** Files of a folder by name, null for one that goes. */
+type Files = Record<string, string | null>
+const put = (cwd: string, files: Files): void => {
+  for (const [name, text] of Object.entries(files)) {
+    if (text === null) rmSync(join(cwd, name))
+    else {
+      mkdirSync(join(cwd, name, '..'), { recursive: true })
+      writeFileSync(join(cwd, name), text)
+    }
+  }
+}
+const read = (cwd: string, name: string): string | null => (existsSync(join(cwd, name)) ? readFileSync(join(cwd, name), 'utf8') : null)
+
+/** Regatta as after a start. `turn` is one step of an agent in a pane of its own, so none of them is the same session. */
+function start(base: string) {
+  const c = new Checkpoints({ baseDir: () => base, emitChanged: () => undefined, log: () => undefined, retryDelayMs: 1 })
+  const turn = async (cwd: string, label: string, files: Files): Promise<string> => {
+    const pane = `pane-${label}`
+    await c.stepStart(pane, 'fake', cwd, label)
+    put(cwd, files)
+    await c.stepEnd(pane)
+    return c.list(pane).find((s) => s.label === label)!.id
+  }
+  return { c, turn }
+}
+
+function setup(files: Files) {
+  const cwd = temp()
+  const base = temp()
+  put(cwd, files)
+  return { cwd, base, ...start(base) }
+}
+
+const labels = (steps: CheckpointStep[]): string[] => steps.map((s) => s.label)
+/** What a result says about each file, with the step that was named. */
+const said = (result: RollbackResult): Record<string, string> =>
+  Object.fromEntries(result.files.map((f) => [f.path, f.later ? `${f.note}: ${f.later.label}` : f.action === 'kept' ? f.note : f.action]))
+const LATER = 'a later step changed it'
+const key = (path: string): string => createHash('sha1').update(path).digest('hex').slice(0, 12)
+
+describe('the steps of a project', () => {
+  it('are those of every pane, also after a restart, newest first and of this folder only', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    await turn(cwd, 'one', { page: '2' })
+    await turn(cwd, 'two', { page: '3' })
+    const other = temp()
+    await turn(other, 'elsewhere', { page: '1' })
+    const { c } = start(base)
+    expect(c.list('a new pane')).toEqual([])
+    const steps = c.project(cwd)
+    expect(labels(steps)).toEqual(['two', 'one'])
+    expect(steps[1]).toMatchObject({ agent: 'fake', sessionId: 'pane-one', files: [{ path: 'page', added: 1, removed: 1 }], endedAt: expect.any(Number) })
+    expect(labels(c.project(other))).toEqual(['elsewhere'])
+    expect(c.project(temp())).toEqual([])
+  })
+
+  it('come from every store and name of the folder, each once', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    await turn(cwd, 'one', { page: '2' })
+    // Another store of the same folder, as an older version made one for another spelling, and a copy of the first.
+    renameSync(join(base, key(cwd)), join(base, key('older')))
+    const { c, turn: next } = start(base)
+    await next(cwd, 'two', { page: '3' })
+    cpSync(join(base, key('older')), join(base, key('copy')), { recursive: true })
+    const link = join(temp(), 'link')
+    symlinkSync(cwd, link)
+    expect(readdirSync(base)).toHaveLength(3)
+    expect(labels(start(base).c.project(link))).toEqual(['two', 'one'])
+    expect(labels(c.project(cwd))).toEqual(['two', 'one'])
+  })
+
+  it('include what was saved with other capitals', async () => {
+    const parent = temp()
+    mkdirSync(join(parent, 'Work'))
+    if (!existsSync(join(parent, 'work'))) return
+    const { base, turn } = setup({})
+    await turn(join(parent, 'Work'), 'one', { page: '1' })
+    const store = join(base, key(join(parent, 'Work')))
+    for (const name of ['steps.json', 'cwd.txt']) writeFileSync(join(store, name), readFileSync(join(store, name), 'utf8').replaceAll('/Work', '/work'))
+    expect(labels(start(base).c.project(join(parent, 'Work')))).toEqual(['one'])
+  })
+})
+
+describe('an earlier step after a restart', () => {
+  it('rolls back and is redone after one more restart', async () => {
+    const { cwd, base, turn } = setup({ page: '1', old: 'x' })
+    const id = await turn(cwd, 'one', { page: '2', made: 'y', old: null })
+    expect((await start(base).c.rollback(id)).summary).toContain('Rewound 3 of 3 files')
+    expect([read(cwd, 'page'), read(cwd, 'made'), read(cwd, 'old')]).toEqual(['1', null, 'x'])
+    const { c } = start(base)
+    expect(c.project(cwd)[0]).toMatchObject({ rolledBack: true })
+    expect((await c.redo(id)).summary).toContain('Restored 3 of 3 files')
+    expect([read(cwd, 'page'), read(cwd, 'made'), read(cwd, 'old')]).toEqual(['2', 'y', null])
+  })
+
+  it('works on a list that has none of the newer fields, and leaves nothing an older version stumbles over', async () => {
+    const { cwd, base, turn } = setup({ page: '1', notes: '1' })
+    const one = await turn(cwd, 'one', { page: '2', notes: '2' })
+    await turn(cwd, 'two', { page: '3' })
+    await start(base).c.rollback(one)
+    const file = join(base, key(cwd), 'steps.json')
+    const list = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>[]
+    expect(list[1]).toMatchObject({ rolledBack: true, rewoundPaths: ['notes'], laterPaths: ['page'], rolledBackAt: expect.any(Number) })
+    for (const step of list) for (const name of ['laterPaths', 'rolledBackAt']) delete step[name]
+    writeFileSync(file, JSON.stringify(list))
+    const { c } = start(base)
+    expect((await c.redo(one)).verified).toBe(true)
+    expect([read(cwd, 'page'), read(cwd, 'notes')]).toEqual(['3', '2'])
+  })
+})
+
+describe('steps come off in order', () => {
+  it('a file that a later step changed stays and that step is named, the others go back', async () => {
+    const { cwd, base, turn } = setup({ page: '1', style: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2' })
+    const two = await turn(cwd, 'two', { page: '3' })
+    const { c } = start(base)
+    expect(said(await c.rollback(one))).toEqual({ page: `${LATER}: two`, style: 'rewound' })
+    expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['3', '1'])
+    expect(c.project(cwd)[1]).toMatchObject({ rolledBack: true, waiting: 1 })
+    // Once the later step is rolled back, the rest can follow, also after a restart.
+    await c.rollback(two)
+    const { c: again } = start(base)
+    expect(said(await again.preview(one))).toEqual({ page: 'rewound', style: 'rolled back already' })
+    expect((await again.rollback(one)).verified).toBe(true)
+    expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['1', '1'])
+    expect(again.project(cwd)[1]!.waiting).toBeUndefined()
+    // And back again, the older one first.
+    expect((await again.redo(two)).refused).toContain('"one" came before this step, changed page too and is rolled back. Redo that step first.')
+    expect(again.project(cwd)[0]!.rolledBack).toBe(true)
+    await again.redo(one)
+    await again.redo(two)
+    expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['3', '2'])
+  })
+
+  it.each([
+    ['a file', { page: '1' }, { page: '2' }, { page: '3' }],
+    ['a file it made', {}, { page: '2' }, { page: null }],
+    ['a file it deleted', { page: '1' }, { page: null }, { page: '3' }]
+  ])('the work of a later step stays when it happens to look like that of this step: %s', async (_, before, after, between) => {
+    const { cwd, base, turn } = setup({ other: '1', ...before })
+    const one = await turn(cwd, 'one', after)
+    await turn(cwd, 'two', between)
+    const three = await turn(cwd, 'three', after)
+    const { c } = start(base)
+    const now = read(cwd, 'page')
+    expect(said(await c.preview(one))).toEqual({ page: `${LATER}: three` })
+    expect(said(await c.rollback(one))).toEqual({ page: `${LATER}: three` })
+    expect(read(cwd, 'page')).toBe(now)
+    expect((await c.rollback(three)).verified).toBe(true)
+    expect(read(cwd, 'page')).toBe(Object.values(between)[0])
+  })
+
+  it('a change of a later step that the user took back by hand is in nobody\'s way', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    await turn(cwd, 'two', { page: '3' })
+    put(cwd, { page: '2' })
+    expect(said(await start(base).c.rollback(one))).toEqual({ page: 'rewound' })
+    expect(read(cwd, 'page')).toBe('1')
+  })
+
+  it('an edit of the user stays and is not blamed on a step', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    await turn(cwd, 'two', { page: '3' })
+    put(cwd, { page: 'mine' })
+    expect(said(await start(base).c.rollback(one))).toEqual({ page: 'you edited it since' })
+    expect(read(cwd, 'page')).toBe('mine')
+  })
+
+  it('counts the steps of other stores and of folders inside and around this one', async () => {
+    const { cwd, base, turn } = setup({ 'app/page': '1', 'app/style': '1' })
+    const inner = await turn(join(cwd, 'app'), 'inner', { page: '2', style: '2' })
+    await turn(cwd, 'around', { 'app/page': '3' })
+    await turn(cwd, 'around again', { 'app/page': '2' })
+    const { c } = start(base)
+    expect(said(await c.rollback(inner))).toEqual({ page: `${LATER}: around again`, style: 'rewound' })
+    const outer = await turn(cwd, 'outer', { 'app/style': '5' })
+    await turn(join(cwd, 'app'), 'inside', { style: '6' })
+    expect(said(await start(base).c.preview(outer))).toEqual({ 'app/style': `${LATER}: inside` })
+  })
+
+  it('keeps the files of other steps when what they left cannot be read', async () => {
+    const { cwd, base, turn } = setup({ page: '1', style: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2' })
+    renameSync(join(base, key(cwd)), join(base, key('older')))
+    const { turn: next } = start(base)
+    await next(cwd, 'two', { page: '3' })
+    await next(cwd, 'three', { page: '2' })
+    rmSync(join(base, key(cwd), 'git'), { recursive: true })
+    expect(said(await start(base).c.preview(one))).toEqual({ page: `${LATER}: three`, style: 'rewound' })
+  })
+})
+
+describe('a redo', () => {
+  it('leaves what a step made that began after the roll back, and stays on offer', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    await start(base).c.rollback(one)
+    const { c, turn: next } = start(base)
+    await next(cwd, 'two', { page: '3' })
+    const three = await next(cwd, 'three', { page: '1' })
+    expect(said(await c.redo(one))).toEqual({ page: `${LATER}: three` })
+    expect(read(cwd, 'page')).toBe('1')
+    expect(c.project(cwd)[2]).toMatchObject({ rolledBack: true })
+    await c.rollback(three)
+    await c.rollback(c.project(cwd)[1]!.id)
+    expect((await c.redo(one)).verified).toBe(true)
+    expect(read(cwd, 'page')).toBe('2')
+  })
+
+  it('is not held up by a step from before the roll back', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    await turn(cwd, 'two', { page: '1' })
+    put(cwd, { page: '2' })
+    const { c } = start(base)
+    await c.rollback(one)
+    expect((await c.redo(one)).verified).toBe(true)
+    expect(read(cwd, 'page')).toBe('2')
+  })
+
+  it('is over when the user has put everything back by hand', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    const { c } = start(base)
+    await c.rollback(one)
+    put(cwd, { page: '2' })
+    await c.redo(one)
+    expect(c.project(cwd)[0]!.rolledBack).toBe(false)
+  })
+})
+
+describe('the preview', () => {
+  /** Everything a roll back could change: the project, the saved list and the snapshots. */
+  const state = (cwd: string, base: string): unknown => [
+    readdirSync(cwd).sort().map((name) => [name, read(cwd, name)]),
+    readdirSync(join(base, key(cwd))).sort(),
+    readFileSync(join(base, key(cwd), 'steps.json'), 'utf8'),
+    execFileSync('git', ['for-each-ref'], { env: { ...process.env, GIT_DIR: join(base, key(cwd), 'git') }, encoding: 'utf8' })
+  ]
+
+  it('changes nothing and says what the roll back then does', async () => {
+    const { cwd, base, turn } = setup({ page: '1', style: '1', gone: '1', mine: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2', gone: null, made: '2', mine: '2' })
+    await turn(cwd, 'two', { page: '3' })
+    put(cwd, { mine: 'edited' })
+    const { c } = start(base)
+    const before = state(cwd, base)
+    const plan = await c.preview(one)
+    expect(state(cwd, base)).toEqual(before)
+    expect(plan.files.map((f) => [f.path, f.action, f.note])).toEqual([
+      ['gone', 'rewound', 'goes back'],
+      ['made', 'rewound', 'will be deleted'],
+      ['mine', 'kept', 'you edited it since'],
+      ['page', 'kept', LATER],
+      ['style', 'rewound', 'goes back']
+    ])
+    const done = await c.rollback(one, false, false, ['gone', 'made', 'style'])
+    expect(done.files.map((f) => f.action)).toEqual(plan.files.map((f) => f.action))
+  })
+
+  it('binds the roll back: a file it did not name does not change, and then nothing does', async () => {
+    const { cwd, base, turn } = setup({ page: '1', style: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2' })
+    put(cwd, { page: 'mine' })
+    const { c } = start(base)
+    const plan = await c.preview(one)
+    const agreed = plan.files.filter((f) => f.action === 'rewound').map((f) => f.path)
+    expect(agreed).toEqual(['style'])
+    put(cwd, { page: '2' })
+    expect((await c.rollback(one, false, false, agreed)).refused).toContain('not as they were when you looked')
+    expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['2', '2'])
+    expect(c.project(cwd)[0]!.rolledBack).toBe(false)
+  })
+
+  it('says at once that an agent is still working in the folder', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    const { c } = start(base)
+    await c.stepStart('busy', 'fake', cwd, 'two')
+    expect((await c.preview(one)).refused).toContain('An agent is still working in this folder')
+    await c.stepEnd('busy')
+    expect((await c.preview(one)).refused).toBeUndefined()
+  })
+})
+
+it('a crash in the middle of rolling back an earlier step leaves it to be finished or redone, the later step untouched', async () => {
+  const { cwd, base, turn } = setup({ page: '1', style: '1', text: '1' })
+  const one = await turn(cwd, 'one', { page: '2', style: '2', text: '2' })
+  await turn(cwd, 'two', { page: '3' })
+  // The list cannot be saved, so the record of the operation stays, as after a crash. One file had not been written yet.
+  const blocked = join(base, key(cwd), `steps.json.${process.pid}.tmp`)
+  const { c } = start(base)
+  c.project(cwd)
+  mkdirSync(blocked)
+  await c.rollback(one)
+  rmSync(blocked, { recursive: true })
+  put(cwd, { text: '2' })
+  const { c: again } = start(base)
+  expect(again.project(cwd)[1]).toMatchObject({ rolledBack: true, partial: true, partialDirection: 'rollback' })
+  await again.rollback(one)
+  expect([read(cwd, 'page'), read(cwd, 'style'), read(cwd, 'text')]).toEqual(['3', '1', '1'])
+  expect(again.project(cwd)[1]).toMatchObject({ rolledBack: true, waiting: 1 })
+  expect((await again.redo(one)).verified).toBe(true)
+  expect([read(cwd, 'page'), read(cwd, 'style'), read(cwd, 'text')]).toEqual(['3', '2', '2'])
+})

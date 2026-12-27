@@ -51,6 +51,16 @@ export function viewStep(step: CheckpointStep): StepView {
       partialNote: 'Nothing was rolled back yet: some files could not be changed. Retry to try again.'
     }
   }
+  if (step.rolledBack && step.partial !== true && step.waiting) {
+    return {
+      blocked: null,
+      canRollback: false,
+      canRetry: true,
+      retryDirection: 'rollback',
+      canRedo: true,
+      partialNote: `Partly rolled back: a later step changed ${step.waiting === 1 ? 'one of the files' : `${step.waiting} of the files`} too. Roll that step back first, then Retry.`
+    }
+  }
   const partial = step.rolledBack && step.partial === true
   const direction = step.partialDirection ?? 'rollback'
   if (partial && direction === 'redo') {
@@ -74,11 +84,35 @@ export function viewStep(step: CheckpointStep): StepView {
   }
 }
 
+/** "14:32" today, "Yesterday, 14:32", then "Mon, Dec 21, 14:32" as this computer writes dates. */
+export function stepTime(ms: number, now: number): string {
+  const at = new Date(ms)
+  const time = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const day = new Date(now)
+  if (at.toDateString() === day.toDateString()) return time
+  const thisYear = at.getFullYear() === day.getFullYear()
+  day.setDate(day.getDate() - 1)
+  if (at.toDateString() === day.toDateString()) return `Yesterday, ${time}`
+  const date = at.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', ...(thisYear ? {} : { year: 'numeric' }) })
+  return `${date}, ${time}`
+}
+
+/** What the confirmation says about the plan the engine made: how many files change and how many stay. */
+export function planText(files: RollbackFile[]): { text: string; changes: string[] } {
+  const changes = files.filter((f) => f.action !== 'kept').map((f) => f.path)
+  const stay = files.length - changes.length
+  if (changes.length === 0) return { text: stay === 1 ? 'The file stays as it is.' : `All ${stay} files stay as they are.`, changes }
+  const go = changes.length === 1 ? '1 file goes back to how it was before it.' : `${changes.length} files go back to how they were before it.`
+  const rest = stay === 0 ? '' : stay === 1 ? ' 1 file stays as it is.' : ` ${stay} files stay as they are.`
+  return { text: `Roll back this step? ${go}${rest}`, changes }
+}
+
 /** The badge text for a file in a result: the engine's own note, never a guess. */
 export function fileLabel(file: RollbackFile): string {
   if (file.action === 'rewound') return 'rewound'
   if (file.action === 'restored') return 'restored'
   if (file.error) return file.note || 'could not be written'
+  if (file.note === 'rolled back already') return file.note
   return `kept: ${file.note || 'you edited it since'}`
 }
 

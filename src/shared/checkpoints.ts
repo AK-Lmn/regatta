@@ -43,6 +43,8 @@ export interface CheckpointStep {
   partial?: boolean
   /** Which operation a partial step was left in the middle of: Retry continues this one. */
   partialDirection?: 'rollback' | 'redo'
+  /** Rolled back except for this many files, which a later step had changed too. They can follow once that step is rolled back. */
+  waiting?: number
   /** Files and folders left out of the snapshots on purpose (too big, or a build folder). */
   skipped?: SkippedItem[]
   /** How many left out files changed during the step. `skipped` names only the first hundred. */
@@ -75,6 +77,8 @@ export interface RollbackFile extends StepFile {
   note: string
   /** The file could not be written (a disk or git failure), as opposed to being kept because the user edited it. */
   error?: boolean
+  /** Kept because it is as this later step left it. */
+  later?: { label: string; endedAt: number }
   /** Kept because it changed after its part was rolled back. Nothing waits for it. */
   since?: boolean
   /** What was on disk when Spot fix Undo first kept it, to see at a later try whether the user did something about it. */

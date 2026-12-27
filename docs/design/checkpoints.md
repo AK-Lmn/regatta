@@ -140,6 +140,33 @@ the roll backs left there: the `start` of this step, or that of an older step wh
 A restore writes a copy beside the file (`.regatta-<12 hex>.tmp`) and then puts it in place. After a crash the next start
 removes such copies from the folders of the unfinished operation, before anything takes them for a file of the user.
 
+**Steps come off a file in order.** Any step that is kept can be rolled back, also one of last week with others after it. For
+each file, Regatta looks which steps changed it later. If what is on disk is what such a step left, and that step is not
+rolled back, the file stays and the result names the step. The other files go back.
+
+- This holds as well when the later step left the same content as this one: a file that a second agent wrote again is the
+  work of that agent, although it looks like the version of the first.
+- A later change that the user took back by hand is not on disk any more, so it holds nothing up. What the user changed is
+  kept as before, and called that.
+- "Later" goes by the time the steps began. Steps of other stores of the folder count, and those of folders inside and
+  around it. What they left is asked from git as one list of names per store, by blob id, without reading a file. If a store
+  cannot answer, the files its later steps changed stay.
+- The step remembers which files it waits for (`laterPaths`). When the later step is rolled back, Retry gives back the rest.
+- Redo goes the other way. If an older step that changed the same file is rolled back too, the redo is refused and names it:
+  that one first. What a step made that began after the roll back stays. A redo that could put nothing back leaves the step
+  rolled back, so that it can be tried again.
+
+Why not refuse a step in the middle altogether: often the later steps have nothing to do with it, and the user would have to
+undo a good day of work to get rid of one bad step. Why not write over the later version after a question: Redo of the older
+step could not bring the later one back, only the hidden safety copy has it.
+
+**The preview** is the roll back itself, stopped before the safety copy: the same lookups and checks, so it cannot say
+something else than what then happens. It writes nothing. The roll back gets the list of files the user agreed to. If another
+one would change by then, all of it is refused.
+
+`rolledBackAt` and `laterPaths` are new in `steps.json`. A list without them works as before, and an older Regatta leaves
+them out: there the step counts as rolled back, with Redo.
+
 Before writing, take `pre = snapshot("before roll back")` so nothing is ever lost. After writing,
 read every rewound file back and compare bytes; any mismatch is reported. The result lists each file
 with its action and line counts. **Redo** applies the same rule in reverse (content at `start` goes
@@ -147,15 +174,21 @@ back to `end`) for the files that were rewound.
 
 ## IPC
 
-`checkpoints:list (sessionId) -> Step[]`, `checkpoints:rollback (stepId) -> RollbackResult`,
+`checkpoints:list (sessionId) -> Step[]`, `checkpoints:project (cwd) -> Step[]`, `checkpoints:preview (stepId) -> RollbackResult`,
+`checkpoints:rollback (stepId, deleteAll, agreed) -> RollbackResult`,
 `checkpoints:redo (stepId) -> RollbackResult`, event `checkpoints:changed { sessionId }`.
 
 ## UI
 
 Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time, files and +/- totals).
+"Whole project" shows every step that is kept for the folder of the pane: of the other panes, of closed ones and from before a
+restart, in one list, since the order matters for a roll back. Each says which agent it was, and its files open on request. A
+pane without steps of its own opens on that list. Quick actions (Cmd+K) has it too, for the project folder, without a pane.
+Only what is in `steps.json` is read for it. A lane or another folder has its own list.
+
 A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than 50 MB) and 2 more.
 A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the waiting colour
-otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation listing what will be rewound and
-what will be kept. When it would delete nearly every file, the panel says how many and has a "Delete 120 files" button
+otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation with the preview: what goes
+back, what will be deleted and what stays, with the reason and the later step it belongs to. When it would delete nearly every file, the panel says how many and has a "Delete 120 files" button
 for it. The result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or "kept: you edited it since"
 badge, a note that HEAD, the index and branches were not touched, and a Redo button.

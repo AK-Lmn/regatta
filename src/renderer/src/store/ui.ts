@@ -23,9 +23,9 @@ interface UiState {
   sidePanel: SidePanel | null
   overlay: Overlay
   density: Density
-  /** Session whose checkpoints are shown. */
+  /** Session whose checkpoints are shown. Without one, those of the project folder. */
   checkpointsFor: string | null
-  openCheckpoints: (sessionId: string) => void
+  openCheckpoints: (sessionId: string | null) => void
   setMode: (mode: Mode) => void
   setLayout: (id: LayoutId, pinned?: boolean) => void
   toggleMaximize: (id: string) => void
