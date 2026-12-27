@@ -173,6 +173,12 @@ else app.whenReady().then(async () => {
   handle('prefs:get', () => settings.prefs())
   let started = (): void => undefined
   answer(new Promise((resolve) => (started = resolve)), ['prefs:get'])
+
+  // The window's loaders are chosen when its page first commits, so the video address must already be there.
+  const videoResources = app.isPackaged ? join(process.resourcesPath, 'video') : join(app.getAppPath(), 'resources', 'video')
+  let videoFolderOf: (id: string) => string | null = () => null
+  handleVideoProtocol((id) => videoFolderOf(id), videoResources)
+
   buildMenu((command) => send('app:command', { command }))
   createWindow()
 
@@ -539,7 +545,6 @@ else app.whenReady().then(async () => {
     shell.showItemInFolder(path)
   })
   handle('about:licenses', () => licenseNotices(app.getAppPath()))
-  const videoResources = app.isPackaged ? join(process.resourcesPath, 'video') : join(app.getAppPath(), 'resources', 'video')
   const video = new VideoEngine({
     dataDir: app.getPath('userData'),
     resourcesDir: videoResources,
@@ -581,7 +586,7 @@ else app.whenReady().then(async () => {
     emit: (v) => send('video:changed', v),
     emitRemoved: (id) => send('video:removed', { id })
   })
-  handleVideoProtocol((id) => video.folderOf(id), videoResources)
+  videoFolderOf = (id) => video.folderOf(id)
   handle('video:list', () => video.list())
   handle('video:create', (opts) => video.create(opts))
   handle('video:remove', (id) => video.remove(id))
