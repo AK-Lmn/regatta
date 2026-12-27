@@ -219,6 +219,10 @@ if (parsed.headless) {
       out('\r\n\x1b[31mSomething went wrong.\x1b[0m\r\n')
       process.exit(3)
     }
+    if (text === 'limit') {
+      out("\r\nYou've hit your usage limit. It resets 11:58pm\r\n\r\n> ")
+      return
+    }
     if (busy) return
     if (awaitingAnswer) {
       awaitingAnswer = false
