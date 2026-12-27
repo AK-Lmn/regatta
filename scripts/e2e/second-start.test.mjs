@@ -106,6 +106,8 @@ export default async function secondStart() {
         await turn(t, 'one.txt')
         await turn(other, 'two.txt')
         await turn(t, 'three.txt')
+        // The pane is ready a moment before its step is saved.
+        for (let i = 0; i < 80 && steps(t).length + steps(other).length < 3; i++) await t.win.waitForTimeout(250)
         t.check('each copy has only its own checkpoints, also when both work on one project', steps(t).join(' ') === 'three.txt one.txt' && steps(other).join() === 'two.txt', `${steps(t).join(' ')} | ${steps(other).join(' ')}`)
       } finally {
         for (const r of await other.close()) if (!r.ok) t.check(r.label, false)
@@ -120,9 +122,7 @@ export default async function secondStart() {
         new BrowserWindow({ show: false })
         main.destroy()
       })
-      const opened = t.app.waitForEvent('window', { timeout: 20000 })
-      await start({ REGATTA_CWD: '' })
-      const win = await opened
+      const [win] = await Promise.all([t.app.waitForEvent('window', { timeout: 20000 }), start({ REGATTA_CWD: '' })])
       await win.waitForSelector('[data-testid=new-pane-button]', { timeout: 20000 })
       t.check('a window that was closed is opened again', win.url() === page)
     })
