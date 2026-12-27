@@ -26,6 +26,8 @@ See something wrong in the running app? Point at it, say the fix, and look at be
    and a file that changed places have to stay (see checkpoints.md), older rounds are undone as well, as long as they do
    not touch that place. The card stays in review with the reason. When the user has moved away what the card names, Undo
    again finishes that round. It does not touch the older rounds that are undone already, or what they put back.
+   A file the user edited before Undo also holds back the older rounds that changed it. Once the user has changed or moved
+   that file again, the next Undo goes on, and an older round still keeps it unless it is as that round left it.
 Spot fix works in the project folder because the preview shows the app running from it; the
 checkpoint is what makes it reversible.
 

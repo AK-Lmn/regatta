@@ -7,7 +7,7 @@
 // leave the folder locked in Checkpoints.
 
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { leftOutFiles } from '../shared/checkpoints'
 import type { CheckpointStep, LeftOutFiles, RollbackResult, StepFile } from '../shared/checkpoints'
@@ -665,7 +665,8 @@ export class SpotFixEngine {
    * A launched round that never got through checkpoints.end (a crash or a failed end) has unknown files,
    * so the walk stops there and older rounds are left as they are instead of being rewound underneath it.
    * A file a newer round kept (the user edited it since) is pinned: the walk also stops before the first
-   * older round that touches a pinned file.
+   * older round that touches a pinned file. It goes on once the user has changed or moved that file again; an
+   * older round keeps every file that is not as that round left it.
    */
   async undo(id: string): Promise<SpotFix> {
     this.ensureLoaded()
@@ -683,8 +684,15 @@ export class SpotFixEngine {
     // A retry rebuilds the list: an old refused entry or a duplicated attempt never carries over.
     const results: RollbackResult[] = []
     const pinned = new Map<string, string>()
-    const pin = (res: RollbackResult): void => {
-      for (const f of res.files) if (f.action === 'kept') pinned.set(f.path, f.note)
+    // A kept file holds back the older rounds that changed it too, until the user has done something about it. One that
+    // changed after its part was done holds nothing back: the roll back of an older round keeps it by itself.
+    const pin = (res: RollbackResult, earlier: boolean): void => {
+      for (const f of res.files) {
+        if (f.action !== 'kept' || f.since) continue
+        const now = stateAt(join(fix.cwd, f.path))
+        if (!earlier) f.state = now
+        if (!earlier || now === (f.state ?? now)) pinned.set(f.path, f.note)
+      }
     }
     /** What stays although Undo went on. */
     const notes: string[] = []
@@ -706,8 +714,8 @@ export class SpotFixEngine {
       }
       const prior = round.stepId ? done.get(round.stepId) : undefined
       if (prior && !prior.refused && prior.verified) {
-        // Already rolled back by an earlier attempt; its kept files still pin older rounds.
-        pin(prior)
+        // Already rolled back by an earlier attempt; what it kept still pins older rounds while it is there unchanged.
+        pin(prior, true)
         results.push(prior)
         continue
       }
@@ -744,7 +752,7 @@ export class SpotFixEngine {
         clean = false
         break
       }
-      pin(res)
+      pin(res, false)
     }
 
     fix.undo = results
@@ -870,6 +878,16 @@ export class SpotFixEngine {
   /** Folders this engine holds right now. A Spot fix works in the project folder, so none. */
   busyPaths(): string[] {
     return []
+  }
+}
+
+/** Tells whether a file or folder was changed, moved or replaced, without reading it. */
+function stateAt(path: string): string {
+  try {
+    const st = lstatSync(path)
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`
+  } catch {
+    return 'gone'
   }
 }
 

@@ -75,6 +75,10 @@ export interface RollbackFile extends StepFile {
   note: string
   /** The file could not be written (a disk or git failure), as opposed to being kept because the user edited it. */
   error?: boolean
+  /** Kept because it changed after its part was rolled back. Nothing waits for it. */
+  since?: boolean
+  /** What was on disk when Spot fix Undo kept it, to see at the next try whether the user did something about it. */
+  state?: string
 }
 
 export interface RollbackResult {

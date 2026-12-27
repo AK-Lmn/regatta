@@ -2646,15 +2646,22 @@ export class Checkpoints {
         if (was) {
           // The first try rewound this. Its part is done if that is still there, by content. A folder with nothing
           // recorded left in it may be gone.
-          const same = entryMatches(cur, was) || (was.kind === 'dir' && cur.kind === 'absent')
+          const same = entryMatches(cur, was) || (was.kind === 'dir' && cur.kind === 'absent') || (to.kind !== 'dir' && entryMatches(cur, to))
           // The version of the step was put back, or a crash came between the record and the write: rewind it again.
           // Not when an older step was rolled back here too, as that would bring back what it undid.
           const again = sameEntry(was, to) && !(parent && since.has(parent)) &&
             (parent === f.path && from.kind === 'dir' ? cur.kind === 'absent' || agents : entryMatches(cur, from))
+          // The folder was to come back, but not all of its files did, and now something else has its name.
+          const unfinished = parent === f.path && inFolder(parent).some((o) => !left.has(o.path) && !repos.has(o.path))
+          if (!same && !again && unfinished) {
+            note(f, 'kept', 'you edited it since')
+            continue
+          }
           if (same || !again) {
             if (parent === f.path) settled.add(parent)
             if (!same) since.add(f.path)
             note(f, same ? verb : 'kept', same ? '' : CHANGED_SINCE)
+            if (!same) outcome.get(f.path)!.since = true
             continue
           }
         } else if (cur.kind !== 'absent' && entryMatches(cur, to) && !entryMatches(cur, from)) {

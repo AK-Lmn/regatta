@@ -1213,6 +1213,46 @@ describe('a folder exchanged with a file, when the user did something before Rol
       expect(tree(cwd)).toEqual(end)
     })
 
+    it('says rewound when an older step was rolled back and its change made again before this step', async () => {
+      const cwd = workspace({ page: 'A', gone: 'gone' })
+      const { c } = make()
+      const one = await turn(c, 's1', cwd, 'one', () => put(cwd, { page: 'B' }))
+      await c.rollback(one.id)
+      put(cwd, { page: 'B' })
+      const two = await turn(c, 's1', cwd, 'two', () => {
+        unlinkSync(join(cwd, 'gone'))
+        put(cwd, { page: 'C' })
+      })
+      mkdirSync(join(cwd, 'gone'))
+      await c.rollback(two.id)
+      rmSync(join(cwd, 'gone'), { recursive: true })
+      const retry = await c.rollback(two.id)
+      expect(kept(retry)).toEqual({})
+      expect(tree(cwd)).toEqual({ page: 'B', gone: 'gone' })
+    })
+
+    it('keeps Retry when the files of a folder could not be written and something else has its name', async () => {
+      const { cwd, c, base, id } = await swapped(FOLDER)
+      // What a disk that is full leaves: the file is gone and its folder not yet back.
+      drop(cwd)
+      const file = join(shadowDirOf(base), 'steps.json')
+      const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>[]
+      Object.assign(saved[0]!, { rolledBack: true, partial: true, partialDirection: 'rollback', rewoundPaths: ['data', 'page'] })
+      writeFileSync(file, JSON.stringify(saved))
+      put(cwd, { data: 'mine', page: 'before' })
+      void c
+      const again = make({}, base).c
+      for (let i = 0; i < 2; i++) {
+        const retry = await again.rollback(id)
+        expect(retry.verified).toBe(false)
+        expect(retry.heldBack).toBe('data was kept: you edited it since. Move data away')
+        expect(readFileSync(join(cwd, 'data'), 'utf8')).toBe('mine')
+      }
+      drop(cwd)
+      expect((await again.rollback(id)).verified).toBe(true)
+      expect(tree(cwd)).toEqual(FOLDER)
+    })
+
     it('leaves a folder the user made at the name of the restored file', async () => {
       const { cwd, c, id, unblock } = await halfway(FILE, SWAP)
       drop(cwd)

@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -646,6 +646,71 @@ describe('SpotFixEngine undo', () => {
     expect(undone.undo).toHaveLength(1)
     expect(undone.undo![0]!.files.find((f) => f.path === 'a.txt')?.action).toBe('kept')
   }, 30_000)
+
+  it.each([
+    ['moved away', (file: string) => renameSync(file, `${file}.mine`), null],
+    ['edited once more', (file: string) => writeFileSync(file, 'a human, longer\n'), 'a human, longer\n'],
+    ['put back to what the older round left', (file: string) => writeFileSync(file, 'a v1\n'), 'a v0\n']
+  ])('goes on with the older round once the kept file is %s', async (_, change, want) => {
+    let stage = 0
+    const { engine, project } = makeHarness({
+      startFiles: { 'a.txt': 'a v0\n', 'b.txt': 'b v0\n' },
+      apply: (cwd) => {
+        stage += 1
+        writeFileSync(join(cwd, 'a.txt'), `a v${stage}\n`)
+        if (stage === 1) writeFileSync(join(cwd, 'b.txt'), 'b v1\n')
+      }
+    })
+    const { id } = await engine.start(request())
+    await settle(engine, id)
+    await engine.refine(id, 'again')
+    await settle(engine, id)
+    const file = join(project, 'a.txt')
+    writeFileSync(file, 'a human\n')
+    for (const _try of [1, 2]) {
+      const stopped = await engine.undo(id)
+      expect(stopped.status).toBe('review')
+      expect(stopped.undoNote).toBe('Stopped at round 1: you edited a.txt since; older rounds were left as they are.')
+      expect([readFileSync(file, 'utf8'), readFileSync(join(project, 'b.txt'), 'utf8')]).toEqual(['a human\n', 'b v1\n'])
+    }
+    change(file)
+    expect(await engine.undo(id)).toMatchObject({ status: 'undone', undoNote: null })
+    expect(readFileSync(join(project, 'b.txt'), 'utf8')).toBe('b v0\n')
+    expect(existsSync(file) ? readFileSync(file, 'utf8') : null).toBe(want)
+    if (want === null) expect(readFileSync(`${file}.mine`, 'utf8')).toBe('a human\n')
+  }, 60_000)
+
+  it('goes on past a file that was edited after its part was rolled back', async () => {
+    let first = true
+    const { engine, project } = makeHarness({
+      startFiles: { page: 'orig', busy: 'orig', other: 'orig' },
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'page'), first ? 'one' : 'two')
+        writeFileSync(join(cwd, first ? 'other' : 'busy'), 'agent')
+        first = false
+      }
+    })
+    const { id } = await engine.start(request())
+    await settle(engine, id)
+    await engine.refine(id, 'again')
+    await settle(engine, id)
+    const fd = openSync(join(project, 'busy'), 'a')
+    try {
+      expect((await engine.undo(id)).undoNote).toContain('Stopped at round 2: the roll back was not verified')
+      expect(readFileSync(join(project, 'page'), 'utf8')).toBe('one')
+      writeFileSync(join(project, 'page'), 'mine')
+      expect((await engine.undo(id)).status).toBe('review')
+    } finally {
+      closeSync(fd)
+    }
+    const undone = await engine.undo(id)
+    expect(undone).toMatchObject({ status: 'undone', undoNote: null })
+    expect(undone.undo!.map((r) => r.files.filter((f) => f.action === 'kept').map((f) => [f.path, f.note]))).toEqual([
+      [['page', 'it changed after the roll back, so it stays as it is']],
+      [['page', 'you edited it since']]
+    ])
+    expect(['page', 'busy', 'other'].map((name) => readFileSync(join(project, name), 'utf8'))).toEqual(['mine', 'orig', 'orig'])
+  }, 60_000)
 
   // Finding 3 (round 2): a finished round that changed nothing is not a crash; it undoes cleanly.
   it('treats a completed round with no edits as undone, not as a crash', async () => {
