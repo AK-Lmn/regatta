@@ -1396,27 +1396,28 @@ describe('files a checkpoint leaves out', () => {
     expect(existsSync(join(h.project, 'film.mov'))).toBe(true)
   }, 30_000)
 
-  it('Undo goes past a round that changed only such a file, and an older round never overwrites it', async () => {
-    let first = true
+  it('Undo goes past a round that changed only such a file, one that is written again later too', async () => {
+    let round = 0
     const h = makeHarness({
-      startFiles: { page: 'original', 'dev.db': 'original' },
+      startFiles: { page: 'original' },
       apply: (cwd) => {
-        if (first) {
-          writeFileSync(join(cwd, 'page'), 'first round')
-          writeFileSync(join(cwd, 'dev.db'), 'first round')
-        } else truncateSync(join(cwd, 'dev.db'), 51 * 1024 * 1024)
-        first = false
+        if (++round === 1) writeFileSync(join(cwd, 'page'), 'first round')
+        else {
+          writeFileSync(join(cwd, 'dev.db'), '')
+          truncateSync(join(cwd, 'dev.db'), (50 + round) * 1024 * 1024)
+        }
       }
     })
     const done = await settle(h.engine, (await h.engine.start(request())).id)
-    await h.engine.refine(done.id, 'grow the database')
-    await settle(h.engine, done.id)
+    for (const note of ['fill the database', 'fill it more']) {
+      await h.engine.refine(done.id, note)
+      await settle(h.engine, done.id)
+    }
     const undone = await h.engine.undo(done.id)
     expect(undone.status).toBe('undone')
-    expect(undone.undoNote).toContain('Round 2 changed only what Regatta could not record: dev.db')
+    expect(undone.undoNote).toBe([3, 2].map((n) => `Round ${n} changed only what Regatta could not record: dev.db (larger than 50 MB). It stays as it is.`).join(' '))
     expect(readFileSync(join(h.project, 'page'), 'utf8')).toBe('original')
-    expect(statSync(join(h.project, 'dev.db')).size).toBe(51 * 1024 * 1024)
-    expect(undone.undo![0]!.files.find((f) => f.path === 'dev.db')!.action).toBe('kept')
+    expect(statSync(join(h.project, 'dev.db')).size).toBe(53 * 1024 * 1024)
   }, 30_000)
 
   it.skipIf(process.getuid?.() === 0)('Undo goes past a round that made a folder unreadable, and leaves the folder alone', async () => {
@@ -1424,8 +1425,10 @@ describe('files a checkpoint leaves out', () => {
     const h = makeHarness({
       startFiles: { page: 'original', 'data/db': 'original' },
       apply: (cwd) => {
-        if (first) writeFileSync(join(cwd, 'page'), 'first round')
-        else {
+        if (first) {
+          writeFileSync(join(cwd, 'page'), 'first round')
+          writeFileSync(join(cwd, 'data/db'), 'first round')
+        } else {
           writeFileSync(join(cwd, 'data/db'), 'second round')
           chmodSync(join(cwd, 'data'), 0)
         }

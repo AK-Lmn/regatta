@@ -207,8 +207,11 @@ interface RunOptions {
   outFd?: number
   /** Stops the command. */
   signal?: AbortSignal
-  /** Diagnostics from a successful command. Git can skip a whole folder and still report success. */
-  warnings?: string[]
+  /**
+   * Collects the lines git prints that begin like this. Git can skip a whole folder and still report success. Other lines
+   * (one for each file in such a folder) are not kept, however many there are.
+   */
+  warnings?: { start: string; lines: string[] }
 }
 
 class GitTimeoutError extends Error {
@@ -236,6 +239,7 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
     const errChunks: Buffer[] = []
     let outBytes = 0
     let errBytes = 0
+    let errLine: Buffer = Buffer.alloc(0)
     let settled = false
     // Asked to stop first: git then removes its index lock. A lock left behind fails every later snapshot.
     const stop = (reason: Error): void => {
@@ -277,13 +281,16 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
         errChunks.push(chunk)
         errBytes += chunk.length
       }
+      if (!opts.warnings) return
+      errLine = Buffer.concat([errLine, chunk])
+      for (let end = errLine.indexOf(10); end >= 0; end = errLine.indexOf(10)) {
+        const line = errLine.subarray(0, end).toString('utf8')
+        if (line.startsWith(opts.warnings.start)) opts.warnings.lines.push(line)
+        errLine = errLine.subarray(end + 1)
+      }
     })
     child.on('close', (code) => {
       if (code === 0) {
-        if (opts.warnings && errBytes > 0) {
-          if (errBytes >= 64 * 1024) return finish(new Error(`git ${sub} printed too many warnings to check`))
-          opts.warnings.push(...Buffer.concat(errChunks).toString('utf8').split('\n'))
-        }
         finish(null, Buffer.concat(out))
         return
       }
@@ -874,7 +881,7 @@ export class Checkpoints {
   private git(
     ctx: Ctx,
     args: string[],
-    extra: { cfg?: string[]; env?: NodeJS.ProcessEnv; input?: Buffer | string; outFd?: number; timeoutMs?: number; signal?: AbortSignal; warnings?: string[] } = {}
+    extra: { cfg?: string[]; env?: NodeJS.ProcessEnv; input?: Buffer | string; outFd?: number; timeoutMs?: number; signal?: AbortSignal; warnings?: RunOptions['warnings'] } = {}
   ): Promise<Buffer> {
     return runGit([...ctx.cfg, ...(extra.cfg ?? []), ...args], args[0] ?? 'command', {
       cwd: ctx.root,
@@ -1010,10 +1017,9 @@ export class Checkpoints {
     const before = new Set(this.unfinishedPacks(ctx))
     const signal = stop ? AbortSignal.any([this.quitting.signal, stop]) : this.quitting.signal
     try {
-      const warnings: string[] = []
+      const warnings = { start: 'warning: could not open directory', lines: [] as string[] }
       await this.git(ctx, ['add', '-A'], { cfg, signal, env: { LC_ALL: 'C' }, warnings })
-      for (const line of warnings) {
-        if (!line.startsWith('warning: could not open directory')) continue
+      for (const line of warnings.lines) {
         const path = /^warning: could not open directory '(.+\/)': /.exec(line)?.[1]
         // A name split across lines cannot safely be used to decide which files a roll back may delete.
         if (!path || !isSafeRelativePath(path.slice(0, -1))) throw new Error(line)
@@ -2607,7 +2613,7 @@ export class Checkpoints {
           note(f, 'kept', 'not touched: it was here before this step began')
           continue
         }
-        const item: PlanItem = { file: f, from: gone && from.kind !== 'dir' ? cur : from, to, cur }
+        const item: PlanItem = { file: f, from: gone && from.kind !== 'dir' ? { kind: 'absent' } : from, to, cur }
         if (to.kind === 'file' || to.kind === 'symlink') {
           item.extracted = join(tmpDir, String(n++))
           try {

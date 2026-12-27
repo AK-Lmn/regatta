@@ -730,6 +730,32 @@ describe('what a step says about files it left out', () => {
 })
 
 describe.runIf(process.getuid?.() !== 0)('a folder that cannot be opened', () => {
+  it('does not stop the checkpoint when it holds very many files', async () => {
+    const cwd = project(2)
+    const folder = join(cwd, 'storage', 'tables')
+    mkdirSync(folder, { recursive: true })
+    for (let i = 0; i < 1500; i++) writeFileSync(join(folder, `table_with_a_long_name_number_${i}.dat`), String(i))
+    const other = join(cwd, 'part0', 'f1.txt')
+    const { c } = make()
+    await c.stepStart('s1', 'fake', cwd, 'first')
+    writeFileSync(other, 'one')
+    await c.stepEnd('s1')
+    chmodSync(folder, 0)
+    try {
+      await c.stepStart('s1', 'fake', cwd, 'second')
+      writeFileSync(other, 'two')
+      await c.stepEnd('s1')
+      const step = c.list('s1').find((s) => s.label === 'second')!
+      expect(step.unprotected).toBeUndefined()
+      expect(step.files.map((f) => f.path)).toEqual(['part0/f1.txt'])
+      expect((await c.rollback(step.id)).verified).toBe(true)
+      expect(readFileSync(other, 'utf8')).toBe('one')
+    } finally {
+      chmodSync(folder, 0o755)
+    }
+    expect(readdirSync(folder)).toHaveLength(1500)
+  })
+
   it.each(['start', 'end'])('protects its files when it is unreadable at the %s, also after a restart', async (when) => {
     const cwd = project(2)
     const folder = join(cwd, 'part0', 'data')
