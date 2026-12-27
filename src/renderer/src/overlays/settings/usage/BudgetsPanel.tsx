@@ -121,7 +121,7 @@ export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): Re
       {prefs?.broken && (
         <p data-testid="budgets-broken" className="mt-1 break-words text-[12px] leading-relaxed text-st-waiting">
           {prefs.broken.copy
-            ? `Your saved budgets could not be read, so set them again. The old file is kept at ${prefs.broken.copy}.`
+            ? `Your old budgets could not be read. The file is kept at ${prefs.broken.copy}.`
             : 'Your saved budgets could not be read or copied, so new budgets last only until you quit Regatta.'}
         </p>
       )}
