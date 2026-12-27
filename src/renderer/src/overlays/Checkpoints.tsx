@@ -132,7 +132,7 @@ function StepRow({
         </div>
         {step.rolledBack && (
           <span className="mt-0.5 shrink-0 rounded-full border border-st-waiting/40 px-1.5 py-px text-[10.5px] font-medium text-st-waiting">
-            {step.partial || step.waiting ? 'partly rolled back' : 'rolled back'}
+            {step.partial || step.waiting || step.staying ? 'partly rolled back' : 'rolled back'}
           </span>
         )}
       </div>
@@ -449,7 +449,7 @@ export function CheckpointsPanel({ onClose }: { onClose: () => void }): React.JS
                   onRedo={() => void doRedo(step.id)}
                   onRetry={() => {
                     // What waited for a later step is a new question. Anything else goes on with what was agreed.
-                    if (step.waiting && !step.partial) void ask(step.id)
+                    if (step.waiting && viewStep(step).retryDirection === 'rollback') void ask(step.id)
                     else void (viewStep(step).retryDirection === 'redo' ? doRedo(step.id) : doRollback(step.id))
                   }}
                 />

@@ -73,6 +73,15 @@ function saveAsOld(cwd: string, base: string, change: (steps: Saved[]) => Saved[
   writeFileSync(file, JSON.stringify(change(list)))
 }
 
+/** Two agents at work in the folder at once. The files change under both, and neither step can be rolled back. */
+async function together(c: Checkpoints, cwd: string, files: Files): Promise<void> {
+  await c.stepStart('pane-A', 'fake', cwd, 'agent A')
+  await c.stepStart('pane-B', 'fake', cwd, 'agent B')
+  put(cwd, files)
+  await c.stepEnd('pane-A')
+  await c.stepEnd('pane-B')
+}
+
 /** A turn whose end cannot be recorded, since another git holds the index. */
 async function failedTurn(c: Checkpoints, base: string, cwd: string, label: string, files: Files): Promise<void> {
   await c.stepStart(`pane-${label}`, 'fake', cwd, label)
@@ -315,8 +324,8 @@ describe('steps come off in order', () => {
     expect(c.project(cwd).map((s) => [s.label, s.unsaved, s.waitsFor])).toEqual([['two', true, undefined], ['one', undefined, 'two']])
     const { c: again } = start(base)
     const [step] = again.project(cwd)
-    expect(step).toMatchObject({ label: 'one', rolledBack: true, waiting: 1 })
-    expect(step!.waitsFor).toBeUndefined()
+    expect(step).toMatchObject({ label: 'one', rolledBack: true, staying: [{ files: 1 }] })
+    expect([step!.waiting, step!.waitsFor]).toEqual([undefined, undefined])
     // Its work is still on disk and stays. It is not from this step, and nobody is named for it.
     expect(said(await again.preview(one))).toEqual({ page: 'you edited it since', style: 'rolled back already' })
     expect((await again.redo(one)).verified).toBe(true)
@@ -332,6 +341,31 @@ describe('steps come off in order', () => {
     await next(cwd, 'three', { page: '2' })
     rmSync(join(base, key(cwd), 'git'), { recursive: true })
     expect(said(await start(base).c.preview(one))).toEqual({ page: `${LATER}: three`, style: 'rewound' })
+  })
+})
+
+describe('a file that never goes back', () => {
+  const state = (c: Checkpoints, cwd: string): Partial<CheckpointStep> => {
+    const { waiting, waitsFor, staying } = c.project(cwd).find((s) => s.label === 'one')!
+    return { waiting, waitsFor, staying }
+  }
+
+  it('is said to stay because of two agents that worked at once, and only the others wait', async () => {
+    const { cwd, c, turn } = setup({ page: '1', style: '1', text: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2', text: '2' })
+    await together(c, cwd, { page: '3' })
+    // Above that one, so the version of the two agents is what comes to light when it is rolled back.
+    const two = await turn(cwd, 'two', { page: '4' })
+    await c.rollback(one)
+    expect(state(c, cwd)).toEqual({ waiting: undefined, waitsFor: undefined, staying: [{ files: 1, label: 'agent B' }] })
+    await c.rollback(two)
+    expect(said(await c.preview(one))).toMatchObject({ page: `${LATER}: agent B` })
+    await c.redo(one)
+    const three = await turn(cwd, 'three', { style: '3' })
+    await c.rollback(one)
+    expect(state(c, cwd)).toEqual({ waiting: 1, waitsFor: 'three', staying: [{ files: 1, label: 'agent B' }] })
+    await c.rollback(three)
+    expect(state(c, cwd)).toEqual({ waiting: 1, waitsFor: undefined, staying: [{ files: 1, label: 'agent B' }] })
   })
 })
 
@@ -555,18 +589,29 @@ describe('a redo', () => {
     expect(c.project(cwd)[2]!.partial).toBeUndefined()
   })
 
-  it('leaves the file of a later step that is rolled back only in part', async () => {
+  it.each(['1', '5'])('leaves the file of a later step that is rolled back only in part, with %s in it', async (text) => {
     const { cwd, c, turn } = setup({ page: '1', style: '1' })
     const one = await turn(cwd, 'one', { page: '2' })
     await c.rollback(one)
     await turn(cwd, 'two', { page: '3' })
-    const three = await turn(cwd, 'three', { page: '1', style: '2' })
+    const three = await turn(cwd, 'three', { page: text, style: '2' })
     const four = await turn(cwd, 'four', { page: '4' })
     expect(said(await c.rollback(three))).toEqual({ page: `${LATER}: four`, style: 'rewound' })
     await c.rollback(four)
-    expect(read(cwd, 'page')).toBe('1')
+    expect(read(cwd, 'page')).toBe(text)
     expect(said(await c.redo(one))).toEqual({ page: `${LATER}: three` })
-    expect(read(cwd, 'page')).toBe('1')
+    expect(read(cwd, 'page')).toBe(text)
+  })
+
+  it('does not wait for a later step that never comes off', async () => {
+    const { cwd, c, turn } = setup({ page: '1', style: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2' })
+    await c.rollback(one)
+    await together(c, cwd, { style: '5' })
+    expect(said(await c.redo(one))).toEqual({ page: 'restored', style: `${LATER}: agent B` })
+    const step = c.project(cwd).find((s) => s.label === 'one')!
+    expect(step.rolledBack).toBe(false)
+    expect(step.partial).toBeUndefined()
   })
 
   it('is not held up by a step from before the roll back', async () => {

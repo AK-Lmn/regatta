@@ -58,12 +58,24 @@ describe('viewStep', () => {
   it('offers the rest of a step again that a later step had changed too', () => {
     const v = viewStep(step({ rolledBack: true, waiting: 1, waitsFor: 'add a footer' }))
     expect(v).toMatchObject({ canRetry: true, retryDirection: 'rollback', canRedo: true, canRollback: false })
-    expect(v.partialNote).toBe('Partly rolled back: "add a footer" changed one of the files later. Roll that step back first, then Retry.')
+    expect(v.partialNote).toBe('Partly rolled back. "add a footer" changed one of the files later. Roll that step back first, then Retry.')
     expect(viewStep(step({ rolledBack: true, waiting: 3, waitsFor: 'x' })).partialNote).toContain('3 of the files')
-    // Rolled back by now, or not kept any more: nothing to send the user to.
+    // Rolled back by now: nothing to send the user to.
     expect(viewStep(step({ rolledBack: true, waiting: 1 }))).toMatchObject({ canRetry: true, partialNote: 'Partly rolled back. Retry to roll back the rest too.' })
     // An unfinished redo or roll back goes first.
     expect(viewStep(step({ rolledBack: true, waiting: 1, partial: true, partialDirection: 'redo' })).retryDirection).toBe('redo')
+  })
+
+  it('sends nobody to a step that cannot be rolled back, and offers no Retry that cannot work', () => {
+    const stays = viewStep(step({ rolledBack: true, staying: [{ files: 1, label: 'agent B' }] }))
+    expect(stays).toMatchObject({ canRetry: false, retryDirection: null, canRedo: true, canRollback: false })
+    expect(stays.partialNote).toBe('Partly rolled back. "agent B" changed one of the files later and cannot be rolled back, so it stays as it is.')
+    expect(viewStep(step({ rolledBack: true, staying: [{ files: 2 }] })).partialNote).toBe(
+      'Partly rolled back. A later step that is not kept any more changed 2 of the files, so they stay as they are.'
+    )
+    const both = viewStep(step({ rolledBack: true, waiting: 1, waitsFor: 'x', staying: [{ files: 1, label: 'agent B' }] }))
+    expect(both.canRetry).toBe(true)
+    expect(both.partialNote).toMatch(/^Partly rolled back\. "x" changed .* then Retry\. "agent B" changed .* so it stays as it is\.$/)
   })
 
   it('offers nothing for shared, unprotected and failed steps, and says why', () => {
@@ -144,6 +156,11 @@ describe('planText', () => {
       text: 'Roll back this step? 2 files go back to how they were before it. 1 file stays as it is.',
       changes: ['f0', 'f2']
     })
+    const deleted = (...files: RollbackFile[]): string => planText(files.map((f) => (f.action === 'rewound' && f.path === 'f0' ? { ...f, note: 'will be deleted' } : f))).text
+    expect(deleted(...plan('rewound', 'rewound', 'kept'))).toBe(
+      'Roll back this step? 2 files go back to how they were before it. 1 of them will be deleted. 1 file stays as it is.'
+    )
+    expect(deleted(...plan('rewound'))).toBe('Roll back this step? 1 file goes back to how it was before it. It will be deleted.')
     expect(planText(plan('kept', 'kept'))).toEqual({ text: 'All 2 files stay as they are.', changes: [] })
     expect(planText(plan('kept')).text).toBe('The file stays as it is.')
   })

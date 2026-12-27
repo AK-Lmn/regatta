@@ -43,10 +43,12 @@ export interface CheckpointStep {
   partial?: boolean
   /** Which operation a partial step was left in the middle of: Retry continues this one. */
   partialDirection?: 'rollback' | 'redo'
-  /** Rolled back except for this many files, which a later step had changed too. They can follow once that step is rolled back. */
+  /** Rolled back except for this many files, which later steps had changed too. They can follow once those are rolled back. */
   waiting?: number
   /** The prompt of the newest step that still holds those files. Not set when none does any more. */
   waitsFor?: string
+  /** Files that stay for good: because of this later step, which cannot be rolled back, or of one that is not kept any more. */
+  staying?: { files: number; label?: string }[]
   /** In the list of a project: where the step worked, when that is a folder inside or around it. */
   folder?: string
   /** Files and folders left out of the snapshots on purpose (too big, or a build folder). */

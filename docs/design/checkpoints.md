@@ -170,7 +170,10 @@ rolled back, the file stays and the result names the step. The other files go ba
 - A later turn that could not be recorded has no files to compare. It holds nothing up, since then nothing could be rolled back
   any more, but the preview and the result name it (`unrecorded`), and it is in the list of the project.
 - The step remembers which files it waits for (`laterPaths`). When the later step is rolled back, Retry gives back the rest.
-  Until then the step names the newest one that holds them. When that one is not kept any more, it only offers Retry.
+  Until then the step names the newest one that holds them. When that one is rolled back, it only offers Retry.
+- A later step that cannot be rolled back itself, such as one of two agents that worked at once, never comes off. The file stays
+  for good, also when others changed it after that. The step says so and offers no Retry for it. The same goes for a later
+  step that is not kept any more. A redo does not wait for such a step either.
 - Redo goes the other way. If an older step that changed the same file is rolled back too, the redo is refused and names it:
   that one first. What a step made that began after the roll back stays. The step remains rolled back for the files a redo
   left to a later step, so Retry can finish it once that one is rolled back.
@@ -179,10 +182,9 @@ Why not refuse a step in the middle altogether: often the later steps have nothi
 undo a good day of work to get rid of one bad step. Why not write over the later version after a question: Redo of the older
 step could not bring the later one back, only the hidden safety copy has it.
 
-**The preview** is the roll back itself, stopped before the safety copy: the same lookups and checks, so it cannot say
-something else than what then happens. It reads the saved copies too, so a damaged one is found here. It changes no file of
-the project and no step. The roll back gets the list of files the user agreed to. If another one would change by then, all of
-it is refused.
+**The preview** is the roll back itself, stopped before the safety copy, with the same lookups and
+checks. It reads the saved copies too, so a damaged one is found here. It changes no file of the project and no step. The roll back gets the list of files the user agreed to. If another one would change by then, all of
+it is refused. A file that was edited in between stays, and the result says so.
 
 `order`, `rolledBackAt`, `rolledBackOrder`, `unsure` and `laterPaths` are new in `steps.json`. Versions up to 0.1.7 do not know
 them, and drop them when they save the list. Such a list was sorted by the time the steps ended, so their place in it gives

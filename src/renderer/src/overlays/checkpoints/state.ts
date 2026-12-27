@@ -28,6 +28,19 @@ export function leftOutNote(step: CheckpointStep): { text: string; quiet: boolea
   }
 }
 
+const some = (files: number): string => (files === 1 ? 'one of the files' : `${files} of the files`)
+
+function waitingText(files: number, label: string | undefined): string {
+  if (label === undefined) return 'Retry to roll back the rest too.'
+  return `"${label}" changed ${some(files)} later. Roll that step back first, then Retry.`
+}
+
+function stayingText({ files, label }: { files: number; label?: string }): string {
+  const stay = files === 1 ? 'it stays as it is' : 'they stay as they are'
+  if (label === undefined) return `A later step that is not kept any more changed ${some(files)}, so ${stay}.`
+  return `"${label}" changed ${some(files)} later and cannot be rolled back, so ${stay}.`
+}
+
 export function viewStep(step: CheckpointStep): StepView {
   let blocked: StepView['blocked'] = null
   if (step.unprotected) {
@@ -51,17 +64,15 @@ export function viewStep(step: CheckpointStep): StepView {
       partialNote: 'Nothing was rolled back yet: some files could not be changed. Retry to try again.'
     }
   }
-  if (step.rolledBack && step.partial !== true && step.waiting) {
+  if (step.rolledBack && step.partial !== true && (step.waiting || step.staying)) {
+    const waiting = step.waiting ?? 0
     return {
       blocked: null,
       canRollback: false,
-      canRetry: true,
-      retryDirection: 'rollback',
+      canRetry: waiting > 0,
+      retryDirection: waiting > 0 ? 'rollback' : null,
       canRedo: true,
-      partialNote:
-        step.waitsFor === undefined
-          ? 'Partly rolled back. Retry to roll back the rest too.'
-          : `Partly rolled back: "${step.waitsFor}" changed ${step.waiting === 1 ? 'one of the files' : `${step.waiting} of the files`} later. Roll that step back first, then Retry.`
+      partialNote: ['Partly rolled back.', ...(waiting > 0 ? [waitingText(waiting, step.waitsFor)] : []), ...(step.staying ?? []).map(stayingText)].join(' ')
     }
   }
   const partial = step.rolledBack && step.partial === true
@@ -106,8 +117,10 @@ export function planText(files: RollbackFile[]): { text: string; changes: string
   const stay = files.length - changes.length
   if (changes.length === 0) return { text: stay === 1 ? 'The file stays as it is.' : `All ${stay} files stay as they are.`, changes }
   const go = changes.length === 1 ? '1 file goes back to how it was before it.' : `${changes.length} files go back to how they were before it.`
+  const deleted = files.filter((f) => f.action !== 'kept' && f.note === 'will be deleted').length
+  const gone = deleted === 0 ? '' : deleted < changes.length ? ` ${deleted} of them will be deleted.` : deleted === 1 ? ' It will be deleted.' : ' All of them will be deleted.'
   const rest = stay === 0 ? '' : stay === 1 ? ' 1 file stays as it is.' : ` ${stay} files stay as they are.`
-  return { text: `Roll back this step? ${go}${rest}`, changes }
+  return { text: `Roll back this step? ${go}${gone}${rest}`, changes }
 }
 
 /** The badge text for a file in a result: the engine's own note, never a guess. */

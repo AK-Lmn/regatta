@@ -867,6 +867,10 @@ const newestFirst = (a: StoredStep, b: StoredStep): number => (b.order ?? Infini
 /** A turn that may have changed any file, and nobody knows which. Not one that only changed files checkpoints leave out. */
 const isUnrecorded = (step: StoredStep): boolean => step.failed !== undefined || (step.unprotected !== undefined && !step.skippedChanged)
 
+/** Whether a roll back of this step is on offer at all. */
+const canComeOff = (step: StoredStep): boolean =>
+  !step.shared && !step.blockedReason && step.failed === undefined && step.unprotected === undefined && step.rootId !== undefined
+
 interface Registration extends OpenStep {}
 
 /** A line in op.applied: a rollback is about to write this path or, with `refused`, did not write it after all. */
@@ -2207,25 +2211,35 @@ export class Checkpoints {
     if (step.unprotected) item.unprotected = step.unprotected
     if (step.partial) item.partial = true
     if (step.partial && step.partialDirection) item.partialDirection = step.partialDirection
-    if (step.rolledBack && step.laterPaths?.length) {
-      item.waiting = step.laterPaths.length
-      const holder = this.holderOf(step, names)
-      if (holder) item.waitsFor = holder.label
-    }
+    if (step.rolledBack && step.laterPaths?.length) Object.assign(item, this.waitingOf(step, names))
     if (step.skipped?.length) item.skipped = step.skipped
     if (step.skippedChanged) item.skippedChanged = step.skippedChanged
     if (this.unsaved.has(step.id)) item.unsaved = true
     return item
   }
 
-  /** The newest step that still holds back the rest of this one. None when it is rolled back meanwhile, or not kept any more. */
-  private holderOf(step: StoredStep, names: (path: string) => string): StoredStep | undefined {
-    const waiting = new Set(step.laterPaths)
-    const holds = (other: StoredStep): boolean =>
-      other.files.some((f) => waiting.has(nameIn(names(step.cwd), names(other.cwd), f.path) ?? '') && !isUndone(other, f.path))
-    return [...this.allSteps.values()]
-      .filter((other) => other.id !== step.id && isLater(other, step) && holds(other))
-      .sort(newestFirst)[0]
+  /** What becomes of the files a roll back left to later steps. */
+  private waitingOf(step: StoredStep, names: (path: string) => string): Pick<CheckpointStep, 'waiting' | 'waitsFor' | 'staying'> {
+    const later = [...this.allSteps.values()].filter((other) => other.id !== step.id && isLater(other, step)).sort(newestFirst)
+    let waiting = 0
+    let gone = 0
+    const holders = new Set<StoredStep>()
+    const stuck: StoredStep[] = []
+    for (const path of step.laterPaths ?? []) {
+      const changed = later.filter((other) => other.files.some((f) => nameIn(names(step.cwd), names(other.cwd), f.path) === path))
+      const holding = changed.filter((other) => other.files.some((f) => nameIn(names(step.cwd), names(other.cwd), f.path) === path && !isUndone(other, f.path)))
+      // Also one below others: when those are rolled back, its version comes to light and stays.
+      const last = holding.find((other) => !canComeOff(other))
+      if (last) stuck.push(last)
+      else if (changed.length === 0) gone++
+      else {
+        waiting++
+        if (holding[0]) holders.add(holding[0])
+      }
+    }
+    const first = later.find((other) => holders.has(other))
+    const staying = [...(stuck.length > 0 ? [{ files: stuck.length, label: later.find((other) => stuck.includes(other))!.label }] : []), ...(gone > 0 ? [{ files: gone }] : [])]
+    return { ...(waiting > 0 ? { waiting } : {}), ...(first ? { waitsFor: first.label } : {}), ...(staying.length > 0 ? { staying } : {}) }
   }
 
   /**
@@ -3376,8 +3390,8 @@ export class Checkpoints {
 
       // ---- bookkeeping ----
       const onlyHeld = held.size > 0 && failed === 0 && unverified.size === 0 && busy.size === 0
-      // Files a redo left to a later step. They are still rolled back, so the redo is not over.
-      const waits = [...toRedo].filter((path) => outcome.get(path)?.later)
+      // Files a redo left to a later step. They are still rolled back, so the redo is not over, unless that step never comes off.
+      const waits = [...toRedo].filter((path) => outcome.get(path)?.later && others.get(path)!.every((v) => v.undone || canComeOff(v.step)))
       const partialNow = failed > 0 || unverified.size > 0 || busy.size > 0 || held.size > 0
       const doneNow = step.files.filter((f) => outcome.get(f.path)?.action === verb).map((f) => f.path)
       if (dir === 'redo' && (partialNow || waits.length > 0)) step.restoredPaths = doneNow.filter((path) => !unverified.has(path))
