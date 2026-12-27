@@ -1,8 +1,15 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { ask } from './ask'
+
+vi.mock('node:child_process', async (load) => {
+  const real = await load<typeof import('node:child_process')>()
+  return { ...real, spawn: vi.fn(real.spawn) }
+})
 
 const dir = mkdtempSync(join(tmpdir(), 'regatta-ask-'))
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
@@ -27,6 +34,16 @@ describe.skipIf(process.platform === 'win32')('ask', () => {
     expect(await sh('echo yes')).toEqual({ stdout: 'yes\n', code: 0 })
     expect(await sh('echo no; exit 3')).toEqual({ stdout: 'no\n', code: 3 })
     expect(await ask(join(dir, 'missing'), [], { env, timeout: 1000 })).toEqual({ stdout: '', code: null })
+  })
+
+  it('returns null when this process can open no more files', async () => {
+    // What node returns then: no output to read, and an error a moment later.
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      const child = new EventEmitter()
+      process.nextTick(() => child.emit('error', new Error('spawn EMFILE')))
+      return child as ChildProcess
+    })
+    expect(await sh('echo yes')).toEqual({ stdout: '', code: null })
   })
 
   it('kills a program that is late and ignores SIGTERM, with what it waits for', async () => {

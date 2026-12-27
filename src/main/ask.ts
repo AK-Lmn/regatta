@@ -36,7 +36,8 @@ export function ask(
       settle(null)
     }
     const late = setTimeout(kill, opts.timeout)
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    // Not there when this process can open no more files. Then only the error comes.
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
       stdout += chunk
       if (opts.enough?.(stdout)) settle(null)
       else if (stdout.length > MAX_CHARS) kill()
