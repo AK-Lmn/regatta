@@ -41,7 +41,7 @@ function Placeholder(): React.JSX.Element {
 }
 
 /** One scene picture, read through the trusted window instead of the player's own scheme. */
-function SceneThumb({ videoId, path, wide }: { videoId: string; path: string; wide: boolean }): React.JSX.Element | null {
+function SceneThumb({ videoId, path, version, wide }: { videoId: string; path: string; version: number; wide: boolean }): React.JSX.Element | null {
   const [src, setSrc] = useState<string | null>(null)
   useEffect(() => {
     let live = true
@@ -57,7 +57,7 @@ function SceneThumb({ videoId, path, wide }: { videoId: string; path: string; wi
     return () => {
       live = false
     }
-  }, [videoId, path])
+  }, [videoId, path, version]
   if (!src) return null
   return (
     <img
@@ -130,7 +130,7 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
                 className="group @container relative h-full shrink-0 overflow-hidden border-r border-line bg-raised text-left outline-none last:border-r-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
                 style={{ width: `${(scene.duration / total) * 100}%` }}
               >
-                {thumb && <SceneThumb videoId={video.id} path={thumb} wide={wide} />}
+                {thumb && <SceneThumb videoId={video.id} path={thumb} version={video.updatedAt} wide={wide} />}
                 <span className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/80 via-black/20 to-transparent" />
                 <span className="pointer-events-none absolute inset-x-0 top-0 flex items-baseline gap-1.5 px-1.5 pt-1">
                   <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg">{scene.title}</span>
