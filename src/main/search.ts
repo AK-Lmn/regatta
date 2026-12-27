@@ -10,6 +10,8 @@ const TIMEOUT_MS = 10_000
 const MAX_COLUMNS = 300
 const MAX_FILE_BYTES = 1024 * 1024
 const DEFAULT_LIMIT = 500
+/** How long a search without a search tool works before everything else gets a turn. */
+const SLICE_MS = 10
 const SKIP_DIRS = new Set(['.git', 'node_modules'])
 
 type RgRecord = {
@@ -189,7 +191,8 @@ function isTextFile(full: string): boolean {
   return !head.includes(0)
 }
 
-function walk(root: string, visit: (path: string) => void): void {
+/** The files under `root`, folder by folder in the order of their names. */
+function* walk(root: string): Generator<string> {
   let entries
   try {
     entries = readdirSync(root, { withFileTypes: true })
@@ -200,25 +203,29 @@ function walk(root: string, visit: (path: string) => void): void {
   for (const entry of entries) {
     if (SKIP_DIRS.has(entry.name) || entry.isSymbolicLink()) continue
     const full = join(root, entry.name)
-    if (entry.isDirectory()) walk(full, visit)
-    else if (entry.isFile()) visit(full)
+    if (entry.isDirectory()) yield* walk(full)
+    else if (entry.isFile()) yield full
   }
 }
 
-function searchNode(root: string, query: SearchQuery): SearchResult {
+async function searchNode(root: string, query: SearchQuery): Promise<SearchResult> {
   const limit = query.limit ?? DEFAULT_LIMIT
   const matches: SearchMatch[] = []
   // Compile before walking so a bad pattern reaches Find even in an empty folder.
   const re = query.regex ? new RegExp(query.text, query.caseSensitive ? '' : 'i') : null
-  let truncated = false
-  walk(root, (full) => {
-    if (truncated) return
-    if (!isTextFile(full)) return
+  let pauseAt = performance.now() + SLICE_MS
+  for (const full of walk(root)) {
+    // The panes and the window share this process, so they get their turn in between.
+    if (performance.now() >= pauseAt) {
+      await new Promise((resolve) => setImmediate(resolve))
+      pauseAt = performance.now() + SLICE_MS
+    }
+    if (!isTextFile(full)) continue
     let text: string
     try {
       text = readFileSync(full, 'utf8')
     } catch {
-      return
+      continue
     }
     const path = posix(relative(root, full))
     const lines = text.split(/\r?\n/)
@@ -228,13 +235,10 @@ function searchNode(root: string, query: SearchQuery): SearchResult {
       const column = firstMatchColumn(lines[i] ?? '', query, re)
       if (column == null) continue
       matches.push({ path, line: i + 1, column, text: (lines[i] ?? '').slice(0, MAX_COLUMNS) })
-      if (matches.length > limit) {
-        truncated = true
-        return
-      }
+      if (matches.length > limit) return { matches: matches.slice(0, limit), truncated: true, engine: 'node' }
     }
-  })
-  return { matches: matches.slice(0, limit), truncated, engine: 'node' }
+  }
+  return { matches, truncated: false, engine: 'node' }
 }
 
 /** Searches every text file under `root`. */

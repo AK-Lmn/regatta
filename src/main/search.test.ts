@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { cleanEnv } from './env'
 import { runSearch } from './search'
 
@@ -128,6 +128,28 @@ describe('runSearch: node fallback', () => {
     writeFileSync(join(root, 'b.txt'), 'one\ntwo\n')
     const result = await runSearch(root, { text: 'two' }, noRgEnv)
     expect(result.matches.map((m) => [m.path, m.line])).toEqual([['a.txt', 2], ['b.txt', 2]])
+  })
+
+  it('lets the rest of the app work while it searches', async () => {
+    const root = makeRoot()
+    for (let i = 10; i < 30; i++) writeFileSync(join(root, `${i}.txt`), 'needle\n')
+    // Every look at the clock is 6 ms later, so there is a pause at least at every second file.
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 6))
+    let turns = 0
+    let searching = true
+    const other = (): void => {
+      if (!searching) return
+      turns++
+      setImmediate(other)
+    }
+    setImmediate(other)
+    const result = await runSearch(root, { text: 'needle' }, noRgEnv).finally(() => {
+      searching = false
+      clock.mockRestore()
+    })
+    expect(result.matches.map((m) => m.path)).toEqual(Array.from({ length: 20 }, (_, i) => `${i + 10}.txt`))
+    expect(turns).toBeGreaterThanOrEqual(9)
   })
 
   it('returns no matches for an empty query', async () => {
