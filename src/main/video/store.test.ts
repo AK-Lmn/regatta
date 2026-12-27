@@ -18,6 +18,7 @@ import {
   planPath,
   readPlan,
   readProject,
+  readThumbnail,
   removeVideoFolder,
   renderFileName,
   restoreSnapshot,
@@ -66,6 +67,19 @@ it('distinguishes a missing plan from one that cannot be read', () => {
   mkdirSync(planPath(folder))
   expect(() => readPlan(folder)).toThrow(/PLAN.md/)
   expect(planIsFilled(folder)).toBe(false)
+})
+
+it('reads only a PNG file inside the thumbs folder', () => {
+  const { folder } = makeVideo()
+  mkdirSync(join(folder, 'thumbs'))
+  writeFileSync(join(folder, 'thumbs', 'a.png'), 'png')
+  writeFileSync(join(folder, 'outside.png'), 'secret')
+  symlinkSync(join(folder, 'outside.png'), join(folder, 'thumbs', 'linked.png'))
+  expect(readThumbnail(folder, 'thumbs/a.png')?.toString()).toBe('png')
+  expect(readThumbnail(folder, 'thumbs/missing.png')).toBeNull()
+  expect(readThumbnail(folder, 'thumbs/a.jpg')).toBeNull()
+  expect(readThumbnail(folder, '../outside.png')).toBeNull()
+  expect(readThumbnail(folder, 'thumbs/linked.png')).toBeNull()
 })
 
 function project(id: string): VideoProject {
