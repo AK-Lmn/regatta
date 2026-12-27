@@ -840,3 +840,116 @@ describe('behaviour that must keep working', () => {
     expect(git(['branch', '--list'], main)).toContain('feature')
   })
 })
+
+describe('a folder exchanged with a file or link', () => {
+  it.each([
+    ['folder', 'file'], ['folder', 'link'], ['file', 'folder'], ['link', 'folder']
+  ])('rolls back %s to %s and redoes it after restart', async (before, after) => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const path = join(cwd, 'data')
+    const outside = workspace({ db: 'outside' })
+    const names = ['db', 'a', 'nested/b', 'nested/c', 'nested/sub/d']
+    function put(kind: string) {
+      if (kind === 'link') symlinkSync(outside, path)
+      else if (kind === 'file') writeFileSync(path, 'flat')
+      else {
+        mkdirSync(join(path, 'nested/sub'), { recursive: true })
+        for (const name of names) writeFileSync(join(path, name), name)
+      }
+    }
+    function check(kind: string) {
+      if (kind === 'link') expect(readlinkSync(path)).toBe(outside)
+      else if (kind === 'file') expect(readFileSync(path, 'utf8')).toBe('flat')
+      else {
+        expect(lstatSync(path).isDirectory()).toBe(true)
+        for (const name of names) expect(readFileSync(join(path, name), 'utf8')).toBe(name)
+      }
+      expect(readdirSync(outside)).toEqual(['db'])
+      expect(readFileSync(join(outside, 'db'), 'utf8')).toBe('outside')
+    }
+
+    put(before!)
+    const step = await turn(c, 's1', cwd, 'replace data', () => {
+      rmSync(path, { recursive: true })
+      put(after!)
+    })
+    expect(step.files).toHaveLength(6)
+    const back = await c.rollback(step.id)
+    check(before!)
+    expect(back.verified).toBe(true)
+    expect(back.files.every((f) => f.action === 'rewound')).toBe(true)
+    const again = make({}, base).c
+    const redo = await again.redo(step.id)
+    check(after!)
+    expect(redo.verified).toBe(true)
+    expect(redo.files.every((f) => f.action === 'restored')).toBe(true)
+  })
+
+  it('keeps the whole folder when an extra file blocks replacement and lets Retry finish', async () => {
+    const cwd = workspace({ data: 'flat', '.gitignore': '*.local\n' })
+    const { c, base } = make()
+    const path = join(cwd, 'data')
+    const step = await turn(c, 's1', cwd, 'make folder', () => {
+      unlinkSync(path)
+      mkdirSync(path)
+      writeFileSync(join(path, 'db'), 'agent')
+    })
+    writeFileSync(join(path, 'mine.local'), 'mine')
+    const result = await c.rollback(step.id)
+    expect(result.verified).toBe(false)
+    expect(result.summary).toContain('data/mine.local')
+    expect(c.list('s1')[0]!.rolledBack).toBe(false)
+    expect(readFileSync(join(path, 'mine.local'), 'utf8')).toBe('mine')
+    expect(readFileSync(join(path, 'db'), 'utf8')).toBe('agent')
+    unlinkSync(join(path, 'mine.local'))
+    expect((await make({}, base).c.rollback(step.id)).verified).toBe(true)
+    expect(readFileSync(path, 'utf8')).toBe('flat')
+  })
+
+  it('refuses Redo when a file under the folder has been edited since Roll back', async () => {
+    const cwd = workspace({ 'data/db': 'before', 'data/other': 'other', keep: 'unchanged' })
+    const { c } = make()
+    const path = join(cwd, 'data')
+    const step = await turn(c, 's1', cwd, 'make file', () => {
+      rmSync(path, { recursive: true })
+      writeFileSync(path, 'flat')
+    })
+    expect((await c.rollback(step.id)).verified).toBe(true)
+    writeFileSync(join(path, 'db'), 'mine')
+    const result = await c.redo(step.id)
+    expect(result.refused).toContain('data/db')
+    expect(readFileSync(join(path, 'db'), 'utf8')).toBe('mine')
+    expect(readFileSync(join(path, 'other'), 'utf8')).toBe('other')
+    expect(c.list('s1')[0]!.rolledBack).toBe(true)
+  })
+
+  it.skipIf(process.getuid?.() === 0)('can finish after a child could not be removed', async () => {
+    const cwd = workspace({ data: 'flat', keep: 'unchanged' })
+    const { c, base } = make()
+    const path = join(cwd, 'data')
+    const sub = join(path, 'sub')
+    const step = await turn(c, 's1', cwd, 'make folder', () => {
+      unlinkSync(path)
+      mkdirSync(sub, { recursive: true })
+      writeFileSync(join(path, 'first'), 'one')
+      writeFileSync(join(sub, 'second'), 'two')
+    })
+    chmodSync(sub, 0o555)
+    try {
+      const result = await c.rollback(step.id)
+      expect(result.verified).toBe(false)
+      expect(result.files.find((f) => f.path === 'data/sub/second')?.error).toBe(true)
+      expect(readFileSync(join(sub, 'second'), 'utf8')).toBe('two')
+      expect(c.list('s1')[0]?.partial).toBe(true)
+    } finally {
+      chmodSync(sub, 0o755)
+    }
+    const again = make({}, base).c
+    expect((await again.rollback(step.id)).verified).toBe(true)
+    expect(readFileSync(path, 'utf8')).toBe('flat')
+    expect((await again.redo(step.id)).verified).toBe(true)
+    expect(readFileSync(join(path, 'first'), 'utf8')).toBe('one')
+    expect(readFileSync(join(sub, 'second'), 'utf8')).toBe('two')
+  })
+})

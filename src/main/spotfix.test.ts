@@ -1392,3 +1392,26 @@ describe('files a checkpoint leaves out', () => {
     expect(done.rounds[0]!.error).toBeUndefined()
   }, 30_000)
 })
+
+describe('a folder exchanged with a file in Spot fix', () => {
+  it('stops Undo at a blocked replacement, names the path and can finish later', async () => {
+    const { engine, project } = makeHarness({
+      startFiles: { 'data/a': 'first', 'data/b': 'second' },
+      apply: (cwd) => {
+        rmSync(join(cwd, 'data'), { recursive: true })
+        writeFileSync(join(cwd, 'data'), 'agent')
+      }
+    })
+    const done = await settle(engine, (await engine.start(request())).id)
+    const data = join(project, 'data')
+    writeFileSync(data, 'mine')
+    const stopped = await engine.undo(done.id)
+    expect(stopped.status).toBe('review')
+    expect(stopped.undoNote).toContain('data')
+    expect(readFileSync(data, 'utf8')).toBe('mine')
+    writeFileSync(data, 'agent')
+    expect((await engine.undo(done.id)).status).toBe('undone')
+    expect(readFileSync(join(data, 'a'), 'utf8')).toBe('first')
+    expect(readFileSync(join(data, 'b'), 'utf8')).toBe('second')
+  }, 30_000)
+})

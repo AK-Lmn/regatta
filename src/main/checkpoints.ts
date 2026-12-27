@@ -31,6 +31,7 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -705,6 +706,8 @@ function wasUnrecorded(unrecorded: Set<string> | undefined, path: string): boole
 
 function entryMatches(cur: Current, entry: TreeEntry): boolean {
   switch (entry.kind) {
+    case 'dir':
+      return cur.kind === 'dir'
     case 'absent':
       return cur.kind === 'absent'
     case 'file':
@@ -734,6 +737,8 @@ interface PlanItem {
   to: TreeEntry
   cur: Current
   extracted?: string
+  /** Only folders that must be empty before this file can take their place, deepest first. */
+  folders?: Map<string, Stats>
 }
 
 interface Registration extends OpenStep {}
@@ -2014,29 +2019,28 @@ export class Checkpoints {
   private async lookupTree(ctx: Ctx, sha: string, paths: string[]): Promise<Map<string, TreeEntry>> {
     if (!HEX.test(sha)) throw new Error('the step has no usable snapshot')
     const result = new Map<string, TreeEntry>()
-    const prefixes = new Set<string>()
     for (let i = 0; i < paths.length; i += LS_TREE_CHUNK) {
       const chunk = paths.slice(i, i + LS_TREE_CHUNK)
-      const listing = await this.gitText(ctx, ['ls-tree', '-r', '-z', '-l', sha, '--', ...chunk])
+      // Ask for trees explicitly. Inferring them from unrequested children misses a folder
+      // when the same batch asks for all its files.
+      const listing = await this.gitText(ctx, ['ls-tree', '-r', '-t', '-z', '-l', sha, '--', ...chunk])
       for (const rec of listing.split('\0')) {
         if (!rec) continue
         const m = /^(\d+) (\w+) ([0-9a-f]+) +(-|\d+)\t([\s\S]*)$/.exec(rec)
         if (!m) throw new Error('could not read the snapshot listing')
         const [, mode, type, oid, size, path] = m as unknown as [string, string, string, string, string, string]
         if (chunk.includes(path)) {
-          if (mode === '160000' || type === 'commit') result.set(path, { kind: 'gitlink' })
+          if (type === 'tree') result.set(path, { kind: 'dir' })
+          else if (mode === '160000' || type === 'commit') result.set(path, { kind: 'gitlink' })
           else if (mode === '120000') result.set(path, { kind: 'symlink', oid, size: Number(size) })
           else if (type === 'blob') result.set(path, { kind: 'file', oid, exec: mode === '100755', size: Number(size) })
           else throw new Error(`unexpected entry type ${type}`)
-        } else {
-          // Something lives below one of the asked paths: that path is a folder in this snapshot.
-          for (const asked of chunk) if (path.startsWith(`${asked}/`)) prefixes.add(asked)
         }
       }
     }
     for (const p of paths) {
       if (result.has(p)) continue
-      result.set(p, prefixes.has(p) ? { kind: 'dir' } : { kind: 'absent' })
+      result.set(p, { kind: 'absent' })
     }
     return result
   }
@@ -2093,6 +2097,33 @@ export class Checkpoints {
     return (await writersOf([abs])).has(abs)
   }
 
+  /** A folder can give way to a file only if every entry will go in this operation.
+   * Check the actual names too, including ignored files and unexpected empty folders. */
+  private replacementFolders(ctx: Ctx, path: string, files: StepFile[], deleting: Set<string>): Map<string, Stats> {
+    const expected = new Set([path])
+    for (const file of files) {
+      if (!file.path.startsWith(`${path}/`)) continue
+      for (let i = file.path.lastIndexOf('/'); i > path.length; i = file.path.lastIndexOf('/', i - 1)) {
+        expected.add(file.path.slice(0, i))
+      }
+    }
+    const folders = new Map<string, Stats>()
+    for (const dir of [...expected].sort((a, b) => b.length - a.length)) {
+      const g = this.gate(ctx.root, ctx.base, dir)
+      if (!g.ok) throw new Error(`${dir}: ${g.reason}`)
+      if (!g.st) continue
+      if (!g.st.isDirectory()) throw new Error(`${dir} is no longer a folder`)
+      const problem = attributeProblem(g.abs, false)
+      if (problem) throw new Error(`${dir}: ${problem}`)
+      for (const name of readdirSync(g.abs)) {
+        const child = `${dir}/${name}`
+        if (!expected.has(child) && !deleting.has(child)) throw new Error(`${child} must be kept`)
+      }
+      folders.set(dir, g.st)
+    }
+    return folders
+  }
+
   /**
    * Puts `item.to` in place of the current file, after re-checking that the file is still what we planned for.
    * Returns a conflict (the user's file is kept) or throws on an operational failure.
@@ -2100,6 +2131,18 @@ export class Checkpoints {
    * a reason it returns means that the file was left alone.
    */
   private async applyOne(ctx: Ctx, item: PlanItem, write: (change: () => string | null) => string | null): Promise<'applied' | { kept: string }> {
+    // The children have gone through the usual checks and journal. Never remove a directory
+    // recursively. A late arrival makes rmdir fail and leaves this replacement retryable.
+    for (const [dir, before] of item.folders ?? []) {
+      const folder = this.gate(ctx.root, ctx.base, dir)
+      if (
+        !folder.ok || !folder.st?.isDirectory() || folder.st.dev !== before.dev || folder.st.ino !== before.ino ||
+        rootIdOf(ctx.root) !== ctx.rootId || attributeProblem(folder.abs, false)
+      ) {
+        throw new Error(`the folder ${dir} changed`)
+      }
+      rmdirSync(folder.abs)
+    }
     const g = this.gate(ctx.root, ctx.base, item.file.path)
     if (!g.ok) {
       if (g.operational) throw new Error(g.reason)
@@ -2117,7 +2160,7 @@ export class Checkpoints {
       write(() => this.lastCheck(ctx, item.file.path, cur) ?? (change() || null))
 
     const to = item.to
-    if (to.kind === 'absent') {
+    if (to.kind === 'absent' || to.kind === 'dir') {
       if (cur.kind === 'absent') {
         write(() => null)
         return 'applied'
@@ -2418,16 +2461,36 @@ export class Checkpoints {
       } catch (err) {
         return refuse(`Nothing was changed: Regatta could not read this checkpoint (${errText(err)}).`)
       }
+      // A file and the contents of a folder at the same name must change together.
+      // Plan the parent first so we never look through a link that is about to go.
+      const replacements = new Map<string, string>()
+      for (const { path } of candidates) {
+        for (let i = path.length; i > 0; i = path.lastIndexOf('/', i - 1)) {
+          const p = path.slice(0, i)
+          if (fromTree.get(p)?.kind === 'dir' || toTree.get(p)?.kind === 'dir') {
+            replacements.set(path, p)
+            break
+          }
+        }
+      }
+      const parentFirst = (f: StepFile): number => Number(replacements.get(f.path) !== f.path)
+      if (replacements.size) candidates.sort((a, b) => parentFirst(a) - parentFirst(b))
+      const leaves = new Set<string>()
       mkdirSync(tmpDir, { recursive: true })
       let n = 0
       for (const f of candidates) {
         const from = fromTree.get(f.path)!
         const to = toTree.get(f.path)!
-        if (from.kind === 'dir' || from.kind === 'gitlink' || to.kind === 'dir' || to.kind === 'gitlink') {
+        if (from.kind === 'gitlink' || to.kind === 'gitlink') {
           note(f, 'kept', 'not touched: this is a folder or a nested git repository')
           continue
         }
-        const g = this.gate(root, base, f.path)
+        const parent = replacements.get(f.path)
+        // Under a file or link there are no workspace children. applyOne checks the real
+        // path again after the parent has gone, including on a retry after interruption.
+        const g = parent && leaves.has(parent)
+          ? { ok: true as const, abs: join(root, f.path), st: null }
+          : this.gate(root, base, f.path)
         if (!g.ok) {
           // A disk error is not the user's doing: stop before anything is changed.
           if (g.operational) return refuse(`Nothing was changed: ${f.path}: ${g.reason}.`)
@@ -2435,7 +2498,7 @@ export class Checkpoints {
           continue
         }
         // One file that cannot be read must not stop the roll back of the others. If the user removed it, nothing is lost.
-        if (dir === 'rollback' && leftOut.has(f.path) && !rewound.has(f.path) && this.fileState(g.abs) !== 'gone') {
+        if (dir === 'rollback' && leftOut.has(f.path) && !rewound.has(f.path) && g.st) {
           const why = step.skipped?.find((s) => s.path === f.path)?.reason
           note(f, 'kept', `not touched: checkpoints left it out${why ? ` (${why})` : ''}`)
           continue
@@ -2451,13 +2514,16 @@ export class Checkpoints {
           // A git or disk failure is not a user edit: stop before anything is changed.
           return refuse(`Nothing was changed: Regatta could not check ${f.path} (${errText(err)}).`)
         }
+        if (parent === f.path && (cur.kind === 'file' || cur.kind === 'symlink')) leaves.add(parent)
         // A user can restore the original file themselves. Only count a previous write
         // on retry if it was recorded, or a later redo could delete their file.
-        if (step.partial && rewound.has(f.path) && entryMatches(cur, to) && !entryMatches(cur, from)) {
+        // A crash just after unlinking the parent can leave the new folder still to be made.
+        const unlinked = to.kind === 'dir' && cur.kind === 'absent'
+        if (step.partial && rewound.has(f.path) && (entryMatches(cur, to) || unlinked) && !entryMatches(cur, from)) {
           note(f, verb, '')
           continue
         }
-        if (cur.kind === 'dir') {
+        if (cur.kind === 'dir' && from.kind !== 'dir') {
           note(f, 'kept', 'not touched: a folder is in the way')
           continue
         }
@@ -2465,7 +2531,7 @@ export class Checkpoints {
           note(f, 'kept', 'not touched: this is not a regular file')
           continue
         }
-        if (!entryMatches(cur, from)) {
+        if (!entryMatches(cur, from) && !(step.partial && from.kind === 'dir' && cur.kind === 'absent')) {
           note(f, 'kept', 'you edited it since')
           continue
         }
@@ -2478,7 +2544,7 @@ export class Checkpoints {
         }
         // Missing from the start snapshot does not prove a file is the step's: one an ignore rule kept out
         // of it (a rule the step then removed) was already here, so it is never deleted.
-        if (dir === 'rollback' && to.kind === 'absent' && existed.has(f.path)) {
+        if (dir === 'rollback' && (to.kind === 'absent' || to.kind === 'dir') && existed.has(f.path)) {
           note(f, 'kept', 'not touched: it was here before this step began')
           continue
         }
@@ -2514,6 +2580,26 @@ export class Checkpoints {
         }
       }
 
+      if (replacements.size) {
+        for (const [path, parent] of replacements) {
+          const conflict = outcome.get(path)
+          if (conflict?.action === 'kept') return refuse(`Nothing was changed. Cannot replace ${parent} because ${path} must be kept (${conflict.note}).`)
+        }
+        const deleting = new Set(eligible.filter((i) => i.to.kind === 'absent').map((i) => i.file.path))
+        for (const item of eligible) {
+          if (item.from.kind !== 'dir') continue
+          try {
+            item.folders = this.replacementFolders(ctx, item.file.path, step.files, deleting)
+          } catch (err) {
+            return refuse(`Nothing was changed. Cannot replace ${item.file.path} because ${errText(err)}.`)
+          }
+          item.from = { kind: 'absent' }
+          item.cur = { kind: 'absent' }
+        }
+        // Remove a blocking file before making its children, and remove children before replacing a folder.
+        eligible.sort((a, b) => Number(!!a.folders) - Number(!!b.folders))
+      }
+
       // ---- a pinned safety copy of everything about to be overwritten, and a durable record of the intent ----
       if (eligible.length > 0) {
         let pre: string
@@ -2524,7 +2610,7 @@ export class Checkpoints {
           return refuse(`Nothing was changed: Regatta could not save a safety copy first (${errText(err)}).`)
         }
         if (this.anyActive(root)) return refuse(ACTIVE_REASON)
-        const deletes = eligible.filter((i) => i.to.kind === 'absent' && i.cur.kind !== 'absent').length
+        const deletes = eligible.filter((i) => (i.to.kind === 'absent' || i.to.kind === 'dir') && i.cur.kind !== 'absent').length
         const creates = eligible.filter((i) => i.to.kind !== 'absent' && i.cur.kind === 'absent').length
         // Right for an agent that began in an empty folder, but the worst that can happen if the record were wrong.
         if (dir === 'rollback' && !deleteAll && deletes > 0 && (files - deletes + creates) * 10 < files) {
@@ -2555,6 +2641,8 @@ export class Checkpoints {
         appendFileSync(join(step.shadowDir, 'op.applied'), `\n${writeRecord(opId, path, refused)}\n`, { flush: true })
       for (const item of eligible) {
         try {
+          const parent = replacements.get(item.file.path)
+          if (parent && parent !== item.file.path && outcome.get(parent)?.action === 'kept') throw new Error(`could not replace ${parent}`)
           const res = await this.applyOne(ctx, item, (change) => {
             if (dir === 'redo') return change()
             let written = false
@@ -2577,6 +2665,8 @@ export class Checkpoints {
           if (res === 'applied') {
             applied.push(item)
             note(item.file, verb, '')
+          } else if (parent) {
+            throw new Error(res.kept)
           } else {
             note(item.file, 'kept', res.kept)
             if (res.kept === OPEN_WRITER) busy.add(item.file.path)
@@ -2592,6 +2682,10 @@ export class Checkpoints {
       const unverified = new Set<string>()
       for (const item of applied) {
         try {
+          // A restored file or link proves there can be no children under that name.
+          // The parent is itself read back below. Never look through a restored link.
+          const parent = replacements.get(item.file.path)
+          if (parent && parent !== item.file.path && item.to.kind === 'absent' && outcome.get(parent)?.action === verb) continue
           const g = this.gate(root, base, item.file.path)
           if (!g.ok || !entryMatches(await this.describeCurrent(ctx, g), item.to)) unverified.add(item.file.path)
         } catch {

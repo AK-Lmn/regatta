@@ -96,6 +96,11 @@ deleted: at the start the step lists those names (`git ls-files -o -i --exclude-
 a wholly ignored folder as one `dir/` entry, nothing read) and keeps, as `existedPaths`, the step's
 files among them.
 
+When a file or link takes the place of a folder, Roll back checks the replacement and all the recorded children
+together. It removes a blocking file or link before restoring the children. In the other direction it removes only
+empty folders, after checking and removing each recorded file. A later edit or an extra file, even an ignored one,
+stops the replacement and the result names the path. Redo and Spot fix Undo use the same checks.
+
 Before writing, take `pre = snapshot("before roll back")` so nothing is ever lost. After writing,
 read every rewound file back and compare bytes; any mismatch is reported. The result lists each file
 with its action and line counts. **Redo** applies the same rule in reverse (content at `start` goes
