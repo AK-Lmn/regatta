@@ -2,6 +2,7 @@
 
 import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, shell, systemPreferences } from 'electron'
 import { spawn } from 'node:child_process'
+import { readlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { INVOKE_CHANNELS, type EventChannels, type InvokeChannels, type SendChannels } from '../shared/ipc'
 import type { DetectedAgent, SessionStatus } from '../shared/types'
@@ -83,6 +84,31 @@ function quitEngine(engine: object): Promise<void> {
 
 const renderJobFile = renderJobFromArgv(process.argv)
 if (!renderJobFile) registerVideoScheme()
+/** What a second start tells the copy that is open already. */
+interface SecondStart {
+  /** The full path of the project it was to open, if any. */
+  project?: string
+}
+function askForLock(): boolean {
+  const project = process.env['REGATTA_CWD']
+  return app.requestSingleInstanceLock({ project: project ? resolve(project) : undefined } satisfies SecondStart)
+}
+/** Whether the lock names another program that runs. It is a link to "<computer>-<process id>", and a crash leaves it behind. */
+function otherCopyRuns(): boolean {
+  try {
+    const pid = Number(readlinkSync(join(app.getPath('userData'), 'SingletonLock')).split('-').pop())
+    return pid > 0 && pid !== process.pid && process.kill(pid, 0)
+  } catch {
+    return false
+  }
+}
+// One app data folder belongs to one copy, or both would overwrite each other's settings and run the same schedules. A
+// second start hands over to the first and ends before it reads or writes the app data. Copies with other app data can run
+// beside it, and a render process has its own.
+// Electron also says no when the lock cannot be made, for example on a full disk. So Regatta stays closed only when the lock
+// names a program that runs, and otherwise opens without one: two copies are possible then, a Regatta that never opens is
+// worse. It asks a second time first, because the other copy can have ended just after the first answer.
+const isFirst = Boolean(renderJobFile) || askForLock() || (!otherCopyRuns() && (askForLock() || !otherCopyRuns()))
 
 let win: BrowserWindow | null = null
 let shellEnv: Record<string, string> = cleanEnv(process.env)
@@ -153,6 +179,16 @@ function createWindow(): void {
   else win.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+/** Brings the window to the front, also when it is minimised, hidden or closed. */
+function showWindow(): void {
+  if (!win || win.isDestroyed()) return createWindow()
+  if (process.platform === 'darwin') app.show()
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+  app.focus({ steal: true })
+}
+
 /** The window is open but nothing would ever answer it, so say what went wrong and end, with whatever has already begun. */
 async function startFailed(err: unknown): Promise<void> {
   console.error('Regatta could not start:', err)
@@ -163,7 +199,11 @@ async function startFailed(err: unknown): Promise<void> {
 }
 
 if (renderJobFile) runRenderJob(renderJobFile)
-else app.whenReady().then(async () => {
+else if (!isFirst) {
+  console.log('Regatta is open already with the same app data, so its window comes to the front. To run both, set REGATTA_USER_DATA to another folder.')
+  app.exit(0)
+} else app.whenReady().then(async () => {
+  if (!app.hasSingleInstanceLock()) console.error('The app data folder cannot be locked, so nothing keeps a second Regatta from opening beside this one.')
   const settings = new SettingsStore(app.getPath('userData'))
   const defaultRoot = process.env['REGATTA_CWD'] || app.getPath('home')
   if (process.env['REGATTA_CWD']) settings.setWorkspace(process.env['REGATTA_CWD'])
@@ -181,6 +221,21 @@ else app.whenReady().then(async () => {
 
   buildMenu((command) => send('app:command', { command }))
   createWindow()
+
+  let shutdown: 'none' | 'running' | 'done' = 'none'
+  let again = false
+  app.on('second-instance', (_event, _args, _folder, start) => {
+    const { project } = (start ?? {}) as SecondStart
+    if (project) {
+      settings.setWorkspace(project)
+      send('workspace:changed', settings.workspace(defaultRoot))
+    }
+    if (shutdown === 'none') return showWindow()
+    // This copy is about to end, so it opens once more after that. The next one gets the variables of this one.
+    if (project) process.env['REGATTA_CWD'] = project
+    if (!again) app.relaunch()
+    again = true
+  })
 
   shellEnv = await loadShellEnv()
   agents = await detectAgents(shellEnv, { includeFake: isTest, appPath: app.getAppPath() })
@@ -215,7 +270,10 @@ else app.whenReady().then(async () => {
     if (channel === 'session:removed') lastStatus.delete((payload as EventChannels['session:removed']).id)
   }
 
+  // A copy with app data of its own keeps its checkpoints there, so that no two copies ever write one store.
+  const ownCheckpoints = process.env['REGATTA_USER_DATA'] ? join(app.getPath('userData'), 'checkpoints') : null
   const checkpoints = new Checkpoints({
+    ...(ownCheckpoints ? { baseDir: () => ownCheckpoints } : {}),
     emitChanged: (sessionId) => send('checkpoints:changed', { sessionId }),
     log: (message) => console.error(`[checkpoints] ${message}`)
   })
@@ -266,7 +324,6 @@ else app.whenReady().then(async () => {
 
   // The budget guard needs the sessions (for Usage), so it comes after them, and before every engine that runs
   // agents headless. Usage is read lazily, when a run starts or states are asked for.
-  let shutdown: 'none' | 'running' | 'done' = 'none'
   const budgets = new BudgetGuard({
     isQuitting: () => shutdown !== 'none',
     dataDir: app.getPath('userData'),
@@ -511,7 +568,7 @@ else app.whenReady().then(async () => {
   const storageDeps: StorageDeps = {
     dataDir: app.getPath('userData'),
     worktreesDir: worktreesDir(),
-    checkpointsDir: join(app.getPath('home'), '.regatta', 'checkpoints'),
+    checkpointsDir: ownCheckpoints ?? join(app.getPath('home'), '.regatta', 'checkpoints'),
     accountsDir: accounts.root(),
     inUse: () =>
       [

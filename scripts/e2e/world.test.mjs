@@ -146,16 +146,18 @@ export default async function world() {
     t.check('the call is in the log', t.standinCalls().includes('ssh -G regatta-e2e-alias'))
   })
 
-  await t.step('checkpoints are written into the fake home', async () => {
+  await t.step('checkpoints are written into the app data of this run', async () => {
     await t.startAgent('Test Agent')
     await t.typeInto(1, 'add a login form')
     await t.waitForState(1, 'working', 6000)
     await t.waitForState(1, 'idle', 9000)
     const root = realpathSync(repo)
     const key = createHash('sha1').update(root).digest('hex').slice(0, 12)
-    const folder = join(t.home, '.regatta', 'checkpoints', key)
-    t.check('this project has a checkpoint folder in the fake home', existsSync(folder), folder)
-    t.check('it is the only project there', readdirSync(join(t.home, '.regatta', 'checkpoints')).join() === key, readdirSync(join(t.home, '.regatta', 'checkpoints')).join())
+    const store = join(t.profile, 'checkpoints')
+    const folder = join(store, key)
+    t.check('this project has a checkpoint folder there', existsSync(folder), folder)
+    t.check('it is the only project there', readdirSync(store).join() === key, readdirSync(store).join())
+    t.check('and nothing is in the place of the installed app', !existsSync(join(t.home, '.regatta', 'checkpoints')))
     await t.shot('02-checkpoints')
   })
 

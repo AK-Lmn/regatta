@@ -732,7 +732,12 @@ export class SpotFixEngine {
         continue
       }
       // The card has asked before Undo, and it has no second question for a round that made nearly every file.
-      const res = await this.deps.checkpoints.rollback(round.stepId, true, true)
+      const res = await this.deps.checkpoints.rollback(round.stepId, true, true).catch((err: unknown): RollbackResult => {
+        const error = err instanceof Error ? err.message : String(err)
+        // The list of checkpoints is limited, so an old step can be gone.
+        const why = error === `Checkpoint step ${round.stepId} not found` ? 'its checkpoint is not in the list any more' : error
+        return { stepId: round.stepId!, files: [], verified: false, summary: why, refused: why, direction: 'rollback' }
+      })
       results.push(res)
       if (res.refused) {
         stopped = `Stopped at round ${n}: ${res.refused.replace(/\.$/, '')}. Older rounds were left as they are.`
