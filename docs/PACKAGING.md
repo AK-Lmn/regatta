@@ -43,7 +43,7 @@ binary launch on this Mac.
 What that means in practice:
 
 - An app you just built on your own Mac opens normally: `open dist/mac-arm64/Regatta.app`, or run
-  the packaged e2e check below.
+  the packaged e2e check below. Quit an installed Regatta first, or its window comes to the front instead.
 - A copy someone **downloaded** carries the quarantine flag, so Gatekeeper blocks a plain double
   click. To open it the first time: try to open it once, then go to System Settings > Privacy &
   Security and click Open Anyway. On macOS 14 and older, right clicking the app and choosing Open

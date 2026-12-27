@@ -57,6 +57,8 @@ npm ci
 npm run dev
 ```
 
+Quit an installed Regatta first: both use the same app data, so only one of them can be open. [CONTRIBUTING.md](CONTRIBUTING.md) says how to have both open.
+
 Other scripts in `package.json`:
 
 ```sh
