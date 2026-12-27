@@ -775,7 +775,12 @@ describe('a worktree add that fails after it made something', () => {
       expect(existsSync(harness.worktrees) ? readdirSync(harness.worktrees).filter((n) => n !== '.regatta-trash') : [], pattern).toEqual([])
       expect(await listTrash(harness.worktrees), pattern).toEqual([])
       expect(sh(['worktree', 'list'], harness.repo).trim().split('\n'), pattern).toHaveLength(1)
-      expect(branches(harness.repo), pattern).toEqual([])
+      // With the baseline's add failing no lane ever runs, so no branch exists; with a check's add
+      // failing both lanes ran and committed, and Empty trash keeps both branches (their commits are
+      // on no other ref, the heat was discarded, not merged).
+      expect(branches(harness.repo), pattern).toEqual(
+        pattern === '*-base' ? [] : [`regatta/heat-${id}-claude`, `regatta/heat-${id}-codex`]
+      )
       expect(harness.engine.busyPaths(), pattern).toEqual([])
     }
   }, 120000)

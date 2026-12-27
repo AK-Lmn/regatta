@@ -1337,10 +1337,12 @@ describe('a commit made on a detached head in a run\'s folder', () => {
     expect(sh(['status', '--porcelain'], folder).trim()).toBe('')
 
     await harness.engine.discard(run.id)
-    // A stash is popped or dropped one day, so it holds nothing: a keep commit does. Emptying the trash removes the folder and branch.
+    // A stash is popped or dropped one day, so it holds nothing: a keep commit does. Emptying the trash
+    // removes the folder; the branch stays, because the run was discarded, not merged, so its tested
+    // commit is on no other branch or tag.
     expect(existsSync(folder)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    expect(branches(harness.repo)).toEqual([run.branch])
     expect(harness.engine.busyPaths()).toEqual([])
 
     sh([...IDENTITY, 'stash', 'pop'], harness.repo)

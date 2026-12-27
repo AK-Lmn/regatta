@@ -122,7 +122,9 @@ describe('what a run keeps instead of removing', () => {
       else await h.engine.discard(run.id)
       expect(existsSync(run.worktree!)).toBe(false)
       expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-      expect(regattaBranches(h.repo)).toEqual([])
+      // Merged, the run's commit is on main and the branch goes; discarded, it is on no other ref
+      // and Empty trash keeps the branch.
+      expect(regattaBranches(h.repo)).toEqual(how === 'merge' ? [] : [run.branch])
       // Nothing holds that commit but the keep commit made before the folder went, through expiry and collection.
       sh(['reflog', 'expire', '--expire=now', '--all'], h.repo)
       sh(['gc', '--prune=now', '--quiet'], h.repo)
@@ -148,7 +150,8 @@ describe('what a run keeps instead of removing', () => {
     await h.engine.discard(run.id)
     expect(existsSync(folder)).toBe(false)
     expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(regattaBranches(h.repo)).toEqual([])
+    // The run was discarded, not merged, so its commit is on no other branch or tag: the branch stays.
+    expect(regattaBranches(h.repo)).toEqual([run.branch])
 
     // What the user does next: pops the stash, and lets git collect what nothing else holds.
     sh([...IDENTITY, 'stash', 'pop'], h.repo)
@@ -159,7 +162,7 @@ describe('what a run keeps instead of removing', () => {
     expect(sh(['show', `${lost}:detached.txt`], h.repo)).toBe('made on a detached HEAD, and nowhere else\n')
   }, LONG)
 
-  it('moves a run worktree to the trash on discard, without ever merging, and emptying the trash removes its branch', async () => {
+  it('moves a run worktree to the trash on discard, without ever merging, and emptying the trash keeps its branch', async () => {
     const h = writerHarness()
     const run = await endedRun(h)
     const before = head(h.repo)
@@ -172,8 +175,12 @@ describe('what a run keeps instead of removing', () => {
     expect(sh(['rev-parse', `${branchKeepRef(h, run.id)}^1`], h.repo).trim()).toBe(tip)
     expect(keepHolds(h.repo, tip)).toBe(true)
     expect(worktreeCount(h.repo)).toBe(2)
-    expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(regattaBranches(h.repo)).toEqual([])
+    const emptied = await emptyTrash(h.worktrees)
+    expect(emptied.outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
+    // The run was discarded, not merged, so its commit is on no other branch or tag: the branch stays.
+    expect(emptied.outcomes[0]?.branchDeleted).toBe(false)
+    expect(emptied.outcomes[0]?.reason).toContain('no other branch or tag contains its latest commit')
+    expect(regattaBranches(h.repo)).toEqual([run.branch])
     expect(worktreeCount(h.repo)).toBe(1)
     untouched(h, before)
     expect(existsSync(join(h.repo, 'DONE.txt'))).toBe(false)
@@ -214,7 +221,9 @@ describe('what a run keeps instead of removing', () => {
     const run = await endedRun(h)
     await h.engine.discard(run.id)
     expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    // The user makes a new worktree on a new branch with the very same names, then a second discard comes.
+    // Empty trash kept the run's branch (its commit is on no other ref), so the user deletes it
+    // before making a new worktree on a new branch with the very same names.
+    sh(['branch', '-D', run.branch!], h.repo)
     sh(['worktree', 'add', '-b', run.branch!, run.worktree!, 'main'], h.repo)
     writeFileSync(join(run.worktree!, 'MINE.txt'), 'mine\n')
     const theirs = sh(['rev-parse', run.branch!], h.repo).trim()
@@ -293,8 +302,9 @@ describe('discarding keeps a copy of the run work', () => {
     expect(h.emitted.at(-1)?.notes).toContain(sentence)
 
     expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(regattaBranches(h.repo)).toEqual([])
-    // Everything git would have given back by itself is gone: the deleted branch's reflog, then every unreachable object.
+    // The branch stays: the run was stopped and discarded, not merged, so its commit is on no other ref.
+    expect(regattaBranches(h.repo)).toEqual([run.branch])
+    // Everything git would have given back by itself is gone: every reflog is expired, then every unreachable object.
     sh(['reflog', 'expire', '--expire=now', '--all'], h.repo)
     sh(['gc', '--prune=now', '--quiet'], h.repo)
     expect(sh(['cat-file', '-t', work], h.repo).trim()).toBe('commit')
@@ -536,7 +546,8 @@ describe('programs a run could not stop', () => {
       expect(existsSync(stuck.pidFile)).toBe(true)
       expect(worktreeCount(h.repo)).toBe(3)
       expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-      expect(regattaBranches(h.repo)).toEqual([])
+      // The run was discarded, not merged, so its commit is on no other ref: the branch stays.
+      expect(regattaBranches(h.repo)).toEqual([run.branch])
       expect(worktreeCount(h.repo)).toBe(2)
     } finally {
       stuck.kill()

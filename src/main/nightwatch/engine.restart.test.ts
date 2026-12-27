@@ -317,7 +317,8 @@ describe('merging and discarding after a restart', () => {
     expect(existsSync(run.worktree!)).toBe(false)
     expect(branches(harness.repo)).toEqual([run.branch])
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // The run was discarded, not merged, so its tested commit is on no other branch or tag: the branch stays.
+    expect(branches(harness.repo)).toEqual([run.branch])
     await expect(next.discard(run.id)).rejects.toThrow('That run has already been merged or discarded.')
     await expect(restart(harness).discard(run.id)).rejects.toThrow('That run has already been merged or discarded.')
   }, 90000)
@@ -385,7 +386,8 @@ describe('merging and discarding after a restart', () => {
     expect(existsSync(run.worktree!)).toBe(false)
     expect(readdirSync(harness.worktrees)).toEqual(['.regatta-trash'])
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // The run was discarded, not merged, so its tested commit is on no other branch or tag: the branch stays.
+    expect(branches(harness.repo)).toEqual([run.branch])
     // A new night uses the folder that is set now.
     next.addTask(task('another task'))
     await next.schedule('now')
@@ -492,7 +494,9 @@ describe('merging and discarding after a restart', () => {
     expect(existsSync(old.worktree!)).toBe(false)
     expect(existsSync(latest.worktree!)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(2)
-    expect(branches(harness.repo)).toEqual([])
+    // The merged run's commit is on main and its branch goes; the discarded run's commit is on no
+    // other branch or tag, so Empty trash keeps that branch.
+    expect(branches(harness.repo)).toEqual([latest.branch])
   }, 120000)
 })
 
@@ -525,7 +529,9 @@ describe('a record made before the device number was left out of worktree identi
       else await next.discard(run.id)
       expect(existsSync(run.worktree!)).toBe(false)
       expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-      expect(branches(harness.repo)).toEqual([])
+      // Merged, the run's commit is on main and the branch goes; discarded, it is on no other ref
+      // and Empty trash keeps the branch.
+      expect(branches(harness.repo)).toEqual(how === 'merge' ? [] : [run.branch])
       expect(next.busyPaths()).toEqual([])
     }
   }, 120000)
@@ -977,7 +983,8 @@ describe('quitting', () => {
     await next.discard(run.id)
     expect(existsSync(run.worktree!)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // The run was stopped and discarded, not merged, so its tested commit is on no other ref: the branch stays.
+    expect(branches(harness.repo)).toEqual([run.branch])
   }, 90000)
 
   it('starts no run when the app quits during the baseline', async () => {
