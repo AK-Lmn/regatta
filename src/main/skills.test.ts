@@ -182,6 +182,30 @@ describe('importable', () => {
     expect(byName['Single']).toBe('Reads a change.')
   })
 
+  it('decodes escaped quotes in single and double quoted front matter', async () => {
+    const { store, home } = setup()
+    const file = writeSkillFile(
+      home,
+      'quoted',
+      '---\nname: \'It\'\'s helpful\'\ndescription: "First line\\nSecond \\"quoted\\" line"\n---\nBody.\n'
+    )
+    const found = await store.importable()
+    expect(found).toHaveLength(1)
+    expect(found[0]!.name).toBe("It's helpful")
+    expect(found[0]!.description).toBe('First line\nSecond "quoted" line')
+    const imported = await store.import(file)
+    expect(imported[0]!.name).toBe("It's helpful")
+    expect(imported[0]!.description).toBe('First line\nSecond "quoted" line')
+  })
+
+  it('keeps an indented divider inside a block scalar in the front matter', async () => {
+    const { store, home } = setup()
+    writeSkillFile(home, 'blocked', '---\nname: Blocked\ndescription: |\n  first\n  ---\n  last\n---\nBody.\n')
+    const found = await store.importable()
+    expect(found).toHaveLength(1)
+    expect(found[0]!.description).toBe('first\n---\nlast')
+  })
+
   it('falls back to the folder name when there is no front matter', async () => {
     const { store, home } = setup()
     writeSkillFile(home, 'plain', 'Just a body, no front matter.\n')
