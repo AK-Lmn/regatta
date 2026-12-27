@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { AGENTS } from '../shared/agents'
@@ -341,6 +341,69 @@ describe('BudgetGuard', () => {
       ledger: Record<string, unknown>
     }
     expect(saved.ledger[oldDay]).toBeUndefined()
+  })
+
+  describe('when budgets.json cannot be read', () => {
+    const file = (name = 'budgets.json'): string => join(dataDir, name)
+    const read = (name: string): Promise<string> => readFile(file(name), 'utf8')
+    const files = async (): Promise<string[]> => (await readdir(dataDir)).sort()
+
+    it.each([
+      ['a comma too many', '{ "daily": { "claude": 5000, } }'],
+      ['an empty file', ''],
+      ['JSON that is no budgets file', '[5000]']
+    ])('keeps a copy before the first save: %s', async (_name, text) => {
+      await writeFile(file(), text)
+      const { guard } = makeGuard()
+      expect(guard.prefs()).toEqual({ daily: {}, broken: { copy: file('budgets.json.broken') } })
+      expect(await read('budgets.json.broken')).toBe(text)
+      expect(await read('budgets.json')).toBe(text)
+
+      guard.set('claude', 700)
+      expect(await read('budgets.json.broken')).toBe(text)
+      expect(makeGuard().guard.prefs()).toEqual({ daily: { claude: 700 } })
+      expect(await files()).toEqual(['budgets.json', 'budgets.json.broken'])
+    })
+
+    it('never writes over an older copy, and copies the same file only once', async () => {
+      for (const text of ['first', 'second', 'second', 'third']) {
+        await writeFile(file(), text)
+        makeGuard()
+      }
+      expect(await files()).toEqual(['budgets.json', 'budgets.json.broken', 'budgets.json.broken-2', 'budgets.json.broken-3'])
+      expect(await read('budgets.json.broken')).toBe('first')
+      expect(await read('budgets.json.broken-2')).toBe('second')
+      expect(makeGuard().guard.prefs().broken).toEqual({ copy: file('budgets.json.broken-3') })
+    })
+
+    it('leaves the broken file alone while no copy can be made', async () => {
+      await writeFile(file(), 'broken')
+      await chmod(file(), 0o000)
+      const { guard } = makeGuard()
+      expect(guard.set('claude', 700)).toEqual({ daily: { claude: 700 }, broken: { copy: null } })
+      expect(await files()).toEqual(['budgets.json'])
+
+      await chmod(file(), 0o600)
+      expect(await read('budgets.json')).toBe('broken')
+      expect(guard.set('claude', 800).broken).toEqual({ copy: file('budgets.json.broken') })
+      expect(await read('budgets.json.broken')).toBe('broken')
+      expect(makeGuard().guard.prefs()).toEqual({ daily: { claude: 800 } })
+    })
+
+    it('saves again once a broken file that could not be copied is gone', async () => {
+      await writeFile(file(), 'broken')
+      await chmod(file(), 0o000)
+      const { guard } = makeGuard()
+      await rm(file())
+      guard.set('claude', 700)
+      expect(makeGuard().guard.prefs()).toEqual({ daily: { claude: 700 } })
+    })
+
+    it('says nothing when the file is missing, because that is the first start', async () => {
+      const { guard } = makeGuard()
+      expect(guard.prefs()).toEqual({ daily: {} })
+      expect(await files()).toEqual([])
+    })
   })
 
   it('refuses to start a run when the agent is already past its daily budget', async () => {
