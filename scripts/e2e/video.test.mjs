@@ -68,10 +68,8 @@ async function pictureOnScreen(t, area) {
       const x1 = Math.min(width, Math.floor((args.area.x + args.area.w) * sx))
       const y0 = Math.max(0, Math.ceil(args.area.y * sy))
       const y1 = Math.min(height, Math.floor((args.area.y + args.area.h) * sy))
-      let minX = x1
-      let maxX = -1
-      let minY = y1
-      let maxY = -1
+      const rows = new Uint32Array(y1 - y0)
+      const cols = new Uint32Array(x1 - x0)
       let bright = 0
       for (let y = y0; y < y1; y++) {
         const row = y * width * 4
@@ -81,16 +79,31 @@ async function pictureOnScreen(t, area) {
           const g = bitmap[i + 1]
           const r = bitmap[i + 2]
           const peak = r > g ? (r > b ? r : b) : g > b ? g : b
-          if (peak > 6) {
-            if (x < minX) minX = x
-            if (x > maxX) maxX = x
-            if (y < minY) minY = y
-            if (y > maxY) maxY = y
+          if (peak > 20) {
+            rows[y - y0]++
+            cols[x - x0]++
             if (peak > 170) bright++
           }
         }
       }
-      if (maxX < 0) return null
+      // One stray compositing pixel must not move the edge. A real edge of these scenes is a line of them.
+      const rowNeed = Math.max(4, Math.floor((x1 - x0) * 0.02))
+      const colNeed = Math.max(4, Math.floor((y1 - y0) * 0.02))
+      let minX = x1
+      let maxX = -1
+      let minY = y1
+      let maxY = -1
+      for (let x = 0; x < cols.length; x++) {
+        if (cols[x] < colNeed) continue
+        if (x0 + x < minX) minX = x0 + x
+        if (x0 + x > maxX) maxX = x0 + x
+      }
+      for (let y = 0; y < rows.length; y++) {
+        if (rows[y] < rowNeed) continue
+        if (y0 + y < minY) minY = y0 + y
+        if (y0 + y > maxY) maxY = y0 + y
+      }
+      if (maxX < 0 || maxY < 0) return null
       return {
         left: (minX - x0) / sx,
         top: (minY - y0) / sy,
