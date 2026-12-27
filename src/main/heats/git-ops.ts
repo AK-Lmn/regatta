@@ -405,6 +405,25 @@ export async function projectPrefix(cwd: string): Promise<string> {
   return (await git(['rev-parse', '--show-prefix'], cwd)).replace(/\n$/, '')
 }
 
+/**
+ * Git reports a physical project prefix in the original checkout. The commit can have a link
+ * there instead. Check each directory before creating children or starting a process in it.
+ */
+export function worktreeProjectFolder(worktree: string, prefix: string): string {
+  if (!lstatSync(worktree).isDirectory()) throw new Error(`The worktree folder at ${worktree} was replaced.`)
+  let folder = worktree
+  for (const part of prefix.split('/')) {
+    if (!part) continue
+    if (part === '.' || part === '..') throw new Error('Invalid project folder in the worktree.')
+    folder = join(folder, part)
+    const entry = lstatSync(folder, { throwIfNoEntry: false })
+    if (!entry) mkdirSync(folder)
+    else if (entry.isSymbolicLink()) throw new Error(`The project folder in the worktree goes through a symlink at ${folder}.`)
+    else if (!entry.isDirectory()) throw new Error(`The project needs a folder at ${folder}, but a file is there.`)
+  }
+  return folder
+}
+
 /** The top folder of the working tree that `cwd` is in. */
 export async function repoTop(cwd: string): Promise<string> {
   return (await git(['rev-parse', '--show-toplevel'], cwd)).trim()

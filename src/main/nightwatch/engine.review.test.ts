@@ -4,7 +4,7 @@
 // git helpers are wrapped so a test can act at the exact moment between two steps.
 
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -498,6 +498,25 @@ describe('the history limit', () => {
 })
 
 describe('a project opened below the top of its repository', () => {
+  it('refuses a committed link before the baseline or agent writes in another folder', async () => {
+    const h = makeHarness({ layout: 'newapp' })
+    const other = temp('regatta-night-other-')
+    rmSync(h.root, { recursive: true })
+    symlinkSync(other, h.root)
+    sh(['add', 'app'], h.repo)
+    sh([...IDENTITY, 'commit', '-m', 'link another project'], h.repo)
+    rmSync(h.root)
+    mkdirSync(h.root)
+
+    await runNight(h, [task('change the app', 'claude', [
+      { name: 'where', command: 'echo checked > checked.txt', kind: 'required' }
+    ])])
+    expect(readdirSync(other)).toEqual([])
+    expect(h.runs).toEqual([])
+    expect(runOf(h.engine).status).toBe('failed')
+    expect(runOf(h.engine).note).toContain('symlink')
+  }, 120000)
+
   it('runs the agent and every check in the project folder of each worktree, and merges the result', async () => {
     const where = join(temp('regatta-night-review-where-'), 'folders.txt')
     const checks: CheckSpec[] = [...CHECKS, { name: 'where', command: `pwd -P >> '${where}'`, kind: 'required' }]

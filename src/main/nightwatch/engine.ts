@@ -62,7 +62,8 @@ import {
   testsEditedBetween,
   trashOwnedWorktree,
   worktreeAddCreatedBranch,
-  worktreeIdentity
+  worktreeIdentity,
+  worktreeProjectFolder
 } from '../heats/git-ops'
 import type { BranchDeletion, CapturedTarget, DiffStat, MergeOutcome, ModulesClone, OwnedWorktree, ProvidedModules, WorktreeRemoval } from '../heats/git-ops'
 import { repoLockKey, withRepoLock } from '../heats/repo-lock'
@@ -1432,9 +1433,7 @@ export class NightWatch {
    * (the one place the shared exemption looks, and Node finds it from any folder below).
    */
   private workFolder(runtime: NightRuntime, worktree: string): string {
-    const folder = runtime.prefix ? join(worktree, runtime.prefix) : worktree
-    mkdirSync(folder, { recursive: true })
-    return folder
+    return worktreeProjectFolder(worktree, runtime.prefix)
   }
 
   /**

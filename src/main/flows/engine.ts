@@ -43,7 +43,8 @@ import {
   sameWorktree,
   trashOwnedWorktree,
   worktreeAddCreatedBranch,
-  worktreeIdentity
+  worktreeIdentity,
+  worktreeProjectFolder
 } from '../heats/git-ops'
 import type { CapturedTarget, DiffStat, ModulesClone } from '../heats/git-ops'
 import type { SuperviseOptions } from '../heats/procgroup'
@@ -572,8 +573,6 @@ export class FlowEngine {
     const env = this.deps.env()
     const owned = this.owned.get(run.id) ?? null
     const root = owned?.root ?? resolve(this.deps.root())
-    // An isolated run works in the matching folder of its worktree, so a project opened below the top of the repository stays below it.
-    const cwd = owned ? folderIn(owned.worktree, owned.prefix) : root
     // The run's own copy of the project's dependencies, so an agent can run the project's tests in it.
     if (owned) await this.provideFor(runtime, owned, owned.worktree, true)
     let previous = ''
@@ -604,11 +603,9 @@ export class FlowEngine {
           continue
         }
         if (step.kind === 'agent') {
-          if (owned) {
-            // Never run an agent in a folder that is not the one this run made (the user may have replaced it).
-            assertOwnFolder(owned)
-            mkdirSync(cwd, { recursive: true })
-          }
+          // Check again for every step. An earlier agent may have changed the folder.
+          if (owned) assertOwnFolder(owned)
+          const cwd = owned ? worktreeProjectFolder(owned.worktree, owned.prefix) : root
           const detected = this.agentFor(step.agent)
           const lines: string[] = []
           this.ensureNotQuitting()
@@ -745,11 +742,9 @@ export class FlowEngine {
     }
     const identity = made.identity
     try {
-      const folder = folderIn(path, owned.prefix)
-      mkdirSync(folder, { recursive: true })
       await this.provideFor(runtime, owned, path, false)
       const before = await trackedSnapshot(path)
-      const outcome = await shell(folder, path)
+      const outcome = await shell(worktreeProjectFolder(path, owned.prefix), path)
       if (outcome.code === 0 && outcome.problem === null && !runtime.cancelled) {
         outcome.problem = await this.changedByCheck(owned, path, tip, before)
       }
@@ -1453,11 +1448,6 @@ function asParked(value: unknown, runId: string): KeptCopy[] {
     }
   }
   return copies
-}
-
-/** The matching folder of a worktree for a project that sits `prefix` below the top of the repository. */
-function folderIn(base: string, prefix: string): string {
-  return prefix ? join(base, prefix) : base
 }
 
 /** True when the folder at the run's path is still the worktree git made for it (old records of the same folder count). */
