@@ -84,6 +84,9 @@ is there when the user presses Enter, and only has to store what changed since. 
 quitting stops it. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
 came, the store is removed the next time a pane opens anywhere.
 
+**Quitting in the middle of a turn.** The panes close, so their turns end there. Quitting waits for their closing snapshots,
+as part of the 6 seconds it gives everything at most. Cut short, the turn would be a failed checkpoint after the restart.
+
 **A snapshot that takes too long.** The first prompt waits 30 seconds at most, then the agent starts without a
 checkpoint, and so do the next prompts in that folder, at once, until the snapshot is through. When git reaches its time
 limit (120 seconds), the next prompt tries again if the folder was recorded in time before: then the computer was
@@ -148,6 +151,50 @@ the roll backs left there: the `start` of this step, or that of an older step wh
 A restore writes a copy beside the file (`.regatta-<12 hex>.tmp`) and then puts it in place. After a crash the next start
 removes such copies from the folders of the unfinished operation, before anything takes them for a file of the user.
 
+**Steps come off a file in order.** Any step that is kept can be rolled back, also one of last week with others after it. For
+each file, Regatta looks which steps changed it later. If what is on disk is what such a step left, and that step is not
+rolled back, the file stays and the result names the step. The other files go back.
+
+- This holds as well when the later step left the same content as this one: a file that a second agent wrote again is the
+  work of that agent, although it looks like the version of the first.
+- A later change that the user took back by hand is not on disk any more, so it holds nothing up. What the user changed is
+  kept as before, and called that.
+- "Later" is the order in which the steps were recorded, not the clock, which can be changed. Each step gets a number when it
+  is saved (`order`), and a roll back notes the next one (`rolledBackOrder`). Within one store that decides.
+- Steps of other stores of the folder count, and those of folders inside and around it. Two stores have no common order that is
+  certain, for example with a second Regatta. There a step came before only when both the number and the clock say so.
+- When it cannot be told, the other step counts as later. A file that is kept without need is still there. One that is
+  overwritten is not.
+- What the other steps left is asked from git as one list of names per store, by blob id, without reading a file. If a store
+  cannot answer, the files its later steps changed stay.
+- A later turn that could not be recorded has no files to compare. It holds nothing up, since then nothing could be rolled back
+  any more, but the preview and the result name it (`unrecorded`), and it is in the list of the project.
+- The step remembers which files it waits for (`laterPaths`). When the later step is rolled back, Retry gives back the rest.
+  Until then the step names the newest one that holds them. When that one is rolled back, it only offers Retry.
+- A later step that cannot be rolled back itself, such as one of two agents that worked at once, never comes off. The file stays
+  for good, also when others changed it after that. The step says so and offers no Retry for it. The same goes for a later
+  step that is not kept any more. A redo does not wait for such a step either.
+- Redo goes the other way. If an older step that changed the same file is rolled back too, the redo is refused and names it:
+  that one first. What a step made that began after the roll back stays. The step remains rolled back for the files a redo
+  left to a later step, so Retry can finish it once that one is rolled back.
+
+Why not refuse a step in the middle altogether: often the later steps have nothing to do with it, and the user would have to
+undo a good day of work to get rid of one bad step. Why not write over the later version after a question: Redo of the older
+step could not bring the later one back, only the hidden safety copy has it.
+
+**The preview** is the roll back itself, stopped before the safety copy, with the same lookups and
+checks. It reads the saved copies too, so a damaged one is found here. It changes no file of the project and no step. The roll back gets the list of files the user agreed to. If another one would change by then, all of
+it is refused. A file that was edited in between stays, and the result says so.
+
+`order`, `rolledBackAt`, `rolledBackOrder`, `unsure` and `laterPaths` are new in `steps.json`. Versions up to 0.1.7 do not know
+them, and drop them when they save the list. Such a list was sorted by the time the steps ended, so their place in it gives
+the order (`order` of 0 and less). A step whose times overlap those of another one there is `unsure`: it counts as later than
+any other step. Not so two `shared` steps of different panes: they overlap because two agents worked at once, which says
+nothing against the clock. If the end of one of them is before its own start, both stay `unsure`. `order` of 0 and less alone
+never makes a step an earlier one, the times have to agree: it could be damage. A number that is not whole or far too large
+counts as missing. When the time of a roll back is missing, a redo counts every step as later that is not surely older than
+the step itself: of the same store, before it in the list, and over before it began.
+
 Before writing, take `pre = snapshot("before roll back")` so nothing is ever lost. After writing,
 read every rewound file back and compare bytes; any mismatch is reported. The result lists each file
 with its action and line counts. **Redo** applies the same rule in reverse (content at `start` goes
@@ -155,15 +202,23 @@ back to `end`) for the files that were rewound.
 
 ## IPC
 
-`checkpoints:list (sessionId) -> Step[]`, `checkpoints:rollback (stepId) -> RollbackResult`,
+`checkpoints:list (sessionId) -> Step[]`, `checkpoints:project (cwd) -> Step[]`, `checkpoints:preview (stepId) -> RollbackResult`,
+`checkpoints:rollback (stepId, deleteAll, agreed) -> RollbackResult`,
 `checkpoints:redo (stepId) -> RollbackResult`, event `checkpoints:changed { sessionId }`.
 
 ## UI
 
 Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time, files and +/- totals).
+"Whole project" shows every step that is kept for the folder of the pane: of the other panes, of closed ones and from before a
+restart, in one list, since the order matters for a roll back. Each says which agent it was, and its files open on request. A
+pane without steps of its own opens on that list. Quick actions (Cmd+K) has it too, for the project folder, without a pane.
+Only what is in `steps.json` is read for it. A step that could not be saved is in it too, and says so. A lane or another folder
+has its own list. But a step of a folder inside or around this one is listed here as well, with that folder, when it changed the
+same files, or when it is a later one that could not be recorded: a roll back never names a step that is not in the list.
+
 A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than 50 MB) and 2 more.
 A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the waiting colour
-otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation listing what will be rewound and
-what will be kept. When it would delete nearly every file, the panel says how many and has a "Delete 120 files" button
+otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation with the preview: what goes
+back, what will be deleted and what stays, with the reason and the later step it belongs to. When it would delete nearly every file, the panel says how many and has a "Delete 120 files" button
 for it. The result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or "kept: you edited it since"
 badge, a note that HEAD, the index and branches were not touched, and a Redo button.

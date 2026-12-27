@@ -17,6 +17,13 @@ export interface SkippedItem {
   changed?: boolean
 }
 
+export interface HeldFiles {
+  files: number
+  /** The prompt of the step that holds them, the newest one if there are several. */
+  label?: string
+  several?: boolean
+}
+
 export interface CheckpointStep {
   id: string
   sessionId: string
@@ -43,6 +50,14 @@ export interface CheckpointStep {
   partial?: boolean
   /** Which operation a partial step was left in the middle of: Retry continues this one. */
   partialDirection?: 'rollback' | 'redo'
+  /** Rolled back except for this many files, which later steps had changed too. They can follow once those are rolled back. */
+  waiting?: number
+  /** Those of them that later steps still hold. Not set when none does any more. */
+  waitsFor?: HeldFiles
+  /** Files that stay for good: because of later steps that cannot be rolled back or, without a label, are not kept any more. */
+  staying?: HeldFiles[]
+  /** In the list of a project: where the step worked, when that is a folder inside or around it. */
+  folder?: string
   /** Files and folders left out of the snapshots on purpose (too big, or a build folder). */
   skipped?: SkippedItem[]
   /** How many left out files changed during the step. `skipped` names only the first hundred. */
@@ -77,6 +92,9 @@ export interface RollbackFile extends StepFile {
   note: string
   /** The file could not be written (a disk or git failure), as opposed to being kept because the user edited it. */
   error?: boolean
+  /** Kept because it is as this later step left it. */
+  /** `folder`: where it worked, when that is a folder inside or around this one. */
+  later?: { label: string; endedAt: number; folder?: string }
   /** Kept because it changed after its part was rolled back. Nothing waits for it. */
   since?: boolean
   /** What was on disk when Spot fix Undo first kept it, to see at a later try whether the user did something about it. */
@@ -96,6 +114,8 @@ export interface RollbackResult {
   heldBack?: string
   /** Refused only until the user agrees: the roll back would delete this many files, nearly all there are in the folder. */
   deletes?: number
+  /** Later turns ran here whose changes were not recorded, so no file can be kept for them. One sentence that names them. */
+  unrecorded?: string
   /** Which operation this result belongs to; Retry continues the same direction. */
   direction?: 'rollback' | 'redo'
 }

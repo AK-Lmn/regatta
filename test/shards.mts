@@ -22,6 +22,7 @@ export const SECONDS: Readonly<Record<string, number>> = {
   'src/main/nightwatch/engine.interleave.test.ts': 36,
   'src/main/heats/engine.judge.test.ts': 23,
   'src/main/checkpoints.safety.test.ts': 22,
+  'src/main/checkpoints.project.test.ts': 20,
   'src/main/flows/engine.interleave.test.ts': 18,
   'src/main/spotfix.test.ts': 17,
   'src/main/heats/engine.interleave.test.ts': 14,

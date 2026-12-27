@@ -1,6 +1,6 @@
 // Small UI primitives shared by every mode.
 
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type Ref } from 'react'
 
 function cx(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -13,6 +13,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: Variant
   active?: boolean
   size?: 'sm' | 'md'
+  ref?: Ref<HTMLButtonElement>
 }
 
 const VARIANTS: Record<Variant, string> = {

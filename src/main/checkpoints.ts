@@ -9,6 +9,7 @@
 //   after a symlink-safe path check, and after its current content is re-checked right before the write.
 //   Any git failure aborts the whole operation with nothing changed.
 // - Steps that overlap in time in one folder are marked shared and are never rolled back.
+// - Steps come off a file in order: one that a later step left as it is now stays until that step is rolled back.
 
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -45,7 +46,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { withoutRepoRouting } from './env'
 import { leftOutFiles } from '../shared/checkpoints'
-import type { CheckpointStep, RollbackFile, RollbackResult, SkippedItem, StepFile } from '../shared/checkpoints'
+import type { CheckpointStep, HeldFiles, RollbackFile, RollbackResult, SkippedItem, StepFile } from '../shared/checkpoints'
 import type { AgentKind } from '../shared/types'
 
 export interface CheckpointsDeps {
@@ -126,6 +127,8 @@ const OPEN_WRITER = 'a program has this file open'
 const ALREADY_BACK = 'it is back as it was already'
 const FOLDER_BACK = 'not touched: this folder is back already'
 const CHANGED_SINCE = 'it changed after the roll back, so it stays as it is'
+const LATER_STEP = 'a later step changed it'
+const OUT_OF_DATE = 'Nothing was changed: the files are not as they were when you looked at the list. Look at it again.'
 /** The copy a restore makes beside the file before it puts it in place. */
 const RESTORE_TMP = /^\.regatta-[0-9a-f]{12}\.tmp$/
 const restoreTmp = (): string => `.regatta-${randomBytes(6).toString('hex')}.tmp`
@@ -166,6 +169,8 @@ interface OpenStep {
   rootId: string
   /** Set when the opening snapshot failed or was too slow: the step is recorded but never restorable. */
   unprotected: string | null
+  /** The turn is over: its end is being recorded, or the next step has begun. */
+  over?: boolean
   /** Set when the step could not even be registered (storage inside the workspace, unreadable folder). */
   refusal?: CheckpointError
 }
@@ -182,6 +187,21 @@ interface StoredStep extends CheckpointStep {
   leftOutPaths?: string[]
   /** Which operation was left unfinished while `partial` is set. */
   partialDirection?: 'rollback' | 'redo'
+  /**
+   * Its place in the order of recording, whatever the clock says. From 1 on it was given when the step was saved. 0 and less
+   * comes from the place in a list without numbers. None as long as the list of the store could not be read.
+   */
+  order?: number
+  /** Its times do not fit those of its neighbours in an old list, or its number was damaged, so its place says nothing. */
+  unsure?: boolean
+  /**
+   * When it was rolled back, the first time if it took several, and the `order` a step saved right then would have got. A redo
+   * never replaces what a step left that began after this. Versions up to 0.1.7 do not write them.
+   */
+  rolledBackAt?: number
+  rolledBackOrder?: number
+  /** Files a roll back kept because a later step had changed them. They can follow once that step is rolled back. */
+  laterPaths?: string[]
   /** Device and inode of the workspace folder when the step was recorded. */
   rootId?: string
 }
@@ -387,6 +407,13 @@ function markOf(file: string): string | null {
 
 function related(a: string, b: string): boolean {
   return isInside(a, b) || isInside(b, a)
+}
+
+/** The name in folder `to` of the file `path` of folder `from`, or null when it is not in there. */
+function nameIn(to: string, from: string, path: string): string | null {
+  if (to === from) return path
+  const name = relative(to, join(from, path)).split(sep).join('/')
+  return isSafeRelativePath(name) ? name : null
 }
 
 /** A path from a step's file list: relative, no `.` or `..` parts, never inside a `.git` folder. */
@@ -712,6 +739,8 @@ interface Journal {
   rewoundBefore: string[]
   pre: string
   startedAt: number
+  /** For a roll back: `rolledBackAt` and `rolledBackOrder` of the step, unless they are not known. */
+  since?: { at: number; order: number }
 }
 
 type TreeEntry =
@@ -786,6 +815,71 @@ interface PlanItem {
   /** Only folders that must be empty before this file can take their place, deepest first. */
   folders?: Map<string, Stats>
 }
+
+/** What another step left in a file: its blob, null for no file, or undefined when git cannot be asked by this name. */
+interface OtherVersion {
+  step: StoredStep
+  /** What the other step did to this file is rolled back. */
+  undone: boolean
+  oid: string | null | undefined
+}
+
+interface RestoreHow {
+  deleteAll?: boolean
+  retry?: boolean
+  /** Only the plan. */
+  look?: boolean
+  agreed?: string[]
+}
+
+/** Whether what this step did to the file is rolled back. */
+function isUndone(step: StoredStep, path: string): boolean {
+  return step.rolledBack && (!step.rewoundPaths || step.rewoundPaths.includes(path))
+}
+
+/**
+ * Whether `other` came after `step`. When that cannot be told, it did: a file that is kept without need is still there, one
+ * that is overwritten is not.
+ */
+function isLater(other: StoredStep, step: StoredStep): boolean {
+  if (other.order === undefined || step.order === undefined || other.unsure || step.unsure) return true
+  if (other.shadowDir !== step.shadowDir) return isLaterElsewhere(other, step.order, step.startedAt)
+  // A place in an old list, which was sorted by the clock, proves nothing alone: the times have to agree.
+  return other.order >= step.order || (!(other.order > 0 && step.order > 0) && other.endedAt >= step.startedAt)
+}
+
+/** Two stores have no common order that is certain. Only when neither the clock nor the numbers object, `other` came before. */
+function isLaterElsewhere(other: StoredStep, order: number, at: number): boolean {
+  return other.unsure === true || other.startedAt >= at || (other.order! > 0 && other.order! >= order)
+}
+
+/** Whether `other` came after `step` was rolled back. When that time is not known, all that is not older than the step itself did. */
+function isAfterRollback(other: StoredStep, step: StoredStep): boolean {
+  if (step.rolledBackAt === undefined || step.rolledBackOrder === undefined) return isLater(other, step)
+  if (other.order === undefined) return true
+  if (other.shadowDir !== step.shadowDir) return isLaterElsewhere(other, step.rolledBackOrder, step.rolledBackAt)
+  return other.order > 0 ? other.order >= step.rolledBackOrder : other.endedAt >= step.rolledBackAt
+}
+
+/** The clock was set back while it ran. */
+const isBackwards = (step: StoredStep): boolean => step.startedAt > step.endedAt
+
+/** Whether two steps whose times overlap were two agents at work, and not one after the other with the clock set back in between. */
+const ranAtOnce = (a: StoredStep, b: StoredStep): boolean =>
+  a.shared === true && b.shared === true && a.sessionId !== b.sessionId && !isBackwards(a) && !isBackwards(b)
+
+/** Anything else in the saved list is damage and counts as missing. More steps than this nobody records. */
+const isOrder = (n: unknown): n is number => Number.isInteger(n) && Math.abs(n as number) < 1e9
+
+/** A step without a place yet is the newest. */
+const newestFirst = (a: StoredStep, b: StoredStep): number => (b.order ?? Infinity) - (a.order ?? Infinity) || b.endedAt - a.endedAt
+
+/** A turn that may have changed any file, and nobody knows which. Not one that only changed files checkpoints leave out. */
+const isUnrecorded = (step: StoredStep): boolean => step.failed !== undefined || (step.unprotected !== undefined && !step.skippedChanged)
+
+/** Whether a roll back of this step is on offer at all. */
+const canComeOff = (step: StoredStep): boolean =>
+  !step.shared && !step.blockedReason && step.failed === undefined && step.unprotected === undefined && step.rootId !== undefined
 
 interface Registration extends OpenStep {}
 
@@ -1432,6 +1526,11 @@ export class Checkpoints {
     }
     if (rewoundPaths) step.rewoundPaths = rewoundPaths
     if (Array.isArray(r['restoredPaths'])) step.restoredPaths = r['restoredPaths'].filter(isSafeRelativePath)
+    if (isOrder(r['order'])) step.order = r['order']
+    if (r['unsure'] === true) step.unsure = true
+    if (Number.isFinite(r['rolledBackAt'])) step.rolledBackAt = r['rolledBackAt'] as number
+    if (isOrder(r['rolledBackOrder'])) step.rolledBackOrder = r['rolledBackOrder']
+    if (Array.isArray(r['laterPaths'])) step.laterPaths = r['laterPaths'].filter(isSafeRelativePath)
     if (existedPaths.length > 0) step.existedPaths = existedPaths
     if (r['shared'] === true) step.shared = true
     if (r['partial'] === true) step.partial = true
@@ -1536,6 +1635,7 @@ export class Checkpoints {
     } catch {
       // no folder recorded
     }
+    const unnumbered: StoredStep[] = []
     for (const item of items) {
       const checked = this.validateStep(item, shadowDir, cwdFromTxt)
       if ('reason' in checked) {
@@ -1545,11 +1645,36 @@ export class Checkpoints {
       if (this.dropped.get(checked.step.id) === shadowDir) continue
       // What this run knows about a step is newer. Only when its store is gone from the storage, this copy takes its place.
       const known = this.allSteps.get(checked.step.id)
-      if (!known) this.allSteps.set(checked.step.id, checked.step)
-      else if (known.shadowDir !== shadowDir && !this.stores.has(known.shadowDir)) this.allSteps.set(known.id, { ...known, shadowDir })
+      if (!known) {
+        this.allSteps.set(checked.step.id, checked.step)
+        if (checked.step.order === undefined) unnumbered.push(checked.step)
+      } else if (known.shadowDir !== shadowDir && !this.stores.has(known.shadowDir)) this.allSteps.set(known.id, { ...known, shadowDir })
+    }
+    // Versions up to 0.1.7 save the newest first and no numbers. Beside steps that have one, theirs were added since.
+    if ([...this.allSteps.values()].some((s) => s.shadowDir === shadowDir && s.order !== undefined)) {
+      for (const step of unnumbered.reverse()) {
+        step.order = this.nextOrder()
+        // Right after the start nobody can have added it: its number was damaged.
+        if (first) step.unsure = true
+      }
+    } else {
+      unnumbered.forEach((step, i) => {
+        step.order = -i
+        if (isBackwards(step)) step.unsure = true
+        for (const older of unnumbered.slice(i + 1)) {
+          if (older.endedAt > step.startedAt && !ranAtOnce(older, step)) older.unsure = step.unsure = true
+        }
+      })
     }
     if (first && !this.ownJournals.has(shadowDir)) this.reconcileJournal(shadowDir)
     return true
+  }
+
+  /** One number for all stores, higher than any that was given or is meant by a roll back. */
+  private nextOrder(): number {
+    let next = 1
+    for (const step of this.allSteps.values()) next = Math.max(next, (step.order ?? 0) + 1, step.rolledBackOrder ?? 0)
+    return next
   }
 
   /**
@@ -1569,12 +1694,16 @@ export class Checkpoints {
       for (const item of this.readList(stepsFile) as (Partial<StoredStep> | null)[]) {
         if (!item?.id || this.dropped.get(item.id) !== shadowDir) list.set(item?.id ?? item, item)
       }
-      for (const step of this.allSteps.values()) if (step.shadowDir === shadowDir) list.set(step.id, step)
+      for (const step of this.allSteps.values()) {
+        if (step.shadowDir !== shadowDir) continue
+        step.order ??= this.nextOrder()
+        list.set(step.id, step)
+      }
       const endedAt = (item: Partial<StoredStep> | null): number => Number(item?.endedAt) || 0
-      const newestFirst = [...list.values()].sort((a, b) => endedAt(b) - endedAt(a))
+      const sorted = [...list.values()].sort((a, b) => endedAt(b) - endedAt(a))
       const fd = openSync(tmp, 'w')
       try {
-        writeSync(fd, JSON.stringify(newestFirst, null, 2))
+        writeSync(fd, JSON.stringify(sorted, null, 2))
         fsyncSync(fd)
       } finally {
         closeSync(fd)
@@ -1619,7 +1748,7 @@ export class Checkpoints {
   /** Drops the oldest steps beyond the limit from memory and releases their snapshots. */
   private async trim(ctx: Ctx): Promise<void> {
     const mine = [...this.allSteps.values()].filter((s) => s.shadowDir === ctx.shadowDir)
-    mine.sort((a, b) => b.endedAt - a.endedAt)
+    mine.sort(newestFirst)
     const gone = mine.slice(this.maxSteps)
     // Failed and unprotected records carry no snapshots worth keeping, so only the newest few stay.
     const broken = mine.slice(0, this.maxSteps).filter((s) => s.failed !== undefined || s.unprotected !== undefined)
@@ -1767,7 +1896,7 @@ export class Checkpoints {
     const unfinished = this.pendingJournalStep(shadowDir)
     const broken = [...this.allSteps.values()]
       .filter((s) => s.shadowDir === shadowDir && (s.failed !== undefined || s.unprotected !== undefined))
-      .sort((a, b) => b.endedAt - a.endedAt)
+      .sort(newestFirst)
     const gone = broken.slice(this.maxFailedRecords).filter((s) => !live.has(s.id) && s.id !== unfinished)
     if (gone.length === 0) return
     for (const s of gone) this.drop(s)
@@ -1831,11 +1960,15 @@ export class Checkpoints {
     if (root !== undefined && this.ahead?.root === root && ![...this.panes.values()].includes(root)) this.ahead.stop.abort()
   }
 
-  /** The app is quitting: nothing more is recorded ahead. Resolves once a git that was doing so has stopped. */
-  quit(): Promise<void> {
+  /**
+   * The app is quitting: nothing more is recorded ahead. Resolves once a git that was doing so has stopped, and once the
+   * turns that ended with their panes, or just before, are recorded. Cut short, they could never be rolled back.
+   */
+  async quit(): Promise<void> {
     this.panes.clear()
     this.ahead?.stop.abort()
-    return this.preparing.enqueue(async () => {})
+    await this.preparing.enqueue(async () => {})
+    while (this.sessionChains.size > 0) await Promise.all(this.sessionChains.values())
   }
 
   /** The app ends now: a snapshot that still runs is stopped, or it would hold the lock when Regatta starts again. */
@@ -1865,6 +1998,7 @@ export class Checkpoints {
 
   /** A session started a step (the agent began working). Resolves once the start snapshot exists. */
   async stepStart(sessionId: string, agent: AgentKind, cwd: string, label: string): Promise<void> {
+    this.turnIsOver(sessionId)
     const reg = this.register(sessionId, agent, cwd, label)
     return this.sessionOp(sessionId, async () => {
       const prev = this.openSteps.get(sessionId)
@@ -1913,6 +2047,7 @@ export class Checkpoints {
 
   /** The session's current step ended. */
   async stepEnd(sessionId: string): Promise<void> {
+    this.turnIsOver(sessionId)
     return this.sessionOp(sessionId, async () => {
       const open = this.openSteps.get(sessionId)
       if (!open) return
@@ -1920,9 +2055,14 @@ export class Checkpoints {
     })
   }
 
-  /** Changes the label of the session's current step (for example once the real prompt is known). */
+  /** At once, while the end of the step may still wait for its snapshot. */
+  private turnIsOver(sessionId: string): void {
+    for (const reg of this.regs) if (reg.sessionId === sessionId) reg.over = true
+  }
+
+  /** Changes the label of the step that is open now (for example once the real prompt is known), never of one before it. */
   relabelStep(sessionId: string, label: string): void {
-    for (const reg of this.regs) if (reg.sessionId === sessionId) reg.label = label
+    for (const reg of this.regs) if (reg.sessionId === sessionId && !reg.over) reg.label = label
   }
 
   /**
@@ -2066,34 +2206,111 @@ export class Checkpoints {
     })
   }
 
+  /** What the window gets to see of a step. */
+  private shown(step: StoredStep, names: (path: string) => string): CheckpointStep {
+    const item: CheckpointStep = {
+      id: step.id,
+      sessionId: step.sessionId,
+      agent: step.agent,
+      label: step.label,
+      startedAt: step.startedAt,
+      endedAt: step.endedAt,
+      start: step.start,
+      end: step.end,
+      files: step.files,
+      rolledBack: step.rolledBack
+    }
+    if (step.shared) item.shared = true
+    if (step.blockedReason) item.blockedReason = step.blockedReason
+    if (step.failed) item.failed = step.failed
+    if (step.unprotected) item.unprotected = step.unprotected
+    if (step.partial) item.partial = true
+    if (step.partial && step.partialDirection) item.partialDirection = step.partialDirection
+    if (step.rolledBack && step.laterPaths?.length) Object.assign(item, this.waitingOf(step, names))
+    if (step.skipped?.length) item.skipped = step.skipped
+    if (step.skippedChanged) item.skippedChanged = step.skippedChanged
+    if (this.unsaved.has(step.id)) item.unsaved = true
+    return item
+  }
+
+  /** What becomes of the files a roll back left to later steps. */
+  private waitingOf(step: StoredStep, names: (path: string) => string): Pick<CheckpointStep, 'waiting' | 'waitsFor' | 'staying'> {
+    const later = [...this.allSteps.values()].filter((other) => other.id !== step.id && isLater(other, step)).sort(newestFirst)
+    let waiting = 0
+    let gone = 0
+    // One step for each file.
+    const holders: StoredStep[] = []
+    const stuck: StoredStep[] = []
+    for (const path of step.laterPaths ?? []) {
+      const changed = later.filter((other) => other.files.some((f) => nameIn(names(step.cwd), names(other.cwd), f.path) === path))
+      const holding = changed.filter((other) => other.files.some((f) => nameIn(names(step.cwd), names(other.cwd), f.path) === path && !isUndone(other, f.path)))
+      // Also one below others: when those are rolled back, its version comes to light and stays.
+      const last = holding.find((other) => !canComeOff(other))
+      if (last) stuck.push(last)
+      else if (changed.length === 0) gone++
+      else {
+        waiting++
+        if (holding[0]) holders.push(holding[0])
+      }
+    }
+    const heldBy = (steps: StoredStep[]): HeldFiles[] => {
+      const newest = later.find((other) => steps.includes(other))
+      return newest ? [{ files: steps.length, label: newest.label, ...(new Set(steps).size > 1 ? { several: true } : {}) }] : []
+    }
+    const [waitsFor] = heldBy(holders)
+    const staying = [...heldBy(stuck), ...(gone > 0 ? [{ files: gone }] : [])]
+    return { ...(waiting > 0 ? { waiting } : {}), ...(waitsFor ? { waitsFor } : {}), ...(staying.length > 0 ? { staying } : {}) }
+  }
+
+  /**
+   * Every step kept for this folder, newest first: of any pane, from before a restart, from each store it has had, and those
+   * that are not saved yet. Steps of a folder inside or around it are in here when they changed a file of a step that is, or
+   * may have: such a step can be named, so the user must be able to see it.
+   */
+  project(cwd: string): CheckpointStep[] {
+    this.ensureLoaded()
+    const names = this.folderNames()
+    const folder = names(resolve(cwd))
+    const found = new Set<StoredStep>()
+    const files = new Set<string>()
+    let next = [...this.allSteps.values()].filter((step) => names(step.cwd) === folder)
+    while (next.length > 0) {
+      for (const step of next) {
+        found.add(step)
+        for (const f of step.files) files.add(join(names(step.cwd), f.path))
+      }
+      next = [...this.allSteps.values()].filter((step) => !found.has(step) && step.files.some((f) => files.has(join(names(step.cwd), f.path))))
+    }
+    const listed = [...found]
+    for (const step of this.allSteps.values()) {
+      if (isUnrecorded(step) && listed.some((s) => isLater(step, s) && related(names(step.cwd), names(s.cwd)))) found.add(step)
+    }
+    return [...found]
+      .sort((a, b) => b.endedAt - a.endedAt)
+      .map((step) => ({ ...this.shown(step, names), ...(names(step.cwd) === folder ? {} : { folder: step.cwd }) }))
+  }
+
+  /** The name a folder has on disk, looked up once each. One that is gone keeps the name it was recorded with. */
+  private folderNames(): (path: string) => string {
+    const known = new Map<string, string>()
+    return (path) => {
+      let name = known.get(path)
+      if (name === undefined) {
+        try {
+          name = onDisk(path)
+        } catch {
+          name = path
+        }
+        known.set(path, name)
+      }
+      return name
+    }
+  }
+
   list(sessionId: string): CheckpointStep[] {
     this.ensureLoaded()
-    const results: CheckpointStep[] = []
-    for (const step of this.allSteps.values()) {
-      if (step.sessionId !== sessionId) continue
-      const item: CheckpointStep = {
-        id: step.id,
-        sessionId: step.sessionId,
-        agent: step.agent,
-        label: step.label,
-        startedAt: step.startedAt,
-        endedAt: step.endedAt,
-        start: step.start,
-        end: step.end,
-        files: step.files,
-        rolledBack: step.rolledBack
-      }
-      if (step.shared) item.shared = true
-      if (step.blockedReason) item.blockedReason = step.blockedReason
-      if (step.failed) item.failed = step.failed
-      if (step.unprotected) item.unprotected = step.unprotected
-      if (step.partial) item.partial = true
-      if (step.partial && step.partialDirection) item.partialDirection = step.partialDirection
-      if (step.skipped?.length) item.skipped = step.skipped
-      if (step.skippedChanged) item.skippedChanged = step.skippedChanged
-      if (this.unsaved.has(step.id)) item.unsaved = true
-      results.push(item)
-    }
+    const names = this.folderNames()
+    const results = [...this.allSteps.values()].filter((step) => step.sessionId === sessionId).map((step) => this.shown(step, names))
     const notice = this.notices.get(sessionId)
     if (notice) {
       results.push({
@@ -2120,16 +2337,22 @@ export class Checkpoints {
   /**
    * `deleteAll`: the user was told that this deletes nearly every file of the folder, and wants it.
    * `retry`: a step that is rolled back already is looked at once more, as after a partial one, instead of being refused.
+   * `agreed`: the files the user saw in the preview. If another one would change by now, nothing does.
    */
-  async rollback(stepId: string, deleteAll = false, retry = false): Promise<RollbackResult> {
-    return this.restoreOp(stepId, 'rollback', deleteAll, retry)
+  async rollback(stepId: string, deleteAll = false, retry = false, agreed?: string[]): Promise<RollbackResult> {
+    return this.restoreOp(stepId, 'rollback', { deleteAll, retry, agreed })
+  }
+
+  /** What a roll back would do now, by the same checks, without changing anything: "rewound" files change, the others stay. */
+  async preview(stepId: string): Promise<RollbackResult> {
+    return this.restoreOp(stepId, 'rollback', { look: true })
   }
 
   async redo(stepId: string): Promise<RollbackResult> {
     return this.restoreOp(stepId, 'redo')
   }
 
-  private restoreOp(stepId: string, dir: 'rollback' | 'redo', deleteAll = false, retry = false): Promise<RollbackResult> {
+  private restoreOp(stepId: string, dir: 'rollback' | 'redo', how: RestoreHow = {}): Promise<RollbackResult> {
     this.ensureLoaded()
     const step = this.allSteps.get(stepId)
     if (!step) {
@@ -2140,7 +2363,7 @@ export class Checkpoints {
       }
       return Promise.reject(new Error([...this.unread.values()][0] ?? `Checkpoint step ${stepId} not found`))
     }
-    return this.queueFor(this.newStoreOf(step)).enqueue(() => this.restore(step, dir, deleteAll, retry))
+    return this.queueFor(this.newStoreOf(step)).enqueue(() => this.restore(step, dir, how))
   }
 
   /** Up to 0.1.5 a folder had a store for each name it was opened with. Work in it waits for one queue, that of the store it has now. */
@@ -2359,8 +2582,8 @@ export class Checkpoints {
     const left = new Map<string, TreeEntry>()
     for (const path of step.rewoundPaths ?? []) if (start.has(path)) left.set(path, start.get(path)!)
     const older = [...this.allSteps.values()]
-      .filter((s) => s.shadowDir === step.shadowDir && s.rolledBack && s.startedAt < step.startedAt)
-      .sort((a, b) => b.startedAt - a.startedAt)
+      .filter((s) => s.shadowDir === step.shadowDir && s.rolledBack && s.id !== step.id && !isLater(s, step))
+      .sort(newestFirst)
     for (const s of older) {
       const paths = (s.rewoundPaths ?? []).filter((path) => left.has(path))
       if (paths.length === 0) continue
@@ -2369,6 +2592,59 @@ export class Checkpoints {
       for (const path of paths) if (sameEntry(after.get(path)!, left.get(path)!)) left.set(path, before.get(path)!)
     }
     return left
+  }
+
+  /**
+   * For the files of `step`: the versions other steps left there that this operation must not pass over, newest first.
+   * A roll back: of the steps after it, unless they are rolled back. A redo: of the steps that began after the roll back,
+   * and of older steps that are rolled back themselves, which have to be redone first.
+   * Also counts steps of other stores and of folders around or inside this one. One git per store answers for all.
+   */
+  private async otherVersions(ctx: Ctx, step: StoredStep, dir: 'rollback' | 'redo', files: StepFile[]): Promise<Map<string, OtherVersion[]>> {
+    const names = this.folderNames()
+    const folder = names(ctx.root)
+    const found = new Map<string, OtherVersion[]>(files.map((f) => [f.path, []]))
+    const asked = new Map<string, { object: string; version: OtherVersion }[]>()
+    const others = [...this.allSteps.values()].filter((s) => s.id !== step.id && s.end && related(names(s.cwd), folder))
+    for (const other of others.sort(newestFirst)) {
+      const later = dir === 'rollback' ? isLater(other, step) : isAfterRollback(other, step)
+      const redoFirst = dir === 'redo' && !isLater(other, step)
+      for (const f of other.files) {
+        const versions = found.get(nameIn(folder, names(other.cwd), f.path) ?? '')
+        const undone = isUndone(other, f.path)
+        if (!versions || !(undone ? redoFirst : later)) continue
+        const version: OtherVersion = { step: other, undone, oid: undefined }
+        versions.push(version)
+        // git takes one name per line. A name with a line break in it cannot be asked, so it counts as the later step's.
+        if (f.path.includes('\n')) continue
+        if (!asked.has(other.shadowDir)) asked.set(other.shadowDir, [])
+        asked.get(other.shadowDir)!.push({ object: `${undone ? other.start : other.end}:${f.path}`, version })
+      }
+    }
+    for (const [shadowDir, wanted] of asked) {
+      try {
+        const input = wanted.map((w) => `${w.object}\n`).join('')
+        const lines = (await this.gitText(this.ctxFor(ctx.root, shadowDir, ctx.base), ['cat-file', '--batch-check'], { input })).split('\n')
+        if (lines.length !== wanted.length + 1) throw new Error('the answer is not complete')
+        wanted.forEach((w, i) => (w.version.oid = /^([0-9a-f]{40,64}) blob /.exec(lines[i]!)?.[1] ?? null))
+      } catch (err) {
+        // Not known is not "nobody": the files these steps changed stay.
+        this.log(`Could not read what other steps left in ${shadowDir}`, err)
+      }
+    }
+    return found
+  }
+
+  /** One sentence about later turns that nobody can compare with, since what they changed was not recorded. */
+  private unrecordedLater(step: StoredStep, dir: 'rollback' | 'redo'): string | undefined {
+    const names = this.folderNames()
+    const [last, ...more] = [...this.allSteps.values()]
+      .filter((s) => s.id !== step.id && isUnrecorded(s) && related(names(s.cwd), names(step.cwd)))
+      .filter((s) => (dir === 'rollback' ? isLater(s, step) : isAfterRollback(s, step)))
+      .sort(newestFirst)
+    if (!last) return undefined
+    const who = more.length === 0 ? `"${last.label}"` : `"${last.label}" and ${more.length === 1 ? '1 other step' : `${more.length} other steps`}`
+    return `${who} ran later and could not be recorded, so Regatta cannot tell whether one of these files holds that work.`
   }
 
   /**
@@ -2586,7 +2862,8 @@ export class Checkpoints {
         paths: raw.paths.filter(isSafeRelativePath),
         rewoundBefore: Array.isArray(raw.rewoundBefore) ? raw.rewoundBefore.filter(isSafeRelativePath) : [],
         pre: String(raw.pre ?? ''),
-        startedAt: Number(raw.startedAt) || 0
+        startedAt: Number(raw.startedAt) || 0,
+        ...(Number.isFinite(raw.since?.at) && isOrder(raw.since?.order) ? { since: raw.since } : {})
       }
     } catch (err) {
       this.log(`The operation record ${file} is unreadable`, err)
@@ -2623,6 +2900,10 @@ export class Checkpoints {
       this.removeCrashLeftovers(step, journal.paths)
       // A crash before the first recorded write leaves only a retry, not a redo.
       step.rolledBack = journal.kind === 'redo' || step.rewoundPaths.length > 0
+      if (journal.kind === 'rollback') {
+        step.rolledBackAt = journal.since?.at
+        step.rolledBackOrder = journal.since?.order
+      }
       this.finishedOps.add(shadowDir)
       this.saveSteps(shadowDir)
       return
@@ -2630,7 +2911,7 @@ export class Checkpoints {
     this.clearJournal(shadowDir)
   }
 
-  private async restore(step: StoredStep, dir: 'rollback' | 'redo', deleteAll: boolean, retry: boolean): Promise<RollbackResult> {
+  private async restore(step: StoredStep, dir: 'rollback' | 'redo', { deleteAll, retry, look, agreed }: RestoreHow): Promise<RollbackResult> {
     const verb = dir === 'rollback' ? 'rewound' : 'restored'
     const refuse = (reason: string): RollbackResult => ({
       stepId: step.id,
@@ -2651,7 +2932,7 @@ export class Checkpoints {
       return refuse('This step was recorded by an older version of Regatta, which did not save the identity of the project folder, so it cannot be restored safely.')
     }
     const done = dir === 'rollback' && step.rolledBack && !step.partial
-    if (done && !retry) {
+    if (done && !retry && !step.laterPaths?.length) {
       return {
         stepId: step.id,
         files: step.files.map((f) => ({
@@ -2739,11 +3020,13 @@ export class Checkpoints {
       let toTree: Map<string, TreeEntry>
       // Only for another try of a roll back.
       let left = new Map<string, TreeEntry>()
+      let others: Map<string, OtherVersion[]>
       try {
         const paths = candidates.map((f) => f.path)
         fromTree = await this.lookupTree(ctx, fromSha, paths)
         toTree = await this.lookupTree(ctx, toSha, paths)
         if (done || (dir === 'rollback' && step.partialDirection === 'rollback')) left = await this.leftBehind(ctx, step, toTree)
+        others = await this.otherVersions(ctx, step, dir, candidates)
       } catch (err) {
         return refuse(`Nothing was changed: Regatta could not read this checkpoint (${errText(err)}).`)
       }
@@ -2760,6 +3043,20 @@ export class Checkpoints {
           }
         }
       }
+      /** The step whose version of the file is on disk now, among those this operation must not pass over. */
+      const ownerOf = (path: string, cur: Current): OtherVersion | undefined => {
+        const oid = cur.kind === 'absent' ? null : 'oid' in cur ? cur.oid : ''
+        const same = others.get(path)!.filter((v) => v.oid === undefined || v.oid === oid)
+        return same.find((v) => !v.undone) ?? same[0]
+      }
+      const nameOf = this.folderNames()
+      const keepForLater = (f: StepFile, later: StoredStep): void => {
+        note(f, 'kept', LATER_STEP)
+        const elsewhere = nameOf(later.cwd) !== folder
+        outcome.get(f.path)!.later = { label: later.label, endedAt: later.endedAt, ...(elsewhere ? { folder: later.cwd } : {}) }
+      }
+      /** Redo: files that were kept and are not as the step had left them, so there is something to redo later. */
+      const toRedo = new Set<string>()
       const inFolder = (parent: string): StepFile[] => candidates.filter((f) => replacements.get(f.path) === parent)
       const parentFirst = (f: StepFile): number => Number(replacements.get(f.path) !== f.path)
       if (replacements.size) candidates.sort((a, b) => parentFirst(a) - parentFirst(b))
@@ -2882,8 +3179,20 @@ export class Checkpoints {
         }
         // In a replacement, what had to go may be gone already: that is in nobody's way.
         const gone = parent !== undefined && cur.kind === 'absent'
+        const owner = ownerOf(f.path, cur)
+        if (dir === 'redo' && !entryMatches(cur, to) && (owner || !entryMatches(cur, from))) toRedo.add(f.path)
         if (!entryMatches(cur, from) && !gone) {
-          note(f, 'kept', 'you edited it since')
+          if (owner?.undone) {
+            return refuse(`Nothing was changed: "${owner.step.label}" came before this step, changed ${f.path} too and is rolled back. Redo that step first.`)
+          }
+          if (owner) keepForLater(f, owner.step)
+          else note(f, 'kept', 'you edited it since')
+          continue
+        }
+        // It is as this step left it, but a later step made it so. That step's work would go without a word.
+        if (owner && !owner.undone) {
+          keepForLater(f, owner.step)
+          if (was) since.add(f.path)
           continue
         }
         if (cur.kind === 'file' || cur.kind === 'symlink') {
@@ -2955,7 +3264,8 @@ export class Checkpoints {
           // A program that has a file open is named by its own message.
           const cause = kept.find((f) => !busy.has(f.path)) ?? kept[0]
           if (!cause) continue
-          if (!busy.has(cause.path)) {
+          // The user is told to move away what is in the way. A later step is rolled back instead.
+          if (!busy.has(cause.path) && !outcome.get(cause.path)!.later) {
             const why = outcome.get(cause.path)!.note
             holdBack(parent, cause.path === parent ? `was kept: ${why}` : `was kept because of ${cause.path}: ${why}`)
           }
@@ -2980,6 +3290,23 @@ export class Checkpoints {
         // Remove a blocking file before making its children, and remove children before replacing a folder.
         eligible.sort((a, b) => Number(!!a.folders) - Number(!!b.folders))
       }
+
+      const changes = new Map(eligible.map((i) => [i.file.path, i]))
+      const unrecorded = changes.size > 0 ? this.unrecordedLater(step, dir) : undefined
+      if (look) {
+        const files = step.files.map((f): RollbackFile => {
+          const item = changes.get(f.path)
+          if (item) return { ...f, action: verb, note: item.to.kind === 'absent' && item.cur.kind !== 'absent' ? 'will be deleted' : 'goes back' }
+          const known = outcome.get(f.path)!
+          return known.action === verb ? { ...known, action: 'kept', note: 'rolled back already' } : known
+        })
+        return { stepId: step.id, files, verified: false, summary: '', direction: dir, ...(unrecorded ? { unrecorded } : {}) }
+      }
+      const seen = agreed && new Set(agreed)
+      if (seen && [...changes.keys()].some((path) => !seen.has(path))) return refuse(OUT_OF_DATE)
+
+      // Once a part of it is rolled back, the time of that counts. When it is not known, it stays so.
+      const { at, order } = step.rolledBack ? { at: step.rolledBackAt, order: step.rolledBackOrder } : { at: Date.now(), order: this.nextOrder() }
 
       // ---- a pinned safety copy of everything about to be overwritten, and a durable record of the intent ----
       if (eligible.length > 0) {
@@ -3006,7 +3333,8 @@ export class Checkpoints {
             paths: eligible.map((i) => i.file.path),
             rewoundBefore: [...rewound],
             pre,
-            startedAt: Date.now()
+            startedAt: Date.now(),
+            ...(at !== undefined && order !== undefined ? { since: { at, order } } : {})
           })
         } catch (err) {
           return refuse(`Nothing was changed: Regatta could not record this operation first (${errText(err)}).`)
@@ -3082,13 +3410,20 @@ export class Checkpoints {
 
       // ---- bookkeeping ----
       const onlyHeld = held.size > 0 && failed === 0 && unverified.size === 0 && busy.size === 0
+      // Files a redo left to a later step. They are still rolled back, so the redo is not over, unless that step never comes off.
+      const waits = [...toRedo].filter((path) => outcome.get(path)?.later && others.get(path)!.every((v) => v.undone || canComeOff(v.step)))
       const partialNow = failed > 0 || unverified.size > 0 || busy.size > 0 || held.size > 0
       const doneNow = step.files.filter((f) => outcome.get(f.path)?.action === verb).map((f) => f.path)
-      if (dir === 'redo' && partialNow) step.restoredPaths = doneNow.filter((path) => !unverified.has(path))
+      if (dir === 'redo' && (partialNow || waits.length > 0)) step.restoredPaths = doneNow.filter((path) => !unverified.has(path))
       else delete step.restoredPaths
       if (dir === 'rollback') {
+        delete step.laterPaths
+        const waiting = step.files.map((f) => f.path).filter((path) => outcome.get(path)?.later && !since.has(path))
+        if (waiting.length > 0) step.laterPaths = waiting
         if (doneNow.length + since.size > 0) {
           step.rolledBack = true
+          step.rolledBackAt = at
+          step.rolledBackOrder = order
           step.rewoundPaths = step.files.map((f) => f.path).filter((path) => since.has(path) || outcome.get(path)?.action === verb)
           if (partialNow) {
             step.partial = true
@@ -3100,6 +3435,8 @@ export class Checkpoints {
         } else {
           step.rolledBack = false
           delete step.rewoundPaths
+          delete step.rolledBackAt
+          delete step.rolledBackOrder
           // Nothing was applied, but a failure that Retry can fix must stay visible, with its direction.
           if (partialNow) {
             step.partial = true
@@ -3109,16 +3446,21 @@ export class Checkpoints {
             delete step.partialDirection
           }
         }
-      } else if (partialNow) {
+      } else if (!partialNow && doneNow.length === 0 && toRedo.size > 0) {
+        // Nothing came back, so it is still rolled back, and the redo can follow when what is in the way is gone.
+      } else if (partialNow || waits.length > 0) {
         step.rolledBack = true
         step.partial = true
         step.partialDirection = 'redo'
-        step.rewoundPaths = [...new Set([...failedPaths, ...unverified, ...busy, ...held])]
+        step.rewoundPaths = [...new Set([...failedPaths, ...unverified, ...busy, ...held, ...waits])]
       } else {
         step.rolledBack = false
         delete step.partial
         delete step.partialDirection
         delete step.rewoundPaths
+        delete step.rolledBackAt
+        delete step.rolledBackOrder
+        delete step.laterPaths
       }
       this.finishedOps.add(step.shadowDir)
       const saved = this.saveSteps(step.shadowDir)
@@ -3138,7 +3480,8 @@ export class Checkpoints {
       const stays = texts.length > 0 ? `${texts.join('; ')}. Move ${heldBack.size === 1 ? [...heldBack.keys()][0] : 'them'} away` : ''
       if (stays) summary += ` (${stays}, then use Retry)`
       if (!saved) summary += ' (the history could not be saved; Regatta tries again after the next step)'
-      const result: RollbackResult = { stepId: step.id, files: results, verified: !partialNow && saved, summary, direction: dir }
+      const result: RollbackResult = { stepId: step.id, files: results, verified: !partialNow && waits.length === 0 && saved, summary, direction: dir }
+      if (unrecorded && applied.length > 0) result.unrecorded = unrecorded
       if (onlyHeld && saved) result.heldBack = stays
       return result
     } finally {
