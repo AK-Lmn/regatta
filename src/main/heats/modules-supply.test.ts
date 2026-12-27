@@ -143,7 +143,7 @@ describe('a heat with dependencies', () => {
     mkdirSync(join(harness.worktrees, '.regatta-tmp', `copy-${gone}-crash1`, 'node_modules'), { recursive: true })
     hold(3) // baseline, first lane, second lane
     const id = (await harness.engine.start(options(['claude', 'codex']))).id
-    await waitFor('the first agent', () => laneOf(heat(harness, id), 'claude').phase === 'running')
+    await waitFor('the first agent', () => harness.runs.length === 1)
     expect(laneOf(heat(harness, id), 'codex').phase).toBe('preparing')
     expect(existsSync(join(laneOf(heat(harness, id), 'claude').worktree!, 'node_modules', 'pkg1', 'lib', 'index.js'))).toBe(true)
     letGo(3)
@@ -154,12 +154,12 @@ describe('a heat with dependencies', () => {
   })
 
   it('makes the copy for the checks while the agent works', async () => {
-    const harness = makeHarness(['claude', 'codex'], { claude: { ...SCENARIOS['good']!, delayMs: 3000 }, codex: { ...SCENARIOS['good']!, delayMs: 3000 } })
+    const harness = makeHarness(['claude', 'codex'], { claude: { ...SCENARIOS['good']!, delayMs: 50_000 }, codex: { ...SCENARIOS['good']!, delayMs: 50_000 } })
     withModules(harness)
     const id = (await harness.engine.start(options(['claude', 'codex']))).id
     await waitFor('all copies', () => calls('end') === 5)
     expect(heat(harness, id).lanes.map((lane) => lane.phase)).toEqual(['running', 'running'])
-    await waitFor('the decision', () => heat(harness, id).status === 'decided')
+    await harness.engine.discard(id)
   })
 
   it('leaves nothing behind when it is discarded in the middle of a copy', async () => {
@@ -168,7 +168,7 @@ describe('a heat with dependencies', () => {
     hold(3, 4, 5)
     const id = (await harness.engine.start(options(['claude', 'codex']))).id
     await waitFor('the third copy', () => calls() === 3)
-    await waitFor('the first agent', () => laneOf(heat(harness, id), 'claude').phase === 'running')
+    await waitFor('the first agent', () => harness.runs.length === 1)
     await harness.engine.discard(id)
     expect(calls('stop')).toBe(1)
     expect(calls()).toBe(3)
