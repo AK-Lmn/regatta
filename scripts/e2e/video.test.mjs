@@ -358,13 +358,16 @@ export default async function video() {
     t.check('the clock reads the start and the length', ((await win.locator('[data-testid=video-time]').textContent()) ?? '').trim() === '0:00.0 / 0:12.0')
     t.check('the header gives the length, the size and the frame rate', ((await win.locator('[data-testid=video-meta]').textContent()) ?? '').trim() === '12.0 s · 1280×720 · 30 fps')
     t.check('the first scene is the one marked as playing', (await win.getAttribute('[data-testid=video-scene-panes]', 'data-active')) === 'true')
-    t.check('every scene block has its thumbnail', (await win.locator('[data-testid^=video-scene-] img').count()) === 4)
-    t.check('a wide video fills its blocks with the thumbnails', (await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].every((img) => getComputedStyle(img).objectFit === 'cover'))))
     await win.waitForFunction(
-      () => [...document.querySelectorAll('[data-testid^=video-scene-] img')].every((img) => img.complete && img.naturalWidth > 0),
+      () => {
+        const imgs = [...document.querySelectorAll('[data-testid^=video-scene-] img')]
+        return imgs.length === 4 && imgs.every((img) => img.complete && img.naturalWidth > 0)
+      },
       undefined,
       { timeout: 10000 }
     )
+    t.check('every scene block has its thumbnail', (await win.locator('[data-testid^=video-scene-] img').count()) === 4)
+    t.check('a wide video fills its blocks with the thumbnails', (await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].every((img) => getComputedStyle(img).objectFit === 'cover'))))
     const broken = await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].filter((img) => !img.complete || img.naturalWidth === 0).length)
     t.check('and every thumbnail loaded', broken === 0, `${broken} broken`)
     await checkLayout(t, 'at 1440 wide')
@@ -751,6 +754,14 @@ export default async function video() {
     await win.waitForSelector('[data-testid=video-player][data-phase=ready]', { timeout: 30000 })
     const meta = ((await win.locator('[data-testid=video-meta]').textContent()) ?? '').trim()
     t.check('the header now reads the portrait size', meta === '4.0 s · 720×1280 · 30 fps', meta)
+    await win.waitForFunction(
+      () => {
+        const imgs = [...document.querySelectorAll('[data-testid^=video-scene-] img')]
+        return imgs.length === 2 && imgs.every((img) => img.complete && img.naturalWidth > 0)
+      },
+      undefined,
+      { timeout: 10000 }
+    )
     t.check('a tall video shows each thumbnail whole', await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].length === 2 && [...document.querySelectorAll('[data-testid^=video-scene-] img')].every((img) => getComputedStyle(img).objectFit === 'contain')))
     t.check('a video without captions says so once its page has been read', ((await win.locator('[data-testid=video-captions]').textContent()) ?? '').includes('No captions'))
     await checkLayout(t, 'a 9:16 video in a tall player')

@@ -1,9 +1,10 @@
 // The timeline under the player: a ruler in seconds, the scene strip (one block per scene, as wide as
 // its share of the length, with its thumbnail), the captions, and a playhead you can drag.
 
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { VideoProject } from '@shared/video'
 import { cx, Kbd } from '../../components/ui'
+import { bridge } from '../../lib/bridge'
 import { formatClock, formatSeconds, formatTick, rulerStep, rulerTicks, sceneAtTime } from './common'
 import type { RuntimeCaption } from './usePlayer'
 import { useSize } from './useSize'
@@ -36,6 +37,38 @@ function Placeholder(): React.JSX.Element {
         </p>
       </div>
     </div>
+  )
+}
+
+/** One scene picture, read through the trusted window instead of the player's own scheme. */
+function SceneThumb({ videoId, path, wide }: { videoId: string; path: string; wide: boolean }): React.JSX.Element | null {
+  const [src, setSrc] = useState<string | null>(null)
+  useEffect(() => {
+    let live = true
+    setSrc(null)
+    bridge
+      .invoke('video:thumbnail', videoId, path)
+      .then((data) => {
+        if (live) setSrc(`data:image/png;base64,${data}`)
+      })
+      .catch(() => {
+        if (live) setSrc(null)
+      })
+    return () => {
+      live = false
+    }
+  }, [videoId, path])
+  if (!src) return null
+  return (
+    <img
+      src={src}
+      alt=""
+      draggable={false}
+      className={cx(
+        'pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-150 group-hover:opacity-90',
+        wide ? 'object-cover' : 'object-contain'
+      )}
+    />
   )
 }
 
@@ -97,17 +130,7 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
                 className="group @container relative h-full shrink-0 overflow-hidden border-r border-line bg-raised text-left outline-none last:border-r-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
                 style={{ width: `${(scene.duration / total) * 100}%` }}
               >
-                {thumb && (
-                  <img
-                    src={`regatta-video://${video.id}/${thumb}`}
-                    alt=""
-                    draggable={false}
-                    className={cx(
-                      'pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-150 group-hover:opacity-90',
-                      wide ? 'object-cover' : 'object-contain'
-                    )}
-                  />
-                )}
+                {thumb && <SceneThumb videoId={video.id} path={thumb} wide={wide} />}
                 <span className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/80 via-black/20 to-transparent" />
                 <span className="pointer-events-none absolute inset-x-0 top-0 flex items-baseline gap-1.5 px-1.5 pt-1">
                   <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg">{scene.title}</span>

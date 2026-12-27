@@ -161,6 +161,8 @@ export interface InvokeChannels {
   'video:undo': (id: string) => VideoProject
   'video:stop': (id: string) => void
   'video:render': (id: string) => VideoProject
+  /** One scene thumbnail PNG as base64. */
+  'video:thumbnail': (id: string, path: string) => string
   /** Shows a finished render in Finder. Only files inside a video's renders folder. */
   'video:reveal': (id: string, renderId: string) => void
   /** ffmpeg's path, or null when it is not installed. */
@@ -416,6 +418,7 @@ export const INVOKE_CHANNELS = [
   'video:undo',
   'video:stop',
   'video:render',
+  'video:thumbnail',
   'video:reveal',
   'video:ffmpeg',
   'anywhere:status',

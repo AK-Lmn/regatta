@@ -591,6 +591,7 @@ else app.whenReady().then(async () => {
   handle('video:undo', (id) => video.undo(id))
   handle('video:stop', (id) => video.stop(id))
   handle('video:render', (id) => video.render(id))
+  handle('video:thumbnail', (id, path) => video.thumbnail(id, path))
   handle('video:reveal', (id, renderId) => {
     const folder = video.folderOf(id)
     const file = video.list().find((v) => v.id === id)?.renders.find((r) => r.id === renderId)?.path
