@@ -111,8 +111,8 @@ empty folders, after checking and removing each recorded file. Redo and Spot fix
 - A nested git repository in the folder is not in a checkpoint. It is named as kept, and nothing waits for it. Only a
   folder that has to go is kept as long as the repository is in it.
 
-Retry of a roll back looks at each file the first try rewound and compares it with what the roll backs left there: the
-`start` of this step, or that of an older step which was rolled back after it.
+Retry of a roll back, and each further Spot fix Undo, looks at each file the first try rewound and compares it with what
+the roll backs left there: the `start` of this step, or that of an older step which was rolled back after it.
 
 - The same, or as the `start` of this step has it: it counts as rewound. A file that an older step took further back is not
   touched again.

@@ -77,7 +77,7 @@ export interface RollbackFile extends StepFile {
   error?: boolean
   /** Kept because it changed after its part was rolled back. Nothing waits for it. */
   since?: boolean
-  /** What was on disk when Spot fix Undo kept it, to see at the next try whether the user did something about it. */
+  /** What was on disk when Spot fix Undo first kept it, to see at a later try whether the user did something about it. */
   state?: string
 }
 

@@ -4,10 +4,10 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { delimiter, join } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { CheckResult, CheckSpec } from '../shared/heats'
 import type { AgentKind, DetectedAgent } from '../shared/types'
 import type { SpotFix, SpotFixPick, SpotFixRequest } from '../shared/spotfix'
@@ -150,7 +150,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
       await checkpoints.stepEnd(sessionId)
     },
     list: (sessionId) => checkpoints.list(sessionId),
-    rollback: (stepId, deleteAll) => checkpoints.rollback(stepId, deleteAll),
+    rollback: (stepId, deleteAll, retry) => checkpoints.rollback(stepId, deleteAll, retry),
     ...options.checkpoints
   }
 
@@ -887,6 +887,204 @@ describe('SpotFixEngine undo', () => {
 
 // Finding 5 (round 2): checks belong to the record's folder, refuse the same work the rounds refuse,
 // and can be stopped mid pass without the app quitting out from under them.
+/** The files a round of an agent leaves (null: the file is not there). */
+type Files = Record<string, string | null>
+
+function setFiles(dir: string, files: Files): void {
+  for (const [name, text] of Object.entries(files)) {
+    if (text === null) rmSync(join(dir, name), { force: true })
+    else writeFileSync(join(dir, name), text)
+  }
+}
+
+const textOf = (file: string): string | null => (existsSync(file) ? readFileSync(file, 'utf8') : null)
+
+/** A project after these rounds. `reset` brings that moment back, `open` starts the app on it. */
+async function afterRounds(orig: Files, ...rounds: Files[]) {
+  const dataDir = temp('regatta-spot-data-')
+  const shadowDir = temp('regatta-spot-shadow-')
+  const kept = temp('regatta-spot-kept-')
+  const project = makeProject(Object.fromEntries(Object.entries(orig).filter((e): e is [string, string] => e[1] !== null)))
+  const left = [...rounds]
+  const open = (): SpotFixEngine => {
+    const store = new Checkpoints({ baseDir: () => shadowDir, emitChanged: () => undefined })
+    return new SpotFixEngine({
+      dataDir,
+      root: () => project,
+      env: () => ({}),
+      agents: () => [agent('fake', true)],
+      run: stubRun((cwd) => setFiles(cwd, left.shift()!), 'auto'),
+      checkpoints: {
+        start: (id, kind, cwd, label) => store.stepStart(id, kind, cwd, label),
+        end: (id) => store.stepEnd(id),
+        list: (id) => store.list(id),
+        rollback: (stepId, deleteAll, retry) => store.rollback(stepId, deleteAll, retry)
+      },
+      detectChecks: () => [],
+      runChecks: async () => [],
+      emit: () => undefined
+    })
+  }
+  const engine = open()
+  const { id } = await engine.start(request())
+  await settle(engine, id)
+  for (let i = 1; i < rounds.length; i++) {
+    await engine.refine(id, 'again')
+    await settle(engine, id)
+  }
+  for (const dir of [dataDir, shadowDir]) cpSync(dir, join(kept, dir.split('/').pop()!), { recursive: true })
+  const reset = (): void => {
+    for (const dir of [dataDir, shadowDir]) {
+      rmSync(dir, { recursive: true })
+      cpSync(join(kept, dir.split('/').pop()!), dir, { recursive: true })
+    }
+    for (const name of readdirSync(project)) if (name !== '.git') rmSync(join(project, name))
+    setFiles(project, Object.assign({}, orig, ...rounds) as Files)
+  }
+  return { id, project, dataDir, open, reset }
+}
+
+describe('Spot fix Undo, tried again after the user did something', () => {
+  const NOTE = 'Stopped at round 1: you edited page since; older rounds were left as they are.'
+
+  // No program has a file open here, and asking the real lsof hundreds of times takes minutes on some machines.
+  const path = process.env['PATH']
+  beforeAll(() => {
+    const bin = temp('regatta-spot-bin-')
+    writeFileSync(join(bin, 'lsof'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    process.env['PATH'] = `${bin}${delimiter}${path}`
+  })
+  afterAll(() => {
+    process.env['PATH'] = path
+  })
+
+  it.each([
+    ['one file', { page: 'orig' }, { page: 'one' }, { page: 'two' }],
+    ['two files', { page: 'orig', other: 'orig' }, { page: 'one', other: 'orig' }, { page: 'two', other: 'two' }]
+  ])('undoes both rounds once the edit is taken back, with %s, also after a restart', async (_, orig, one, two) => {
+    const fix = await afterRounds(orig, one, two)
+    for (const restart of [false, true]) {
+      fix.reset()
+      let engine = fix.open()
+      writeFileSync(join(fix.project, 'page'), 'mine')
+      expect(await engine.undo(fix.id)).toMatchObject({ status: 'review', undoNote: NOTE })
+      if (restart) engine = fix.open()
+      writeFileSync(join(fix.project, 'page'), 'two')
+      const undone = await engine.undo(fix.id)
+      expect(undone).toMatchObject({ status: 'undone', undoNote: null })
+      expect(undone.undo!.flatMap((r) => r.files).filter((f) => f.action === 'kept')).toEqual([])
+      for (const name of Object.keys(orig)) expect(textOf(join(fix.project, name))).toBe('orig')
+    }
+  }, 60_000)
+
+  it.each([
+    ['changes the file', 'mine too', 'mine too', 1],
+    ['takes the edit back', 'two', 'orig', 0],
+    ['moves the file away', null, null, 0]
+  ])('goes on with a card that an older version left stopped, when the user %s', async (_, text, want, stops) => {
+    const fix = await afterRounds({ page: 'orig', other: 'orig' }, { page: 'one', other: 'one' }, { page: 'two' })
+    writeFileSync(join(fix.project, 'page'), 'mine')
+    expect((await fix.open().undo(fix.id)).undoNote).toBe(NOTE)
+    const index = join(fix.dataDir, 'spotfix', 'index.json')
+    const saved = readFileSync(index, 'utf8')
+    writeFileSync(index, saved.replace(/,\s*"state":\s*"[^"]*"/g, ''))
+    expect(readFileSync(index, 'utf8')).not.toBe(saved)
+    setFiles(fix.project, { page: text })
+    // What the file was like when the older version stopped is not known, so one more change can be needed.
+    for (let i = 0; i < stops; i++) {
+      expect(await fix.open().undo(fix.id)).toMatchObject({ status: 'review', undoNote: NOTE })
+      setFiles(fix.project, { page: `${text}` + '!'.repeat(i + 1) })
+    }
+    expect(await fix.open().undo(fix.id)).toMatchObject({ status: 'undone', undoNote: null })
+    expect([textOf(join(fix.project, 'page')), textOf(join(fix.project, 'other'))]).toEqual([want && want + '!'.repeat(stops), 'orig'])
+  }, 60_000)
+
+  // Everything the user can do before each of three tries, in every order.
+  const DOES = ['nothing', 'edit', 'edit removed', 'moved away', 'back to the older round', 'app restarted'] as const
+  const orders = DOES.flatMap((a) => DOES.flatMap((b) => DOES.map((c) => [a, b, c])))
+
+  it.each<[string, string[], ...Files[]]>([
+    ['both rounds change it', ['page'], { page: 'orig' }, { page: 'one' }, { page: 'two' }],
+    ['three rounds change it', ['page'], { page: 'orig' }, { page: 'one' }, { page: 'two' }, { page: 'three' }],
+    ['round 1 makes it', ['page'], { page: null, keep: 'k' }, { page: 'one' }, { page: 'two' }],
+    ['round 2 deletes it', ['page'], { page: 'orig', keep: 'k' }, { page: 'one' }, { page: null }],
+    ['round 1 deletes it and round 2 makes it', ['page'], { page: 'orig', keep: 'k' }, { page: null }, { page: 'two' }],
+    ['the user leaves the second file', ['page'], { page: 'orig', other: 'orig' }, { page: 'one', other: 'one' }, { page: 'two', other: 'two' }],
+    ['only round 1 changes the second file', ['page', 'other'], { page: 'orig', other: 'orig' }, { page: 'one', other: 'one' }, { page: 'two' }],
+    ['only round 2 changes the second file', ['page', 'other'], { page: 'orig', other: 'orig' }, { page: 'one' }, { page: 'two', other: 'two' }]
+  ])('never says undone while a change is there, keeps what the user wrote, and never gets stuck: %s', async (_, touched, ...states) => {
+    const [orig, ...rounds] = states as [Files, ...Files[]]
+    const fix = await afterRounds(orig, ...rounds)
+    const older = Object.assign({}, orig, ...rounds.slice(0, -1)) as Files
+    const names = Object.keys(older)
+    const file = (name: string): string => join(fix.project, name)
+    /** What a round of the agent left in this file. */
+    const agents = (name: string): (string | null)[] => rounds.filter((r) => name in r).map((r) => r[name]!)
+    let ends: string[] = []
+
+    for (const order of orders) {
+      // The rest of an order that begins like one that was undone early would do the same again.
+      if (ends.some((e) => order.join().startsWith(e))) continue
+      fix.reset()
+      let engine = fix.open()
+      const before = new Map<string, string | null>()
+      const moved = new Map<string, string>()
+      let count = 0
+      const move = (name: string): void => {
+        const text = textOf(file(name))
+        if (text === null) return
+        const to = file(`moved-${++count}`)
+        renameSync(file(name), to)
+        moved.set(to, text)
+      }
+      const undo = async (when: string): Promise<SpotFix> => {
+        const was = names.map((name) => textOf(file(name)))
+        const res = await engine.undo(fix.id)
+        names.forEach((name, i) => {
+          const now = textOf(file(name))
+          if (was[i]?.startsWith('mine')) expect(now, `${when}: ${name} of the user`).toBe(was[i])
+          if (res.status !== 'undone') return
+          if (now !== orig[name]) expect(agents(name), `${when}: ${name} is as a round left it`).not.toContain(now)
+          const kept = res.undo!.some((r) => r.files.some((f) => f.path === name && f.action === 'kept'))
+          if (now !== orig[name]) expect(kept, `${when}: ${name} is named`).toBe(true)
+        })
+        for (const [to, text] of moved) expect(textOf(to), `${when}: moved away`).toBe(text)
+        return res
+      }
+
+      let res: SpotFix | null = null
+      for (const [i, does] of order.entries()) {
+        const when = order.slice(0, i + 1).join()
+        for (const name of touched) {
+          if (does === 'edit') {
+            before.set(name, textOf(file(name)))
+            writeFileSync(file(name), `mine ${++count} of ${name}`)
+          } else if (does === 'edit removed' && before.has(name)) {
+            setFiles(fix.project, { [name]: before.get(name)! })
+            before.delete(name)
+          } else if (does === 'moved away') move(name)
+          else if (does === 'back to the older round') setFiles(fix.project, { [name]: older[name]! })
+        }
+        if (does === 'app restarted') engine = fix.open()
+        res = await undo(when)
+        if (res.status === 'undone') {
+          ends = [...ends, when]
+          break
+        }
+        expect(names.filter((name) => res!.undoNote?.includes(name)), when).not.toEqual([])
+      }
+      // What the card names is moved away, and it gets on, one file after the other.
+      for (let i = 0; res!.status !== 'undone'; i++) {
+        const named = names.filter((name) => res!.undoNote?.includes(name) && textOf(file(name)) !== null)
+        expect(named, `${order.join()}: something to move`).not.toEqual([])
+        expect(i, `${order.join()}: stuck`).toBeLessThan(names.length)
+        named.forEach(move)
+        res = await undo(`${order.join()}, then moved away`)
+      }
+    }
+  }, 600_000)
+})
+
 describe('SpotFixEngine checks', () => {
   it('keeps the folder busy until check edits are recorded for Undo', async () => {
     let release!: () => void
@@ -1631,6 +1829,7 @@ describe('a folder exchanged with a file in Spot fix', () => {
     const undone = await engine.undo(done.id)
     expect(undone).toMatchObject({ status: 'undone', undoNote: null })
     expect(undone.undo!.flatMap((r) => r.files).filter((f) => f.action === 'kept')).toMatchObject([
+      { path: 'page', note: 'it changed after the roll back, so it stays as it is' },
       { path: 'page', note: 'it changed after the roll back, so it stays as it is' }
     ])
     expect(readFileSync(join(project, 'page'), 'utf8')).toBe('mine')

@@ -1961,20 +1961,23 @@ export class Checkpoints {
 
   // ---- roll back and redo ----
 
-  /** `deleteAll`: the user was told that this deletes nearly every file of the folder, and wants it. */
-  async rollback(stepId: string, deleteAll = false): Promise<RollbackResult> {
-    return this.restoreOp(stepId, 'rollback', deleteAll)
+  /**
+   * `deleteAll`: the user was told that this deletes nearly every file of the folder, and wants it.
+   * `retry`: a step that is rolled back already is looked at once more, as after a partial one, instead of being refused.
+   */
+  async rollback(stepId: string, deleteAll = false, retry = false): Promise<RollbackResult> {
+    return this.restoreOp(stepId, 'rollback', deleteAll, retry)
   }
 
   async redo(stepId: string): Promise<RollbackResult> {
     return this.restoreOp(stepId, 'redo')
   }
 
-  private restoreOp(stepId: string, dir: 'rollback' | 'redo', deleteAll = false): Promise<RollbackResult> {
+  private restoreOp(stepId: string, dir: 'rollback' | 'redo', deleteAll = false, retry = false): Promise<RollbackResult> {
     this.ensureLoaded()
     const step = this.allSteps.get(stepId)
     if (!step) return Promise.reject(new Error(`Checkpoint step ${stepId} not found`))
-    return this.queueFor(step.shadowDir).enqueue(() => this.restore(step, dir, deleteAll))
+    return this.queueFor(step.shadowDir).enqueue(() => this.restore(step, dir, deleteAll, retry))
   }
 
   private anyActive(root: string): boolean {
@@ -2450,7 +2453,7 @@ export class Checkpoints {
     this.clearJournal(shadowDir)
   }
 
-  private async restore(step: StoredStep, dir: 'rollback' | 'redo', deleteAll: boolean): Promise<RollbackResult> {
+  private async restore(step: StoredStep, dir: 'rollback' | 'redo', deleteAll: boolean, retry: boolean): Promise<RollbackResult> {
     const verb = dir === 'rollback' ? 'rewound' : 'restored'
     const refuse = (reason: string): RollbackResult => ({
       stepId: step.id,
@@ -2470,7 +2473,8 @@ export class Checkpoints {
     if (!step.rootId) {
       return refuse('This step was recorded by an older version of Regatta, which did not save the identity of the project folder, so it cannot be restored safely.')
     }
-    if (dir === 'rollback' && step.rolledBack && !step.partial) {
+    const done = dir === 'rollback' && step.rolledBack && !step.partial
+    if (done && !retry) {
       return {
         stepId: step.id,
         files: step.files.map((f) => ({
@@ -2554,7 +2558,7 @@ export class Checkpoints {
         const paths = candidates.map((f) => f.path)
         fromTree = await this.lookupTree(ctx, fromSha, paths)
         toTree = await this.lookupTree(ctx, toSha, paths)
-        if (dir === 'rollback' && step.partialDirection === 'rollback') left = await this.leftBehind(ctx, step, toTree)
+        if (done || (dir === 'rollback' && step.partialDirection === 'rollback')) left = await this.leftBehind(ctx, step, toTree)
       } catch (err) {
         return refuse(`Nothing was changed: Regatta could not read this checkpoint (${errText(err)}).`)
       }
