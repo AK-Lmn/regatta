@@ -111,6 +111,11 @@ describe.skipIf(process.platform === 'win32')('loadShellEnv', () => {
     start('exit 1')
     expect(await loadShellEnv(known, failed)).toEqual(known)
     expect(failed).toHaveBeenCalledOnce()
+    // An interactive zsh or bash that waits for something in its start file does not end on SIGTERM.
+    start('trap "" TERM\nwhile :; do sleep 1; done')
+    expect(await loadShellEnv(known, failed)).toEqual(known)
+    expect(failed).toHaveBeenCalledTimes(2)
+    start('exit 1')
     expect((await loadShellEnv())['PATH']).toBe(process.env['PATH'])
-  })
+  }, 20_000)
 })

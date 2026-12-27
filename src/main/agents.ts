@@ -1,14 +1,13 @@
 // Finds which agent CLIs are installed and their versions.
 
-import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { AGENTS, AGENT_ORDER } from '../shared/agents'
 import type { AgentKind, DetectedAgent } from '../shared/types'
+import { ask } from './ask'
 
-function run(file: string, args: string[], env: Record<string, string>, timeout = 4000): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(file, args, { env, timeout }, (err, stdout) => resolve(err ? null : String(stdout)))
-  })
+async function run(file: string, args: string[], env: Record<string, string>, timeout = 4000): Promise<string | null> {
+  const { stdout, code } = await ask(file, args, { env, timeout })
+  return code === 0 ? stdout : null
 }
 
 async function which(command: string, env: Record<string, string>): Promise<string | null> {
