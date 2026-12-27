@@ -13,6 +13,7 @@ export default async function relay() {
   })
 
   await t.step('a usage limit shows the relay card', async () => {
+    await t.waitForState(0, 'idle', 10000)
     await t.typeInto(0, "You've hit your usage limit. It resets 11:58pm")
     await win.waitForSelector('[data-testid=relay-card]', { timeout: 20000 })
     await t.waitForState(0, 'waiting', 10000)
