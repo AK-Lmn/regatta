@@ -201,7 +201,9 @@ describe('steps come off in order', () => {
     await turn(cwd, 'around', { 'app/page': '3' })
     await turn(cwd, 'around again', { 'app/page': '2' })
     const { c } = start(base)
-    expect(said(await c.rollback(inner))).toEqual({ page: `${LATER}: around again`, style: 'rewound' })
+    const result = await c.rollback(inner)
+    expect(said(result)).toEqual({ page: `${LATER}: around again`, style: 'rewound' })
+    expect(result.files[0]!.later!.folder).toBe(cwd)
     const outer = await turn(cwd, 'outer', { 'app/style': '5' })
     await turn(join(cwd, 'app'), 'inside', { style: '6' })
     expect(said(await start(base).c.preview(outer))).toEqual({ 'app/style': `${LATER}: inside` })
@@ -234,6 +236,21 @@ describe('a redo', () => {
     await c.rollback(c.project(cwd)[1]!.id)
     expect((await c.redo(one)).verified).toBe(true)
     expect(read(cwd, 'page')).toBe('2')
+  })
+
+  it('leaves it also when the rest of the step was rolled back after that', async () => {
+    const { cwd, base, turn } = setup({ page: '1', style: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2' })
+    const two = await turn(cwd, 'two', { page: '3' })
+    const { c, turn: next } = start(base)
+    await c.rollback(one)
+    await next(cwd, 'three', { style: '5' })
+    await next(cwd, 'four', { style: '1' })
+    await c.rollback(two)
+    await c.rollback(one)
+    expect(read(cwd, 'page')).toBe('1')
+    expect(said(await start(base).c.redo(one))).toEqual({ page: 'restored', style: `${LATER}: four` })
+    expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['2', '1'])
   })
 
   it('is not held up by a step from before the roll back', async () => {

@@ -78,7 +78,8 @@ export interface RollbackFile extends StepFile {
   /** The file could not be written (a disk or git failure), as opposed to being kept because the user edited it. */
   error?: boolean
   /** Kept because it is as this later step left it. */
-  later?: { label: string; endedAt: number }
+  /** `folder`: where it worked, when that is a folder inside or around this one, which has a list of its own. */
+  later?: { label: string; endedAt: number; folder?: string }
   /** Kept because it changed after its part was rolled back. Nothing waits for it. */
   since?: boolean
   /** What was on disk when Spot fix Undo first kept it, to see at a later try whether the user did something about it. */

@@ -56,8 +56,9 @@ function FileRow({ file }: { file: RollbackFile | { path: string; added: number;
         {'action' in file && <ActionBadge file={file} />}
       </div>
       {later && (
-        <p data-testid="checkpoint-later" className="truncate text-[11px] text-muted" title={later.label}>
-          {stepTime(later.endedAt, Date.now())} · {later.label}
+        <p data-testid="checkpoint-later" className="truncate text-[11px] text-muted" title={later.folder ? `${later.label} (${later.folder})` : later.label}>
+          {stepTime(later.endedAt, Date.now())} · {later.folder && `in ${basename(later.folder)} · `}
+          {later.label}
         </p>
       )}
     </div>

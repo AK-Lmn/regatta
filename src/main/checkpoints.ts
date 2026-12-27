@@ -185,7 +185,7 @@ interface StoredStep extends CheckpointStep {
   leftOutPaths?: string[]
   /** Which operation was left unfinished while `partial` is set. */
   partialDirection?: 'rollback' | 'redo'
-  /** When it was last rolled back. A redo never replaces what a step left that began after this. */
+  /** When it was rolled back, the first time if it took several. A redo never replaces what a step left that began after this. */
   rolledBackAt?: number
   /** Files a roll back kept because a later step had changed them. They can follow once that step is rolled back. */
   laterPaths?: string[]
@@ -2678,7 +2678,7 @@ export class Checkpoints {
       this.removeCrashLeftovers(step, journal.paths)
       // A crash before the first recorded write leaves only a retry, not a redo.
       step.rolledBack = journal.kind === 'redo' || step.rewoundPaths.length > 0
-      if (journal.kind === 'rollback') step.rolledBackAt = journal.startedAt || Date.now()
+      if (journal.kind === 'rollback') step.rolledBackAt ??= journal.startedAt || Date.now()
       if (!this.saveSteps(shadowDir)) return
     }
     this.clearJournal(shadowDir)
@@ -2816,9 +2816,11 @@ export class Checkpoints {
         const oid = cur.kind === 'absent' ? null : 'oid' in cur ? cur.oid : ''
         return others.get(path)!.find((v) => v.oid === undefined || v.oid === oid)?.step
       }
+      const nameOf = this.folderNames()
       const keepForLater = (f: StepFile, later: StoredStep): void => {
         note(f, 'kept', LATER_STEP)
-        outcome.get(f.path)!.later = { label: later.label, endedAt: later.endedAt }
+        const elsewhere = nameOf(later.cwd) !== folder
+        outcome.get(f.path)!.later = { label: later.label, endedAt: later.endedAt, ...(elsewhere ? { folder: later.cwd } : {}) }
       }
       /** Redo: a file that was kept is not as the step had left it, so there is something to redo later. */
       let toRedo = false
@@ -3180,7 +3182,7 @@ export class Checkpoints {
         if (waiting.length > 0) step.laterPaths = waiting
         if (doneNow.length + since.size > 0) {
           step.rolledBack = true
-          step.rolledBackAt = Date.now()
+          step.rolledBackAt ??= Date.now()
           step.rewoundPaths = step.files.map((f) => f.path).filter((path) => since.has(path) || outcome.get(path)?.action === verb)
           if (partialNow) {
             step.partial = true
@@ -3192,6 +3194,7 @@ export class Checkpoints {
         } else {
           step.rolledBack = false
           delete step.rewoundPaths
+          delete step.rolledBackAt
           // Nothing was applied, but a failure that Retry can fix must stay visible, with its direction.
           if (partialNow) {
             step.partial = true
