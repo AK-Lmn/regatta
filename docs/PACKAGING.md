@@ -20,9 +20,9 @@ You need `node_modules` installed first (`npm install`), which also downloads th
 Everything lands in `dist/` (gitignored):
 
 - `dist/mac-arm64/Regatta.app`: the app bundle for Apple silicon.
-- `dist/Regatta-0.1.5-arm64.dmg`: the disk image to hand to someone. It has the app and an
+- `dist/Regatta-0.1.6-arm64.dmg`: the disk image to hand to someone. It has the app and an
   Applications link.
-- `dist/Regatta-0.1.5-arm64.zip`: the same app zipped, for drag and drop or an updater.
+- `dist/Regatta-0.1.6-arm64.zip`: the same app zipped, for drag and drop or an updater.
 
 The app is the same code that `npm run start` runs. The only packaging differences are:
 
@@ -43,7 +43,7 @@ binary launch on this Mac.
 What that means in practice:
 
 - An app you just built on your own Mac opens normally: `open dist/mac-arm64/Regatta.app`, or run
-  the packaged e2e check below.
+  the packaged e2e check below. Quit an installed Regatta first, or its window comes to the front instead.
 - A copy someone **downloaded** carries the quarantine flag, so Gatekeeper blocks a plain double
   click. To open it the first time: try to open it once, then go to System Settings > Privacy &
   Security and click Open Anyway. On macOS 14 and older, right clicking the app and choosing Open
@@ -86,6 +86,6 @@ after `npm run dist`:
 REGATTA_PACKAGED_APP=dist/mac-arm64/Regatta.app env -u ELECTRON_RUN_AS_NODE node scripts/e2e/run.mjs packaged
 ```
 
-It checks: the window opens on the home screen, `app:info` reports version 0.1.5, the main process
+It checks: the window opens on the home screen, `app:info` reports version 0.1.6, the main process
 finds `process.resourcesPath/video/regatta-video.js`, a Terminal pane starts and prints output
 (proving node-pty loads from the unpacked binary), and Settings > About opens.
