@@ -620,7 +620,9 @@ export class FlowEngine {
             env,
             allowCommands: false,
             onActivity: (line) => {
+              // Only the tail is shown or handed on. Rejoining the full run slows every later update.
               lines.push(line)
+              if (lines.length > KEEP_LINES) lines.shift()
               stepRun.output = tail(lines.join('\n'), KEEP_LINES)
               this.touch(runtime)
             },
@@ -636,7 +638,6 @@ export class FlowEngine {
           if (this.quitting) return
           if (runtime.cancelled) return this.endStopped(runtime)
           stepRun.exitCode = result.exitCode
-          stepRun.output = tail(lines.join('\n'), KEEP_LINES)
           stepRun.endedAt = Date.now()
           previous = stepRun.output
           if (stuck) {

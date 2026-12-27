@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest'
 import { AGENTS } from '../../shared/agents'
 import type { Flow, FlowRun, FlowStep } from '../../shared/flows'
 import type { AgentKind, DetectedAgent } from '../../shared/types'
+import * as checks from '../heats/checks'
 import { FlowEngine } from './engine'
 import type { RunHandle, RunOptions, RunResult } from '../heats/runner'
 
@@ -342,6 +343,26 @@ describe('a run', () => {
     expect(opts.env).toEqual(ENV)
     expect(opts.allowCommands).toBe(false)
     harness.engine.stop(started.id)
+  })
+
+  it('bounds the work per activity update and hands off the last 60 lines of a long run', async () => {
+    const h = writerHarness()
+    const flow = h.engine.save(makeFlow({ steps: [agentStep('one', 'Plan'), agentStep('two', '{{previous}}')] }))
+    const lines = Array.from({ length: 512 }, (_, i) => String(i).padEnd(200, '.'))
+    // Measure the text scanned per update instead of relying on a timing threshold.
+    const scan = vi.spyOn(checks, 'tail')
+    try {
+      const { id } = await h.engine.run(flow.id)
+      const first = h.runs[0]!
+      for (const line of lines) first.onActivity(line)
+      await waitFor('the second step', () => runOf(h, id).status === 'done')
+      const expected = lines.slice(-60).join('\n')
+      expect(h.runs[1]?.prompt).toBe(expected)
+      expect(runOf(h, id).steps[0]?.output).toBe(expected)
+      expect(Math.max(...scan.mock.calls.map(([text]) => text.length))).toBeLessThanOrEqual(60 * 201)
+    } finally {
+      scan.mockRestore()
+    }
   })
 
   it('hands the previous step output to the next step prompt', async () => {
