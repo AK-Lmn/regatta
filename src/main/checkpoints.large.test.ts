@@ -2,7 +2,7 @@
 // made before the first step needs it, and a snapshot that was cut short does not stop every later one.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -376,5 +376,53 @@ describe('a snapshot that was cut short', () => {
     await gone
     await expect(c.stepStart('s1', 'fake', cwd, 'free')).resolves.toBeUndefined()
     expect(existsSync(lock)).toBe(false)
+  })
+})
+
+describe('files git cannot record', () => {
+  it('are left out and named, the rest is protected, and a roll back never touches them', async () => {
+    if (process.getuid?.() === 0) return
+    const cwd = project(3)
+    const secret = join(cwd, 'secret.txt')
+    writeFileSync(secret, 'before\n')
+    chmodSync(secret, 0o000)
+    const inner = join(cwd, 'new repo')
+    mkdirSync(inner)
+    execFileSync('git', ['init', '-q'], { cwd: inner })
+    writeFileSync(join(inner, 'inner.txt'), 'before\n')
+    const { c } = make()
+
+    await c.stepStart('s1', 'fake', cwd, 'edit')
+    writeFileSync(join(cwd, 'part0', 'f1.txt'), 'agent\n')
+    chmodSync(secret, 0o644)
+    writeFileSync(join(inner, 'inner.txt'), 'agent\n')
+    await c.stepEnd('s1')
+
+    const step = c.list('s1')[0]!
+    expect(step.unprotected).toBeUndefined()
+    expect(step.skipped).toEqual([
+      { path: 'secret.txt', reason: 'cannot be read' },
+      { path: 'new repo/', reason: 'a git repository without a commit' }
+    ])
+    await c.rollback(step.id)
+    expect(readFileSync(join(cwd, 'part0', 'f1.txt'), 'utf8')).toBe('file 1\r\n')
+    expect(readFileSync(secret, 'utf8')).toBe('before\n')
+    expect(readFileSync(join(inner, 'inner.txt'), 'utf8')).toBe('agent\n')
+  })
+
+  it('a file the agent makes unreadable is not deleted or replaced by a roll back', async () => {
+    if (process.getuid?.() === 0) return
+    const cwd = project(3)
+    const file = join(cwd, 'part0', 'f1.txt')
+    const { c } = make()
+    await c.stepStart('s1', 'fake', cwd, 'edit')
+    writeFileSync(file, 'agent\n')
+    chmodSync(file, 0o000)
+    await c.stepEnd('s1')
+    const step = c.list('s1')[0]!
+    expect(step.skipped).toEqual([{ path: 'part0/f1.txt', reason: 'cannot be read' }])
+    await c.rollback(step.id)
+    chmodSync(file, 0o644)
+    expect(readFileSync(file, 'utf8')).toBe('agent\n')
   })
 })

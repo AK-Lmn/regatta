@@ -27,6 +27,10 @@ works on a copy of it.
 Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
 open and no index lock is there.
 
+**What git cannot record.** One file that cannot be read, or a git repository without a commit in a subfolder, makes
+`git add -A` give up on everything. Both are left out of the snapshot like files over the size limit, and the step names
+them. Ignored files and these are never deleted by a roll back.
+
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
 in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
 is there when the user presses Enter, and only has to store what changed since. Closing the last pane of the folder or

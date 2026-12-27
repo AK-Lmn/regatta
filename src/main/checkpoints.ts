@@ -13,6 +13,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
+  accessSync,
   appendFileSync,
   closeSync,
   constants as fsConstants,
@@ -905,14 +906,36 @@ export class Checkpoints {
     }
   }
 
-  /** Files over the size limit leave the index and the snapshot; returns what was skipped and how many files are new or changed. */
+  /** Whether `dir` is a git repository without a commit. git cannot record one and gives up the whole add over it. */
+  private async isEmptyRepository(ctx: Ctx, dir: string): Promise<boolean> {
+    const at = join(ctx.root, dir)
+    if (!existsSync(join(at, '.git'))) return false
+    const env = { ...ctx.env }
+    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
+    return runGit(['-C', at, 'rev-parse', '--verify', '--quiet', 'HEAD'], 'rev-parse', { cwd: at, env, timeoutMs: this.gitTimeoutMs }).then(
+      () => false,
+      () => true
+    )
+  }
+
+  /**
+   * What git could not or should not store leaves the index and the snapshot: files over the size limit, files that
+   * cannot be read, repositories without a commit. Returns what was skipped and how many files are new or changed.
+   */
   private async skipOversize(ctx: Ctx): Promise<{ skipped: SkippedItem[]; excludes: string[]; changed: number }> {
     const listing = await this.gitText(ctx, ['ls-files', '-z', '-m', '-o', '--exclude-standard'])
     const seen = new Set<string>()
     const big: string[] = []
+    const unreadable: string[] = []
+    const empty: string[] = []
     for (const p of listing.split('\0')) {
       if (!p || seen.has(p)) continue
       seen.add(p)
+      // The only folders git lists are repositories of their own.
+      if (p.endsWith('/')) {
+        if (!p.includes('\n') && (await this.isEmptyRepository(ctx, p))) empty.push(p)
+        continue
+      }
       let st: Stats
       try {
         st = lstatSync(join(ctx.root, p))
@@ -920,18 +943,29 @@ export class Checkpoints {
         continue
       }
       // A path with a newline cannot be written into an ignore file, so it is snapshotted as usual.
-      if (st.isFile() && st.size > this.maxFileBytes && !p.includes('\n')) big.push(p)
+      if (!st.isFile() || p.includes('\n')) continue
+      if (st.size > this.maxFileBytes) big.push(p)
+      else {
+        try {
+          accessSync(join(ctx.root, p), fsConstants.R_OK)
+        } catch {
+          unreadable.push(p)
+        }
+      }
     }
-    const changed = seen.size - big.length
-    if (big.length === 0) return { skipped: [], excludes: [], changed }
-    for (let i = 0; i < big.length; i += LS_TREE_CHUNK) {
-      await this.git(ctx, ['rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', ...big.slice(i, i + LS_TREE_CHUNK)])
+    const files = [...big, ...unreadable]
+    for (let i = 0; i < files.length; i += LS_TREE_CHUNK) {
+      await this.git(ctx, ['rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', ...files.slice(i, i + LS_TREE_CHUNK)])
     }
     const mb = Math.max(1, Math.round(this.maxFileBytes / (1024 * 1024)))
     return {
-      skipped: big.map((path) => ({ path, reason: this.maxFileBytes >= 1024 * 1024 ? `larger than ${mb} MB` : `larger than ${this.maxFileBytes} bytes` })),
-      excludes: big.map(excludePattern),
-      changed
+      skipped: [
+        ...big.map((path) => ({ path, reason: this.maxFileBytes >= 1024 * 1024 ? `larger than ${mb} MB` : `larger than ${this.maxFileBytes} bytes` })),
+        ...unreadable.map((path) => ({ path, reason: 'cannot be read' })),
+        ...empty.map((path) => ({ path, reason: 'a git repository without a commit' }))
+      ],
+      excludes: [...files, ...empty].map(excludePattern),
+      changed: seen.size - files.length - empty.length
     }
   }
 
