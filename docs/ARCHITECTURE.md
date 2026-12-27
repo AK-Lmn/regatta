@@ -21,6 +21,9 @@ Every channel the first build wave needs is already declared and already has a h
 function and the UI that uses it. If you truly need a new channel, add it to `ipc.ts` (types and
 the channel list) and register it in `src/main/index.ts`, and say so in your report.
 
+The window opens before main has read the login shell and looked for the agents. Until that is done every
+request waits, except `prefs:get`. If a step of the start fails, a dialog says why and the app ends.
+
 Renderer code calls main like this:
 
 ```ts
