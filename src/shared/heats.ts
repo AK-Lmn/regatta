@@ -128,18 +128,25 @@ const JS_NOT_CODE =
   /(?<=(?:^|[\n(,=:[!&|?{};>+]|\b(?:return|typeof|case|await|yield|else))[ \t]{0,99})\/(?![*\/])(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n]){0,200}\]|[^\/\\[\r\n]){1,200}\/|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60|("(?:\\[\s\S]|[^"\\\r\n])*|'(?:\\[\s\S]|[^'\\\r\n])*|\x60[\s\S]*|\/\*[\s\S]*)/g
 const PYTHON_NOT_CODE =
   /"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|("""[\s\S]*|'''[\s\S]*)|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|#[^\r\n]*|("(?:\\[\s\S]|[^"\\\r\n])*|'(?:\\[\s\S]|[^'\\\r\n])*)/g
+// A string between backticks can span lines and has no escapes. Quotes also stand around single characters.
+const GO_NOT_CODE =
+  /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|\x60[^\x60]*\x60|("(?:\\[^\r\n]|[^"\\\r\n])*|'(?:\\[^\r\n]|[^'\\\r\n])*|\x60[^\x60]*|\/\*[\s\S]*)/g
 
-// Marks that switch tests off while their `it(` or `def test_` stays. `it.skip(` is not one: it is no case any more.
+// Marks that switch tests off while their `it(`, `def test_` or `func Test` stays. `it.skip(` is not one: it is no case any more.
 const JS_SKIPPED = /\b(?:describe|suite|context)(?:\.\w+)*\.(?:skip|only)\b|\b[xf]describe\s*\(/g
-const PYTHON_SKIPPED = /\b(?:pytest\.mark|unittest)\.skip\b/g
+const PYTHON_SKIPPED = /\bpytest\.mark\.skip(?:if)?\b|\bunittest\.skip\b|\b(?:pytest\.skip|self\.skipTest)\s*\(/g
+const GO_SKIPPED = /\bt\.Skip(?:f|Now)?\s*\(/g
 
-/** Counts familiar test and assertion markers, ignoring comments and strings in Python and JS/TS files. */
+/** Counts familiar test and assertion markers, ignoring comments and strings in Python, Go and JS/TS files. */
 export function countTests(text: string, path: string): TestCount {
   let code = text
   let skipped = 0
   if (/\.py$/i.test(path)) {
     code = code.replace(PYTHON_NOT_CODE, ' $1$2')
     skipped = (code.match(PYTHON_SKIPPED) ?? []).length
+  } else if (/\.go$/i.test(path)) {
+    code = code.replace(GO_NOT_CODE, ' $1')
+    skipped = (code.match(GO_SKIPPED) ?? []).length
   } else if (/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(path)) {
     code = code.replace(JS_NOT_CODE, ' $1')
     skipped = (code.match(JS_SKIPPED) ?? []).length

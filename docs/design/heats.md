@@ -65,7 +65,8 @@ other lanes. All copies hold the dependencies as they were when they were made, 
 Test files: paths matching `*.test.*`, `*.spec.*`, `*_test.*`, `test_*.py`, or inside `test/`,
 `tests/`, `__tests__/`, `spec/`. Test cases: occurrences of `it(`, `test(`, `def test_`, `func Test`.
 Assertions: `expect(`, `assert`. Skipped: `describe.skip`, `describe.only` (it leaves out the rest),
-`xdescribe(`, `fdescribe(`, `pytest.mark.skip`, `unittest.skip`. Counting is done on the file text at `base`
+`xdescribe(`, `fdescribe(`, `pytest.mark.skip`, `pytest.mark.skipif`, `unittest.skip`, `pytest.skip(`,
+`self.skipTest(`, `t.Skip(`, `t.Skipf(`, `t.SkipNow(`. Comments and strings do not count. Counting is done on the file text at `base`
 and in the lane. A lane that edited a test file without removing anything passes, and the gate names the file. The same
 goes for a lane that edited the package.json script a check runs: the checks gate says so.
 
