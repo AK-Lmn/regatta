@@ -83,14 +83,23 @@ export function shardOf(files, index, count) {
   return machines[index - 1]?.files ?? []
 }
 
-function ciFiles() {
+function testFiles() {
   return readdirSync(dir)
     .filter((file) => file.endsWith('.test.mjs'))
     .map((file) => file.replace('.test.mjs', ''))
-    .filter((name) => !OUT.has(name))
+}
+
+function ciFiles() {
+  return testFiles().filter((name) => !OUT.has(name))
 }
 
 function main() {
+  const present = new Set(testFiles())
+  const missing = Object.keys(SECONDS).filter((name) => !present.has(name))
+  if (missing.length > 0) {
+    console.error(`End-to-end files named in the weights are missing: ${missing.join(', ')}`)
+    process.exit(1)
+  }
   const match = /^(\d+)\/(\d+)$/.exec(process.argv[2] ?? '')
   if (!match) {
     console.error('Use: node scripts/e2e/ci.mjs <part>/<parts>, for example 1/2')
