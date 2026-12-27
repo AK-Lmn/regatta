@@ -22,6 +22,12 @@ function firstLine(text: string | null): string | null {
   return line ? line.slice(0, 60) : null
 }
 
+/** Wraps a task so that a call while it runs gets the answer of that run instead of starting another. */
+export function oneAtATime<T>(task: () => Promise<T>): () => Promise<T> {
+  let running: Promise<T> | null = null
+  return () => (running ??= task().finally(() => (running = null)))
+}
+
 export interface DetectOptions {
   /** Adds the internal test agent (used by e2e tests). */
   includeFake: boolean

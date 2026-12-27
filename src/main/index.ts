@@ -6,7 +6,7 @@ import { readlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { INVOKE_CHANNELS, type EventChannels, type InvokeChannels, type SendChannels } from '../shared/ipc'
 import type { DetectedAgent, SessionStatus } from '../shared/types'
-import { detectAgents } from './agents'
+import { detectAgents, oneAtATime } from './agents'
 import { cleanEnv, findOnPath, loadShellEnv, stripRepoRoutingFromProcess } from './env'
 import { listDir, readFile, writeFile } from './files'
 import { createWorktree, gitStatus, worktreesDir } from './git'
@@ -442,12 +442,18 @@ else if (!isFirst) {
     if (/^https?:\/\//.test(url)) await shell.openExternal(url)
   })
   handle('agents:list', () => agents)
-  handle('agents:rescan', async () => {
-    // An installer may have put its folder on the PATH after Regatta started.
-    shellEnv = await loadShellEnv(shellEnv)
-    agents = await detectAgents(shellEnv, { includeFake: isTest, appPath: app.getAppPath() })
-    return agents
-  })
+  handle(
+    'agents:rescan',
+    oneAtATime(async () => {
+      let problem: string | null = null
+      // An installer may have put its folder on the PATH after Regatta started.
+      shellEnv = await loadShellEnv(shellEnv, () => {
+        problem = 'Your login shell could not be read, so an agent you just installed can be missing here.'
+      })
+      agents = await detectAgents(shellEnv, { includeFake: isTest, appPath: app.getAppPath() })
+      return { agents, problem }
+    })
+  )
   handle('session:create', (opts) => s.create(opts))
   handle('session:list', () => s.list())
   handle('session:snapshot', (id) => s.snapshot(id))
