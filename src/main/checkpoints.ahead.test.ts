@@ -19,7 +19,7 @@ function temp(prefix: string): string {
 }
 afterAll(() => {
   for (const dir of cleanup) rmSync(dir, { recursive: true, force: true })
-})
+}, 120_000)
 
 const REAL_GIT = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
 const IDENTITY = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false']
