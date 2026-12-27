@@ -6,7 +6,8 @@ branches. Redo puts the step's version back.
 
 ## Storage
 
-A private shadow repository per workspace at `~/.regatta/checkpoints/<sha1(workspace path) first 12>/`.
+A private shadow repository per workspace at `~/.regatta/checkpoints/<sha1(workspace path) first 12>/`, or in `checkpoints/` of
+the app data folder when `REGATTA_USER_DATA` names one.
 All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
 `GIT_INDEX_FILE=<shadow>/index`, so the project's `.git` is never read or written. The project's
 `.gitignore` rules still apply. `snapshot(label)` is `git add -A` then
@@ -27,12 +28,16 @@ works on a copy of it.
 Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
 open and no index lock is there.
 
-**Two windows.** Nothing keeps a second Regatta from opening the same folder, and the queue only orders the work of one.
-So no file of the store that a call needs for itself has a fixed name: the copy of the index, the ignore rules of one
+**Two copies of Regatta.** One app data folder belongs to one open copy: a second start brings the window that is open to the
+front and ends. A copy with app data of its own (`REGATTA_USER_DATA`) runs beside it and has its own checkpoints. But the
+agents of both see the same project folder. If they work in it at the same time, a step of one copy can take in what the
+agent of the other did, and its roll back undoes that too. So give them different folders or lanes.
+
+An older version does not know this rule and can still write the same store, so no file of the store that a call needs for itself has a fixed name: the copy of the index, the ignore rules of one
 snapshot and the files of a roll back are called `<what>.<pid>-<random>.tmp`, and a snapshot removes those whose process no
-longer runs. Files both windows read (`info/attributes`, `info/exclude`, the history) are replaced as a whole and only when
+longer runs. Files that two copies read (`info/attributes`, `info/exclude`, the history) are replaced as a whole and only when
 they change. `git gc` keeps what is younger than an hour, since a snapshot has no ref until it is finished. The index has
-git's own lock: when both windows add at the same moment, one of the turns is recorded as not protected.
+git's own lock: when two copies add at the same moment, one of the turns is recorded as not protected.
 
 **A tree that lost its files.** git takes a missing index for an empty one and writes an empty tree without an error, and
 rolling back to that would delete the project. So every tree is counted (from the header of the index it was written from,

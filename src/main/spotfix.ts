@@ -683,6 +683,7 @@ export class SpotFixEngine {
 
     // What was on disk when Undo first kept a file. A result of an older version does not have it.
     const asked = new Map<string, string>()
+    const earlier = new Map((fix.undo ?? []).map((r) => [r.stepId, r]))
     for (const f of (fix.undo ?? []).flatMap((r) => r.files)) if (f.state) asked.set(f.path, f.state)
     // A retry rebuilds the list: an old refused entry or a duplicated attempt never carries over.
     const results: RollbackResult[] = []
@@ -732,7 +733,16 @@ export class SpotFixEngine {
         continue
       }
       // The card has asked before Undo, and it has no second question for a round that made nearly every file.
-      const res = await this.deps.checkpoints.rollback(round.stepId, true, true)
+      const res = await this.deps.checkpoints.rollback(round.stepId, true, true).catch((err: unknown): RollbackResult => {
+        let why = err instanceof Error ? err.message : String(err)
+        // The list of checkpoints is limited, so an old step can be gone. One that was undone completely needs it no more.
+        if (why === `Checkpoint step ${round.stepId} not found`) {
+          const last = earlier.get(round.stepId!)
+          if (last?.verified && last.files.every((f) => f.action === 'rewound')) return last
+          why = 'its checkpoint is not in the list any more'
+        }
+        return { stepId: round.stepId!, files: [], verified: false, summary: why, refused: why, direction: 'rollback' }
+      })
       results.push(res)
       if (res.refused) {
         stopped = `Stopped at round ${n}: ${res.refused.replace(/\.$/, '')}. Older rounds were left as they are.`

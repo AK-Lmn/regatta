@@ -906,7 +906,7 @@ async function afterRounds(orig: Files, ...rounds: Files[]) {
   const kept = temp('regatta-spot-kept-')
   const project = makeProject(Object.fromEntries(Object.entries(orig).filter((e): e is [string, string] => e[1] !== null)))
   const left = [...rounds]
-  const open = (): SpotFixEngine => {
+  const open = (broken?: Error): SpotFixEngine => {
     const store = new Checkpoints({ baseDir: () => shadowDir, emitChanged: () => undefined })
     return new SpotFixEngine({
       dataDir,
@@ -918,7 +918,7 @@ async function afterRounds(orig: Files, ...rounds: Files[]) {
         start: (id, kind, cwd, label) => store.stepStart(id, kind, cwd, label),
         end: (id) => store.stepEnd(id),
         list: (id) => store.list(id),
-        rollback: (stepId, deleteAll, retry) => store.rollback(stepId, deleteAll, retry)
+        rollback: (stepId, deleteAll, retry) => (broken ? Promise.reject(broken) : store.rollback(stepId, deleteAll, retry))
       },
       detectChecks: () => [],
       runChecks: async () => [],
@@ -941,7 +941,7 @@ async function afterRounds(orig: Files, ...rounds: Files[]) {
     for (const name of readdirSync(project)) if (name !== '.git') rmSync(join(project, name))
     setFiles(project, Object.assign({}, orig, ...rounds) as Files)
   }
-  return { id, project, dataDir, open, reset }
+  return { id, project, dataDir, shadowDir, open, reset }
 }
 
 describe('Spot fix Undo, tried again after the user did something', () => {
@@ -997,6 +997,36 @@ describe('Spot fix Undo, tried again after the user did something', () => {
     }
     expect(await fix.open().undo(fix.id)).toMatchObject({ status: 'undone', undoNote: null })
     expect([textOf(join(fix.project, 'page')), textOf(join(fix.project, 'other'))]).toEqual([want && want + '!'.repeat(stops), 'orig'])
+  }, 60_000)
+
+  it.each([
+    [3, 'undone', null, 'orig'],
+    [2, 'review', 'Stopped at round 2: its checkpoint is not in the list any more. Older rounds were left as they are.', 'two']
+  ])('uses what an earlier try did, or says why it stops, when the checkpoint of round %i is gone', async (round, status, undoNote, notes) => {
+    const fix = await afterRounds({ page: 'orig', notes: 'orig' }, { notes: 'one' }, { notes: 'two' }, { page: 'three' })
+    writeFileSync(join(fix.project, 'notes'), 'mine')
+    expect((await fix.open().undo(fix.id)).undoNote).toBe('Stopped at round 1: you edited notes since; older rounds were left as they are.')
+    writeFileSync(join(fix.project, 'notes'), 'two')
+    // Newest first, as they are saved.
+    const list = join(fix.shadowDir, readdirSync(fix.shadowDir)[0]!, 'steps.json')
+    const steps = JSON.parse(readFileSync(list, 'utf8')) as unknown[]
+    expect(steps).toHaveLength(3)
+    writeFileSync(list, JSON.stringify(steps.filter((_, i) => i !== 3 - round)))
+    expect(await fix.open().undo(fix.id)).toMatchObject({ status, undoNote })
+    expect([textOf(join(fix.project, 'page')), textOf(join(fix.project, 'notes'))]).toEqual(['orig', notes])
+  }, 60_000)
+
+  it('stops with the reason when a roll back fails, also for a round that was undone completely before', async () => {
+    const fix = await afterRounds({ page: 'orig', notes: 'orig' }, { notes: 'one' }, { notes: 'two' }, { page: 'three' })
+    writeFileSync(join(fix.project, 'notes'), 'mine')
+    expect((await fix.open().undo(fix.id)).undo![0]).toMatchObject({ verified: true, files: [{ path: 'page', action: 'rewound' }] })
+    writeFileSync(join(fix.project, 'notes'), 'two')
+    expect(await fix.open(new Error('git: command not found')).undo(fix.id)).toMatchObject({
+      status: 'review',
+      undoNote: 'Stopped at round 3: git: command not found. Older rounds were left as they are.'
+    })
+    expect(textOf(join(fix.project, 'notes'))).toBe('two')
+    expect(await fix.open().undo(fix.id)).toMatchObject({ status: 'undone', undoNote: null })
   }, 60_000)
 
   // Everything the user can do before each of three tries, in every order.

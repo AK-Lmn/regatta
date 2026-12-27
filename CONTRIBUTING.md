@@ -11,6 +11,13 @@ npm ci
 npm run dev
 ```
 
+This uses the same app data as an installed Regatta, so only one of them can be open: the second one brings the window of
+the first to the front and ends. To have both open, give yours a folder of its own:
+
+```
+REGATTA_USER_DATA=~/.regatta-dev npm run dev
+```
+
 ## Check your change
 
 ```
