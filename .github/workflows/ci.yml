@@ -65,10 +65,54 @@ jobs:
       - name: Unit tests, part ${{ matrix.part }}
         run: npm test -- --shard=${{ matrix.part }}/4
 
+  # The end-to-end files drive the real window. Two weighted parts keep each machine well under
+  # ten minutes; packaged needs Regatta.app, so it builds the bundle it checks.
+  e2e:
+    name: app tests ${{ matrix.part }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: 1/2
+          - part: 2/2
+          - part: packaged
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build app
+        run: npm run build
+      - name: End-to-end tests, part ${{ matrix.part }}
+        if: matrix.part != 'packaged'
+        run: |
+          tests=$(node scripts/e2e/ci.mjs "${{ matrix.part }}")
+          echo "Running:$tests"
+          env -u ELECTRON_RUN_AS_NODE node scripts/e2e/run.mjs $tests
+      - name: Build packaged app
+        if: matrix.part == 'packaged'
+        run: env -u ELECTRON_RUN_AS_NODE npx electron-builder --mac --arm64 --publish never
+      - name: Packaged app test
+        if: matrix.part == 'packaged'
+        env:
+          REGATTA_PACKAGED_APP: dist/mac-arm64/Regatta.app
+        run: env -u ELECTRON_RUN_AS_NODE node scripts/e2e/run.mjs packaged
+
   # One name to look at, and to require, however many jobs there are.
   test:
     name: test
-    needs: [build, unit]
+    needs: [build, unit, e2e]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -78,4 +122,5 @@ jobs:
         env:
           BUILD: ${{ needs.build.result }}
           UNIT: ${{ needs.unit.result }}
-        run: test "$BUILD $UNIT" = "success success"
+          E2E: ${{ needs.e2e.result }}
+        run: test "$BUILD $UNIT $E2E" = "success success success"

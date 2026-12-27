@@ -68,9 +68,10 @@ loop). Select the raw pieces and compute in the component, or use `useShallow`.
   `launch()` from `scripts/e2e/lib.mjs` and returns `t.close()`. The app window renders hidden.
   Run one file: `npm run build && env -u ELECTRON_RUN_AS_NODE node scripts/e2e/run.mjs <name>`.
   Run all: `npm run e2e`.
+- CI runs them on macOS in two weighted parts and runs the packaged smoke test beside them.
 - The test agent (`scripts/fake-agent.mjs`, menu label "Test Agent", only present in tests) never
   calls any AI service. Type a task and it works for about 3 seconds; `ask` makes it ask a yes or no
-  question; `fail` exits with code 3; `quit` exits with code 0.
+  question; `fail` exits with code 3; `limit` prints a usage limit; `quit` exits with code 0.
 - Use `data-testid` attributes for anything a test needs to find.
 
 ## Commands
