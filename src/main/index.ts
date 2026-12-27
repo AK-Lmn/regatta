@@ -2,7 +2,7 @@
 
 import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, shell, systemPreferences } from 'electron'
 import { spawn } from 'node:child_process'
-import { readlinkSync } from 'node:fs'
+import { readlinkSync, symlinkSync, unlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { INVOKE_CHANNELS, type EventChannels, type InvokeChannels, type SendChannels } from '../shared/ipc'
 import type { DetectedAgent, SessionStatus } from '../shared/types'
@@ -102,13 +102,24 @@ function otherCopyRuns(): boolean {
     return false
   }
 }
+/** Whether the app data folder takes a link, which is what the lock is. */
+function lockCanBeMade(): boolean {
+  const link = join(app.getPath('userData'), `lock-test-${process.pid}`)
+  try {
+    symlinkSync('x', link)
+    unlinkSync(link)
+    return true
+  } catch {
+    return false
+  }
+}
 // One app data folder belongs to one copy, or both would overwrite each other's settings and run the same schedules. A
 // second start hands over to the first and ends before it reads or writes the app data. Copies with other app data can run
 // beside it, and a render process has its own.
-// Electron also says no when the lock cannot be made, for example on a full disk. So Regatta stays closed only when the lock
-// names a program that runs, and otherwise opens without one: two copies are possible then, a Regatta that never opens is
-// worse. It asks a second time first, because the other copy can have ended just after the first answer.
-const isFirst = Boolean(renderJobFile) || askForLock() || (!otherCopyRuns() && (askForLock() || !otherCopyRuns()))
+// Electron also says no when the lock cannot be made, for example on a full disk. Only then Regatta opens without one, unless
+// the lock names a program that runs: two copies are possible then, a Regatta that never opens is worse. That no other copy
+// can be seen is not enough: of two that start at the same moment, one can delete the lock of the other and still get a no.
+const isFirst = Boolean(renderJobFile) || askForLock() || (!lockCanBeMade() && !otherCopyRuns())
 
 let win: BrowserWindow | null = null
 let shellEnv: Record<string, string> = cleanEnv(process.env)
