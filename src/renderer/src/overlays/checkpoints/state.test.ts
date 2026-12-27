@@ -88,6 +88,12 @@ describe('viewResult and fileLabel', () => {
     expect(fileLabel({ ...file, action: 'kept', note: '' })).toBe('kept: you edited it since')
   })
 
+  it('says before a roll back what will happen to a file, and after it what did', () => {
+    const labels = (['goes back', 'will be deleted', ''] as const).map((note) => fileLabel({ ...file, action: 'rewound', note }))
+    expect(labels).toEqual(['goes back', 'will be deleted', 'rewound'])
+    expect(fileLabel({ ...file, action: 'kept', note: 'rolled back already' })).toBe('rolled back already')
+  })
+
   it('offers retry when a failure left no file changed', () => {
     const r: RollbackResult = { stepId: 's', files: [{ ...file, action: 'kept', note: 'x', error: true }], verified: false, summary: 's', direction: 'rollback' }
     expect(viewResult(r)).toMatchObject({ retry: true, canRedo: false })

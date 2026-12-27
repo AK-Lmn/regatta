@@ -109,7 +109,7 @@ export function planText(files: RollbackFile[]): { text: string; changes: string
 
 /** The badge text for a file in a result: the engine's own note, never a guess. */
 export function fileLabel(file: RollbackFile): string {
-  if (file.action === 'rewound') return 'rewound'
+  if (file.action === 'rewound') return file.note || 'rewound'
   if (file.action === 'restored') return 'restored'
   if (file.error) return file.note || 'could not be written'
   if (file.note === 'rolled back already') return file.note
