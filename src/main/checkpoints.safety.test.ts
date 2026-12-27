@@ -953,3 +953,27 @@ describe('a folder exchanged with a file or link', () => {
     expect(readFileSync(join(sub, 'second'), 'utf8')).toBe('two')
   })
 })
+
+describe('a replacement folder with no recorded files', () => {
+  it('names the blocked file and does not call the step rolled back', async () => {
+    const cwd = workspace({ data: 'original', '.gitignore': '*.local\n', page: 'before' })
+    const { c } = make()
+    const path = join(cwd, 'data')
+    const step = await turn(c, 's1', cwd, 'make folder', () => {
+      unlinkSync(path)
+      mkdirSync(path)
+      writeFileSync(join(path, 'mine.local'), 'mine')
+      writeFileSync(join(cwd, 'page'), 'after')
+    })
+
+    const blocked = await c.rollback(step.id)
+    expect(blocked.verified).toBe(false)
+    expect(blocked.summary).toContain('data')
+    expect(c.list('s1')[0]!.rolledBack).toBe(false)
+    expect(readFileSync(join(path, 'mine.local'), 'utf8')).toBe('mine')
+    renameSync(path, join(cwd, 'kept'))
+    expect((await c.rollback(step.id)).verified).toBe(true)
+    expect(readFileSync(path, 'utf8')).toBe('original')
+    expect(readFileSync(join(cwd, 'page'), 'utf8')).toBe('before')
+  })
+})

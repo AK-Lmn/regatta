@@ -2524,6 +2524,11 @@ export class Checkpoints {
           continue
         }
         if (cur.kind === 'dir' && from.kind !== 'dir') {
+          // An empty or wholly ignored folder has no tree. We cannot remove it or
+          // call the file underneath it restored. Let the user move it and try again.
+          if (from.kind === 'absent' && (to.kind === 'file' || to.kind === 'symlink')) {
+            return refuse(`Nothing was changed. A folder blocks restoring ${f.path}. Move the folder and try again.`)
+          }
           note(f, 'kept', 'not touched: a folder is in the way')
           continue
         }
