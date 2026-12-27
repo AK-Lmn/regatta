@@ -138,6 +138,30 @@ describe('step names from terminal input', () => {
   })
 })
 
+describe('the name of a step that opens while the next prompt is being typed', () => {
+  it('is that prompt, although its echo already looked like work', async () => {
+    const { manager, steps } = setup(agent('gemini', 'output'), () => {})
+    const info = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    const pty = ptys[0]!
+    manager.write(info.id, 'build the header\r')
+    await flush()
+    pty.data('done\r\n> ')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 1)
+
+    for (const key of 'add a cart') {
+      manager.write(info.id, key)
+      pty.data(key)
+    }
+    await flush()
+    expect(steps.start.mock.calls.map((call) => call[3])).toEqual(['build the header', 'build the header'])
+    manager.write(info.id, '\r')
+    expect(steps.relabel.mock.calls).toEqual([[info.id, 'add a cart']])
+    // What is typed while the agent works on it belongs to that turn.
+    manager.write(info.id, 'and make it blue\r')
+    expect(steps.relabel).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('recording the folder when a pane opens', () => {
   it('asks for it with the folder of an agent pane, never for a terminal', async () => {
     const { manager, steps, calls } = setup(agent('gemini', 'output'), () => {})

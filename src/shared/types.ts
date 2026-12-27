@@ -27,8 +27,10 @@ export interface AgentDefinition {
   args: string[]
   /** Two letter mark drawn in our own badge style. */
   monogram: string
-  /** Badge color (hex). */
+  /** Badge color (hex) in the dark themes. */
   color: string
+  /** The same for the light themes, where that one would be too pale to read. */
+  lightColor?: string
   /** Best signal this agent offers. "output" means Regatta reads the terminal only. */
   signals: SignalSource
   /** The command from the agent's official page that installs it. Only shown and copied, never run. */

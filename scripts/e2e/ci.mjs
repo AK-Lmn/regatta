@@ -20,6 +20,7 @@ export const SECONDS = {
   core: 14,
   device: 24,
   dictation: 12,
+  'earlier-steps': 25,
   files: 7,
   find: 3,
   flows: 57,

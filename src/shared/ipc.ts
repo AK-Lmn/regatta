@@ -100,7 +100,12 @@ export interface InvokeChannels {
   'heats:merge': (id: string, laneId: string) => MergeResult
   'heats:discard': (id: string) => void
   'checkpoints:list': (sessionId: string) => CheckpointStep[]
-  'checkpoints:rollback': (stepId: string, deleteAll?: boolean) => RollbackResult
+  /** Every step kept for this folder, of any pane and from before a restart. */
+  'checkpoints:project': (cwd: string) => CheckpointStep[]
+  /** What a roll back would do now. Changes nothing. */
+  'checkpoints:preview': (stepId: string) => RollbackResult
+  /** `agreed`: the files of the preview that change. If another one would change by now, the roll back is refused. */
+  'checkpoints:rollback': (stepId: string, deleteAll?: boolean, agreed?: string[]) => RollbackResult
   'checkpoints:redo': (stepId: string) => RollbackResult
   'chat:list': () => Conversation[]
   'chat:create': (opts: NewConversation) => Conversation
@@ -362,6 +367,8 @@ export const INVOKE_CHANNELS = [
   'heats:merge',
   'heats:discard',
   'checkpoints:list',
+  'checkpoints:project',
+  'checkpoints:preview',
   'checkpoints:rollback',
   'checkpoints:redo',
   'chat:list',
