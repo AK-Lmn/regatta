@@ -101,10 +101,22 @@ group. Roll back removes a blocking file or link before restoring the children. 
 empty folders, after checking and removing each recorded file. Redo and Spot fix Undo use the same checks.
 
 - What had to go and is gone already is no conflict: the group is restored. What the user has put back by hand counts as
-  kept, not as rewound, and in a folder made again only the missing files are added.
+  kept, not as rewound. A folder counts as put back when the recorded files in it are the same by content. If some are
+  missing, they are added, but only when nothing else is in the folder. Any other folder at that name, also an empty one,
+  is in the way.
 - An edit, a link or an extra file, even an ignored one, keeps the whole group and only that. The other files of the step
   roll back. The result names the path in the way, `heldBack` is set, and the step stays `partial`: when the user has
   moved it away, Retry finishes the group. The same goes for a folder of the user where a deleted file belongs.
+- A nested git repository in the folder is not in a checkpoint. It is named as kept, and nothing waits for it. Only a
+  folder that has to go is kept as long as the repository is in it.
+
+Retry of a roll back looks at each file the first try rewound and compares it with what the roll backs left there: the
+`start` of this step, or that of an older step which was rolled back after it.
+
+- The same: it counts as rewound. A file that an older step took further back is not touched again.
+- The version of this step is back: it is rewound again.
+- Anything else: the file is kept and named as changed after the roll back. It holds nothing up, since its part was done,
+  and it stays in `rewoundPaths`, so that Redo still has it when the change is taken back.
 
 A restore writes a copy beside the file (`.regatta-<12 hex>.tmp`) and then puts it in place. After a crash the next start
 removes such copies from the folders of the unfinished operation, before anything takes them for a file of the user.

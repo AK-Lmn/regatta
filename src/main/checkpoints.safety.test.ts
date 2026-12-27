@@ -1041,17 +1041,55 @@ describe('a folder exchanged with a file, when the user did something before Rol
     expect(tree(cwd)).toEqual(start)
     expect(back.verified).toBe(true)
     expect(back.files.filter((f) => f.action === 'rewound').map((f) => f.path)).toEqual(['page'])
-    expect(back.files.find((f) => f.path === 'data')!.note).toContain('back as it was')
+    expect(back.files.find((f) => f.path === 'data')!.note).toMatch(/^it is back as it was already$|^not touched: this folder is back already$/)
   })
 
-  it('restores what is missing in a folder the user made again, and keeps what they changed there', async () => {
+  it('adds what is missing in a folder the user has begun to put back', async () => {
     const { cwd, c, id } = await swapped(FOLDER)
     drop(cwd)
-    put(cwd, { 'data/a': 'mine' })
+    put(cwd, { 'data/a': 'A' })
     const back = await c.rollback(id)
-    expect(tree(cwd)).toEqual({ ...FOLDER, 'data/a': 'mine' })
+    expect(tree(cwd)).toEqual(FOLDER)
     expect(back.verified).toBe(true)
-    expect(back.files.find((f) => f.path === 'data/a')).toMatchObject({ action: 'kept', note: 'you edited it since' })
+    expect(back.files.filter((f) => f.action === 'rewound').map((f) => f.path)).toEqual(['data/sub/b', 'page'])
+  })
+
+  it.each([
+    ['one of its files is different', { 'data/a': 'mine' }],
+    ['it holds something else', { 'data/other': 'mine' }],
+    ['it is empty', {}],
+    ['it holds something else beside a part of the files', { 'data/a': 'A', 'data/other': 'mine' }]
+  ])('takes a folder at that name for another one when %s, and writes nothing into it', async (_, mine) => {
+    const { cwd, c, id } = await swapped(FOLDER)
+    drop(cwd)
+    mkdirSync(join(cwd, 'data'))
+    put(cwd, mine)
+    for (let i = 0; i < 2; i++) {
+      const back = await c.rollback(id)
+      expect(tree(cwd)).toEqual({ ...mine, page: 'before', keep: '1' })
+      expect(back.verified).toBe(false)
+      expect(back.heldBack).toBe('data was kept: a folder is in the way. Move data away')
+      expect(back.files.find((f) => f.path === 'data')).toMatchObject({ action: 'kept', note: 'not touched: a folder is in the way' })
+    }
+    renameSync(join(cwd, 'data'), join(temp('regatta-moved-'), 'data'))
+    expect((await c.rollback(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual(FOLDER)
+  })
+
+  it('does the same on Redo, and does not take it for its own work on Retry', async () => {
+    const { cwd, c, id, end } = await swapped(FILE)
+    await c.rollback(id)
+    drop(cwd)
+    put(cwd, { 'data/a': 'mine' })
+    for (let i = 0; i < 2; i++) {
+      const redo = await c.redo(id)
+      expect(redo.verified).toBe(false)
+      expect(redo.files.find((f) => f.path === 'data')!.action).toBe('kept')
+      expect(tree(cwd)).toEqual({ 'data/a': 'mine', page: 'after', keep: '1' })
+    }
+    drop(cwd)
+    expect((await c.redo(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual(end)
   })
 
   it.each([
@@ -1131,5 +1169,206 @@ describe('a folder exchanged with a file, when the user did something before Rol
     expect(tree(cwd)).toEqual(end)
     expect((await again.rollback(id)).verified).toBe(true)
     expect(tree(cwd)).toEqual(FOLDER)
+  })
+
+  describe('when another file had to wait and something changed before Retry', () => {
+    /** The first try rewinds everything but `gone`, where the user has a folder. */
+    async function halfway(start: Record<string, string>, agent: Record<string, string>) {
+      const cwd = workspace({ ...start, gone: 'gone' })
+      const { c, base } = make()
+      const step = await turn(c, 's1', cwd, 'swap data', () => {
+        drop(cwd)
+        unlinkSync(join(cwd, 'gone'))
+        put(cwd, agent)
+      })
+      const end = tree(cwd)
+      mkdirSync(join(cwd, 'gone'))
+      const first = await c.rollback(step.id)
+      expect(first.heldBack).toBe('gone was not restored: a folder is in the way. Move gone away')
+      expect(tree(cwd)).toEqual(start)
+      return { cwd, c, base, id: step.id, end, unblock: () => rmSync(join(cwd, 'gone'), { recursive: true }) }
+    }
+    const kept = (res: { files: { path: string; action: string; note: string }[] }) =>
+      Object.fromEntries(res.files.filter((f) => f.action === 'kept').map((f) => [f.path, f.note]))
+    const CHANGED = 'it changed after the roll back, so it stays as it is'
+    const SWAP = { 'data/a': 'A2', 'data/sub/b': 'B2', page: 'after' }
+
+    it.each([
+      ['the restored file', FILE, SWAP, 'data'],
+      ['a file of the restored folder', FOLDER, { data: 'agent', page: 'after' }, 'data/a'],
+      ['an ordinary file', FILE, SWAP, 'page']
+    ])('names %s, finishes the rest, and Redo has all of it', async (_, start, agent, path) => {
+      const { cwd, base, id, end, unblock } = await halfway(start, agent)
+      put(cwd, { [path]: 'mine' })
+      unblock()
+      const c = make({}, base).c
+      const retry = await c.rollback(id)
+      expect(kept(retry)).toEqual({ [path]: CHANGED })
+      expect(retry).toMatchObject({ verified: true })
+      expect(retry.heldBack).toBeUndefined()
+      expect(tree(cwd)).toEqual({ ...start, [path]: 'mine', gone: 'gone' })
+      expect(c.list('s1')[0]!.partial).toBeUndefined()
+      put(cwd, { [path]: (start as Record<string, string>)[path]! })
+      expect((await c.redo(id)).verified).toBe(true)
+      expect(tree(cwd)).toEqual(end)
+    })
+
+    it('leaves a folder the user made at the name of the restored file', async () => {
+      const { cwd, c, id, unblock } = await halfway(FILE, SWAP)
+      drop(cwd)
+      put(cwd, { 'data/a': 'A2', 'data/other': 'mine' })
+      unblock()
+      const retry = await c.rollback(id)
+      expect(kept(retry)).toEqual({ data: CHANGED, 'data/a': CHANGED })
+      expect(retry.verified).toBe(true)
+      expect(tree(cwd)).toEqual({ 'data/a': 'A2', 'data/other': 'mine', page: 'before', keep: '1', gone: 'gone' })
+    })
+
+    it.each([
+      ['folder', FILE, SWAP],
+      ['file', FOLDER, { data: 'agent', page: 'after' }]
+    ])('rewinds the %s of the step again when all of it was put back', async (_, start, agent) => {
+      const { cwd, c, id, unblock } = await halfway(start, agent)
+      drop(cwd)
+      put(cwd, agent)
+      unblock()
+      const retry = await c.rollback(id)
+      expect(kept(retry)).toEqual({})
+      expect(retry.verified).toBe(true)
+      expect(tree(cwd)).toEqual({ ...start, gone: 'gone' })
+    })
+
+    it('does not bring back what the roll back of an older step undid', async () => {
+      const cwd = workspace({ old: 'old', data: 'flat', gone: 'gone' })
+      const { c } = make()
+      const one = await turn(c, 's1', cwd, 'one', () => {
+        drop(cwd)
+        put(cwd, { made: 'one', old: 'one', 'data/a': 'one' })
+      })
+      const two = await turn(c, 's1', cwd, 'two', () => {
+        drop(cwd)
+        for (const name of ['made', 'gone']) unlinkSync(join(cwd, name))
+        put(cwd, { old: 'two', data: 'two' })
+      })
+      const three = await turn(c, 's1', cwd, 'three', () => put(cwd, { old: 'three' }))
+      expect((await c.rollback(three.id)).verified).toBe(true)
+      mkdirSync(join(cwd, 'gone'))
+      expect((await c.rollback(two.id)).verified).toBe(false)
+      expect(tree(cwd)).toEqual({ made: 'one', old: 'one', 'data/a': 'one' })
+      expect((await c.rollback(one.id)).verified).toBe(true)
+      expect(tree(cwd)).toEqual({ old: 'old', data: 'flat' })
+      rmSync(join(cwd, 'gone'), { recursive: true })
+      const retry = await c.rollback(two.id)
+      expect(tree(cwd)).toEqual({ old: 'old', data: 'flat', gone: 'gone' })
+      expect(kept(retry)).toEqual({})
+      expect(retry.verified).toBe(true)
+    })
+
+    it('counts a file as rewound when an older step took away its folder', async () => {
+      const cwd = workspace({ data: 'flat', gone: 'gone' })
+      const { c } = make()
+      const one = await turn(c, 's1', cwd, 'one', () => {
+        drop(cwd)
+        put(cwd, { 'data/a': 'one' })
+      })
+      const two = await turn(c, 's1', cwd, 'two', () => {
+        unlinkSync(join(cwd, 'gone'))
+        put(cwd, { 'data/a': 'two' })
+      })
+      mkdirSync(join(cwd, 'gone'))
+      await c.rollback(two.id)
+      expect((await c.rollback(one.id)).verified).toBe(true)
+      rmSync(join(cwd, 'gone'), { recursive: true })
+      const retry = await c.rollback(two.id)
+      expect(kept(retry)).toEqual({})
+      expect(tree(cwd)).toEqual({ data: 'flat', gone: 'gone' })
+    })
+
+    it('leaves what the user changed after an older step was rolled back too', async () => {
+      const cwd = workspace({ page: 'old', gone: 'gone' })
+      const { c } = make()
+      const one = await turn(c, 's1', cwd, 'one', () => put(cwd, { made: 'one', page: 'one' }))
+      const two = await turn(c, 's1', cwd, 'two', () => {
+        for (const name of ['made', 'gone']) unlinkSync(join(cwd, name))
+        put(cwd, { page: 'two' })
+      })
+      mkdirSync(join(cwd, 'gone'))
+      await c.rollback(two.id)
+      await c.rollback(one.id)
+      rmSync(join(cwd, 'gone'), { recursive: true })
+      put(cwd, { page: 'two' })
+      const retry = await c.rollback(two.id)
+      expect(kept(retry)).toEqual({ page: CHANGED })
+      expect(tree(cwd)).toEqual({ page: 'two', gone: 'gone' })
+    })
+  })
+
+  describe('with a git repository inside', () => {
+    const repo = (dir: string): void => {
+      mkdirSync(dir, { recursive: true })
+      git(['init', '-q'], dir)
+      writeFileSync(join(dir, 'code'), 'code')
+      git(['add', '.'], dir)
+      git([...IDENTITY, 'commit', '-q', '-m', 'nested'], dir)
+    }
+
+    it('restores the other files of the folder, and does not ask to move anything', async () => {
+      const cwd = workspace(FOLDER)
+      repo(join(cwd, 'data/repo'))
+      const { c } = make()
+      const step = await turn(c, 's1', cwd, 'swap', () => {
+        drop(cwd)
+        put(cwd, { data: 'agent' })
+      })
+      const back = await c.rollback(step.id)
+      expect(tree(cwd)).toEqual(FOLDER)
+      expect(back.verified).toBe(true)
+      expect(back.files.filter((f) => f.action === 'kept').map((f) => f.path)).toEqual(['data/repo'])
+      expect((await c.redo(step.id)).verified).toBe(true)
+      expect(readFileSync(join(cwd, 'data'), 'utf8')).toBe('agent')
+    })
+
+    it('rolls back a file that took the place of a folder with only the repository', async () => {
+      const cwd = workspace({ keep: '1' })
+      repo(join(cwd, 'data/repo'))
+      const { c } = make()
+      const step = await turn(c, 's1', cwd, 'swap', () => {
+        drop(cwd)
+        put(cwd, { data: 'agent' })
+      })
+      expect((await c.rollback(step.id)).verified).toBe(true)
+      expect(existsSync(join(cwd, 'data'))).toBe(false)
+    })
+
+    it('keeps a new folder that holds one, says why, and finishes when it is moved away', async () => {
+      const cwd = workspace(FILE)
+      const { c } = make()
+      const step = await turn(c, 's1', cwd, 'swap', () => {
+        drop(cwd)
+        put(cwd, { 'data/a': 'A2' })
+        repo(join(cwd, 'data/repo'))
+      })
+      const back = await c.rollback(step.id)
+      expect(back.heldBack).toBe('data was kept: data/repo is a git repository of its own. Move data away')
+      expect(readFileSync(join(cwd, 'data/a'), 'utf8')).toBe('A2')
+      renameSync(join(cwd, 'data'), join(temp('regatta-moved-'), 'data'))
+      expect((await c.rollback(step.id)).verified).toBe(true)
+      expect(tree(cwd)).toEqual(FILE)
+    })
+
+    it('does not wait for a folder that itself became a repository', async () => {
+      const cwd = workspace(FOLDER)
+      const { c } = make()
+      const step = await turn(c, 's1', cwd, 'make it a repository', () => {
+        drop(cwd)
+        repo(join(cwd, 'data'))
+        put(cwd, { page: 'after' })
+      })
+      const back = await c.rollback(step.id)
+      expect(back).toMatchObject({ verified: true })
+      expect(back.heldBack).toBeUndefined()
+      expect(readFileSync(join(cwd, 'data/code'), 'utf8')).toBe('code')
+      expect(readFileSync(join(cwd, 'page'), 'utf8')).toBe('before')
+    })
   })
 })

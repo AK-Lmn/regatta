@@ -682,7 +682,10 @@ export class SpotFixEngine {
     for (const r of fix.undo ?? []) done.set(r.stepId, r)
     // A retry rebuilds the list: an old refused entry or a duplicated attempt never carries over.
     const results: RollbackResult[] = []
-    const pinned = new Set<string>()
+    const pinned = new Map<string, string>()
+    const pin = (res: RollbackResult): void => {
+      for (const f of res.files) if (f.action === 'kept') pinned.set(f.path, f.note)
+    }
     /** What stays although Undo went on. */
     const notes: string[] = []
     let stopped = ''
@@ -701,8 +704,16 @@ export class SpotFixEngine {
         clean = false
         break
       }
+      const prior = round.stepId ? done.get(round.stepId) : undefined
+      if (prior && !prior.refused && prior.verified) {
+        // Already rolled back by an earlier attempt; its kept files still pin older rounds.
+        pin(prior)
+        results.push(prior)
+        continue
+      }
       for (const f of pinnedTouch(round.files, pinned)) {
-        stopped = `Stopped at round ${n}: you edited ${f.path} since; older rounds were left as they are.`
+        const why = pinned.get(f.path) === 'you edited it since' ? `you edited ${f.path} since` : `it also changed ${f.path}, which was kept`
+        stopped = `Stopped at round ${n}: ${why}; older rounds were left as they are.`
         clean = false
         break
       }
@@ -714,13 +725,6 @@ export class SpotFixEngine {
           const stays = round.leftOut.count === 1 ? 'It stays as it is' : 'They stay as they are'
           notes.push(`Round ${n} changed only what Regatta could not record: ${round.leftOut.text}. ${stays}.`)
         }
-        continue
-      }
-      const prior = done.get(round.stepId)
-      if (prior && !prior.refused && prior.verified) {
-        // Already rolled back by an earlier attempt; its kept files still pin older rounds.
-        for (const f of prior.files) if (f.action === 'kept') pinned.add(f.path)
-        results.push(prior)
         continue
       }
       // The card has asked before Undo, and it has no second question for a round that made nearly every file.
@@ -740,7 +744,7 @@ export class SpotFixEngine {
         clean = false
         break
       }
-      for (const f of res.files) if (f.action === 'kept') pinned.add(f.path)
+      pin(res)
     }
 
     fix.undo = results
@@ -870,7 +874,7 @@ export class SpotFixEngine {
 }
 
 /** The files of a round that sit in the pinned set (a newer round kept them). */
-function pinnedTouch(files: StepFile[], pinned: Set<string>): StepFile[] {
+function pinnedTouch(files: StepFile[], pinned: Map<string, string>): StepFile[] {
   return files.filter((f) => pinned.has(f.path))
 }
 

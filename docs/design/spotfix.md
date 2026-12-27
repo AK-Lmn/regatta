@@ -24,7 +24,8 @@ See something wrong in the running app? Point at it, say the fix, and look at be
    Undo goes newest round first. A round that changed only what a checkpoint cannot hold is passed, and the card says what
    stays; this is safe, since rolling back an older round keeps every file that is not as that round left it. When a folder
    and a file that changed places have to stay (see checkpoints.md), older rounds are undone as well, as long as they do
-   not touch that place. The card stays in review with the reason, and Undo again finishes it.
+   not touch that place. The card stays in review with the reason. When the user has moved away what the card names, Undo
+   again finishes that round. It does not touch the older rounds that are undone already, or what they put back.
 Spot fix works in the project folder because the preview shows the app running from it; the
 checkpoint is what makes it reversible.
 

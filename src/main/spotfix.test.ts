@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -1503,5 +1503,103 @@ describe('a folder exchanged with a file in Spot fix', () => {
     expect(undone.undo!.flatMap((r) => r.files).filter((f) => f.action === 'kept')).toEqual([])
     expect(readFileSync(join(project, 'data/a'), 'utf8')).toBe('first')
     expect(readFileSync(join(project, 'page'), 'utf8')).toBe('original')
+  }, 60_000)
+
+  it('is done when the last thing in the way is gone, and brings nothing of an older round back', async () => {
+    let first = true
+    const { engine, project } = makeHarness({
+      startFiles: { data: 'orig', lib: 'lib0' },
+      apply: (cwd) => {
+        if (first) {
+          writeFileSync(join(cwd, 'data'), 'one')
+          writeFileSync(join(cwd, 'made'), 'one')
+        } else {
+          for (const name of ['data', 'lib', 'made']) rmSync(join(cwd, name))
+          for (const name of ['data', 'lib']) {
+            mkdirSync(join(cwd, name))
+            writeFileSync(join(cwd, name, 'a'), 'two')
+          }
+        }
+        first = false
+      }
+    })
+    const done = await settle(engine, (await engine.start(request())).id)
+    await engine.refine(done.id, 'make them folders')
+    await settle(engine, done.id)
+    writeFileSync(join(project, 'lib/.DS_Store'), 'x')
+
+    const part = await engine.undo(done.id)
+    expect(part.status).toBe('review')
+    expect(part.undoNote).toBe('Round 2: lib was kept: lib/.DS_Store is in it and does not belong to this step. Move lib away, then undo again.')
+    expect(readFileSync(join(project, 'data'), 'utf8')).toBe('orig')
+
+    renameSync(join(project, 'lib'), join(project, 'lib-mine'))
+    const undone = await engine.undo(done.id)
+    expect(undone).toMatchObject({ status: 'undone', undoNote: null })
+    expect(undone.undo!.flatMap((r) => r.files).filter((f) => f.action === 'kept')).toEqual([])
+    expect(readFileSync(join(project, 'data'), 'utf8')).toBe('orig')
+    expect(readFileSync(join(project, 'lib'), 'utf8')).toBe('lib0')
+    expect(existsSync(join(project, 'made'))).toBe(false)
+  }, 60_000)
+
+  it('names a file that was edited between two tries, and does not stop at a round that is undone already', async () => {
+    let first = true
+    const { engine, project } = makeHarness({
+      startFiles: { page: 'orig', lib: 'lib0' },
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'page'), first ? 'one' : 'two')
+        if (!first) {
+          rmSync(join(cwd, 'lib'))
+          mkdirSync(join(cwd, 'lib'))
+          writeFileSync(join(cwd, 'lib/a'), 'two')
+        }
+        first = false
+      }
+    })
+    const done = await settle(engine, (await engine.start(request())).id)
+    await engine.refine(done.id, 'make lib a folder')
+    await settle(engine, done.id)
+    writeFileSync(join(project, 'lib/mine'), 'x')
+    expect((await engine.undo(done.id)).status).toBe('review')
+    writeFileSync(join(project, 'page'), 'mine')
+    renameSync(join(project, 'lib'), join(project, 'lib-mine'))
+    const undone = await engine.undo(done.id)
+    expect(undone).toMatchObject({ status: 'undone', undoNote: null })
+    expect(undone.undo!.flatMap((r) => r.files).filter((f) => f.action === 'kept')).toMatchObject([
+      { path: 'page', note: 'it changed after the roll back, so it stays as it is' }
+    ])
+    expect(readFileSync(join(project, 'page'), 'utf8')).toBe('mine')
+    expect(readFileSync(join(project, 'lib'), 'utf8')).toBe('lib0')
+  }, 60_000)
+
+  it.skipIf(process.getuid?.() === 0)('writes nothing into a folder that a later round made and could not record', async () => {
+    let first = true
+    const { engine, project } = makeHarness({
+      startFiles: { 'data/a': 'orig', page: 'orig' },
+      apply: (cwd) => {
+        rmSync(join(cwd, 'data'), { recursive: true })
+        if (first) {
+          writeFileSync(join(cwd, 'data'), 'one')
+          writeFileSync(join(cwd, 'page'), 'one')
+        } else {
+          mkdirSync(join(cwd, 'data'))
+          writeFileSync(join(cwd, 'data/own'), 'two')
+          chmodSync(join(cwd, 'data'), 0)
+        }
+        first = false
+      }
+    })
+    const done = await settle(engine, (await engine.start(request())).id)
+    try {
+      await engine.refine(done.id, 'make it a folder')
+      await settle(engine, done.id)
+    } finally {
+      chmodSync(join(project, 'data'), 0o755)
+    }
+    const part = await engine.undo(done.id)
+    expect(part.undoNote).toMatch(/Round 2 changed only what Regatta could not record: data\/.*It stays as it is\. Round 1: data was kept: a folder is in the way\. Move data away, then undo again\./)
+    expect(part.status).toBe('review')
+    expect(readdirSync(join(project, 'data'))).toEqual(['own'])
+    expect(readFileSync(join(project, 'page'), 'utf8')).toBe('orig')
   }, 60_000)
 })
