@@ -718,6 +718,49 @@ describe('findings 13 and 14: queued input is cancelled by removal and by Ctrl-C
   })
 })
 
+describe('a step that was opened for a prompt the agent never got', () => {
+  type Manager = InstanceType<typeof SessionManager>
+  it.each<[string, (manager: Manager, id: string, cancel: () => void) => void]>([
+    ['Ctrl-C', (manager, id) => manager.write(id, '\x03')],
+    ['a cancelled hand-over', (_, __, cancel) => cancel()],
+    ['the pane being removed', (manager, id) => manager.remove(id)],
+    ['the end of the program', () => ptys[0]!.exit()]
+  ])('does not keep the name of that prompt after %s', async (_, stop) => {
+    const gate = deferred()
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    let cancelled = false
+    manager.write(id, 'two\r', false, { cancelled: () => cancelled })
+    await flush()
+    expect(steps.start.mock.calls.map((call) => call[3])).toEqual(['two'])
+    stop(manager, id, () => { cancelled = true })
+    gate.resolve()
+    await flush()
+    manager.remove(id)
+    await flush()
+    expect(ptys[0]!.write).not.toHaveBeenCalledWith('two\r')
+    expect(steps.relabel.mock.calls).toEqual([[id, 'Between two prompts']])
+    expect(steps.relabel.mock.invocationCallOrder[0]).toBeLessThan(steps.end.mock.invocationCallOrder[0]!)
+  })
+
+  it('keeps the name when the prompt was delivered, and has that of the next one when it was not', async () => {
+    const gate = deferred()
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    let cancelled = false
+    manager.write(id, 'two\r', false, { cancelled: () => cancelled })
+    manager.write(id, 'three\r')
+    await flush()
+    cancelled = true
+    gate.resolve()
+    await flush()
+    expect(steps.relabel.mock.calls).toEqual([[id, 'three']])
+    manager.remove(id)
+    expect(steps.relabel).toHaveBeenCalledTimes(1)
+    expect(steps.start).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('menu keys after the hooks are known', () => {
   it('does not open a step for an Enter that is not a prompt; the awaited hook does', async () => {
     const { manager, steps } = setup(agent('claude', 'hooks'), () => {})
