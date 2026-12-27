@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process'
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { EmptyTrashResult, LeftoverWorktree, LicenseNotice, StorageItem, StorageReport } from '../shared/types'
-import { TRASH_DIR_NAME, TRASH_LOCK_REASON, emptyTrash, listTrash, mapLimit, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
+import { COULD_NOT_CHECK, TRASH_DIR_NAME, TRASH_LOCK_REASON, emptyTrash, inUseInside, listTrash, mapLimit, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
 import { withRepoLock } from './heats/repo-lock'
 import { withoutRepoRouting } from './env'
 
@@ -503,6 +503,13 @@ async function removeOne(deps: StorageDeps, requested: string, base: string | nu
 
   try {
     await withRepoLock(repo, async () => {
+      // A program Regatta does not know, such as the agent of another copy with app data of its own.
+      const programs = await inUseInside(real)
+      if (programs.length > 0) {
+        const unknown = programs[0] === COULD_NOT_CHECK
+        kept.set(real, unknown ? 'Kept, because Regatta could not check for running programs.' : `In use by ${programs.join(', ')}, so it was kept.`)
+        return
+      }
       const usedNow = await realPathsInUse(deps)
       if (usedNow === null || usedBy(usedNow, real)) return skipped(requested, 'still in use')
       const result = await trashOwnedWorktree({

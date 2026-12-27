@@ -4,14 +4,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import { FolderOpen, LayoutGrid } from 'lucide-react'
 import type { SessionState, SessionStatus } from '@shared/types'
-import { bridge } from '../lib/bridge'
 import { savePreference } from '../lib/savePreference'
+import { useAgentSearch } from '../store/agentSearch'
 import { useSessions } from '../store/sessions'
 import { useUi } from '../store/ui'
 import { useNow } from '../lib/useNow'
 import { AgentBadge, StatusChip } from '../components/marks'
 import { Modal } from '../components/overlay'
 import { Button } from '../components/ui'
+import { AgentSearchNews } from './AgentSearchNews'
 import { CopyButton } from './night/CopyButton'
 
 const SUBTITLES = [
@@ -34,17 +35,8 @@ const STATUS_ROWS: { state: SessionState; sentence: string }[] = [
 
 function AgentsStep(): React.JSX.Element {
   const agents = useSessions((s) => s.agents)
-  const [scanning, setScanning] = useState(false)
+  const { running, search } = useAgentSearch()
   const installed = agents.filter((a) => a.installed && a.kind !== 'shell' && a.kind !== 'fake')
-
-  const rescan = (): void => {
-    setScanning(true)
-    void bridge
-      .invoke('agents:rescan')
-      .then((next) => useSessions.setState({ agents: next }))
-      .catch(() => undefined)
-      .finally(() => setScanning(false))
-  }
 
   return (
     <div data-testid="welcome-step-1">
@@ -54,10 +46,11 @@ function AgentsStep(): React.JSX.Element {
             ? 'Install one of these agents in your terminal, then look again.'
             : 'Want another agent? Install it in your terminal, then look again.'}
         </p>
-        <Button variant="subtle" size="sm" data-testid="welcome-rescan" onClick={rescan} disabled={scanning}>
-          {scanning ? 'Looking' : 'Look again'}
+        <Button variant="subtle" size="sm" data-testid="welcome-rescan" onClick={() => void search()} disabled={running}>
+          {running ? 'Looking' : 'Look again'}
         </Button>
       </div>
+      <AgentSearchNews className="mb-3" />
       <div className="space-y-1.5">
         {agents.map((a) => (
           <div

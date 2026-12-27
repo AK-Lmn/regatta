@@ -8,10 +8,27 @@ branches. Redo puts the step's version back.
 
 A private shadow repository per workspace at `~/.regatta/checkpoints/<sha1(workspace path) first 12>/`, or in `checkpoints/` of
 the app data folder when `REGATTA_USER_DATA` names one.
+The path is the one the folder has on disk (`realpathSync.native`), so a project opened with other capitals has the same
+store. Up to 0.1.6 it got one for each spelling. Those stay where they are, and their steps can still be rolled back.
 All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
 `GIT_INDEX_FILE=<shadow>/index`, so the project's `.git` is never read or written. The project's
 `.gitignore` rules still apply. `snapshot(label)` is `git add -A` then
 `git commit --allow-empty --no-verify -m <label>` and returns the commit sha.
+
+**The lists** (`steps.json`) are what a roll back needs after a restart, so a save never replaces one this run has not read.
+Regatta remembers which version of each it read or wrote last. When another one is there, it reads that first and adds its
+steps: the disk was connected later or came back, the storage leads somewhere else now, or another Regatta wrote it. Every
+save begins with what is in the list then, and takes a step out only when this run dropped exactly that one (the limit, an old
+failed record, a turn that changed nothing). This does not depend on where Regatta thinks a step belongs: a store can be known
+by its link while its disk is away and by its real folder later. A record that Regatta cannot read stays in the list too.
+
+A list that cannot be read at the moment stays as it is. When a save fails for that or another reason, such as a full disk, the
+steps that are not in the list say so in the panel until a later save takes them in. A roll back whose result could not be saved
+blocks the other steps of the folder until it is. Regatta tries that again first, and asks for a restart only when nothing
+unsaved would be lost with it.
+
+A damaged list is moved aside and its backup is used. When the storage was there and is gone, or a link leads to a disk that is not
+connected, Regatta makes no new one in its place. The turn is shown as not protected, with that reason.
 
 **Many files at once.** From 100 new or changed files on, `git add` runs with `core.bigFileThreshold=0`, so git writes
 their content into one pack and flushes it to the disk once. Without that it writes and flushes one file per object, about
