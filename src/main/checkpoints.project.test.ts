@@ -238,9 +238,8 @@ describe('steps come off in order', () => {
     const { c } = start(base)
     const steps = c.project(app)
     expect(steps.map((s) => [s.label, s.folder])).toEqual([['beside', join(cwd, 'lib')], ['around', cwd], ['inner', undefined]])
-    for (const id of [inner, around]) {
-      for (const file of (await c.preview(id)).files) expect(labels(steps)).toContain(file.later!.label)
-    }
+    expect(said(await c.preview(inner))).toEqual({ page: `${LATER}: around` })
+    expect(said(await c.preview(around))).toEqual({ 'app/page': 'rewound', 'lib/util': `${LATER}: beside` })
   })
 
   it('names a step that is not saved yet, and lists it with that mark', async () => {
