@@ -42,11 +42,16 @@ describe.skipIf(process.platform === 'win32')('ask', () => {
     const file = join(dir, 'left')
     const began = Date.now()
     expect(await sh(`echo done; sleep 30 & echo $! > '${file}'`)).toEqual({ stdout: 'done\n', code: 0 })
-    expect(await sh('echo done; sleep 3', 20_000, (out) => out.includes('done'))).toMatchObject({ stdout: 'done\n' })
     expect(Date.now() - began).toBeLessThan(10_000)
     const pid = await pidIn(file)
     expect(runs(pid)).toBe(true)
     process.kill(pid)
+  }, 30_000)
+
+  it('does not wait for the end once it has heard enough', async () => {
+    const began = Date.now()
+    expect(await sh('echo done; sleep 15', 20_000, (out) => out.includes('done'))).toMatchObject({ stdout: 'done\n' })
+    expect(Date.now() - began).toBeLessThan(10_000)
   }, 30_000)
 
   it('gives a program that asks something an empty answer', async () => {

@@ -1,5 +1,6 @@
 // The saved lists (steps.json) survive a storage that is away, unreadable, a link or exchanged for another one.
 
+import { createHash } from 'node:crypto'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -161,6 +162,29 @@ describe('a list on disk that this run has not read', () => {
     await turn(c, 'five')
     expect(saved(base)).toEqual(['five', 'four', 'three', 'of the other project', 'two', 'one'])
     await expect(c.rollback('no-such-step')).rejects.toThrow('not found')
+  })
+
+  it.skipIf(process.getuid?.() === 0)('does not take the roll back of this run for a crash once it can be read', async () => {
+    const { base, store, turn } = await makeDisk()
+    chmodSync(join(store, 'steps.json'), 0)
+    const { c } = start(base)
+    await turn(c, 'three')
+    // It is done, but cannot be saved. Its record is for the next start.
+    expect((await c.rollback(c.list('s')[0]!.id)).summary).toContain('the history could not be saved')
+    chmodSync(join(store, 'steps.json'), 0o644)
+    expect(c.list('s').map((step) => [step.label, step.partial ?? false])).toEqual([['three', false], ['two', false], ['one', false]])
+    expect(existsSync(join(store, 'op.json'))).toBe(true)
+  })
+
+  it('is read when a link gives its store a second name', async () => {
+    const { base, store, turn } = await makeDisk()
+    // The user wants the list of a project under its old name to go on for the folder it is in now.
+    const now = makeProject()
+    symlinkSync(store, join(base, createHash('sha1').update(now.cwd).digest('hex').slice(0, 12)))
+    const { c } = start(base)
+    await now.turn(c, 'three')
+    await turn(c, 'four')
+    expect(saved(base)).toEqual(['four', 'three', 'two', 'one'])
   })
 
   it.skipIf(process.getuid?.() === 0)('is read later when the whole storage could not be read at the first look', async () => {
