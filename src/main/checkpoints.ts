@@ -369,6 +369,22 @@ function onDisk(path: string): string {
   return realpathSync.native(path)
 }
 
+/** Says which link on the way to `path` leads to something that is not there, for example a disk that is not connected. */
+function brokenLink(path: string): string | null {
+  for (let at = path; !existsSync(at) && at !== dirname(at); at = dirname(at)) {
+    if (lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()) return `${at} leads to ${readlinkSync(at)}, which is missing`
+  }
+  return null
+}
+
+/** Tells one version of a file from the next, or null when there is none. Throws when that cannot be told. */
+function markOf(file: string): string | null {
+  const st = statSync(file, { throwIfNoEntry: false })
+  if (st) return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`
+  if (lstatSync(file, { throwIfNoEntry: false })) throw new Error('it is a link to a file that is not there')
+  return null
+}
+
 function related(a: string, b: string): boolean {
   return isInside(a, b) || isInside(b, a)
 }
@@ -799,7 +815,16 @@ export class Checkpoints {
   private readonly tooBig = new Map<string, number>()
   /** Folders that are normally recorded in time and whose last snapshot was not. */
   private readonly late = new Set<string>()
-  private loaded = false
+  /** The version of each list (steps.json) on disk that this run has read or written, null for none. */
+  private readonly read = new Map<string, string | null>()
+  /** Why a list, or the storage itself, cannot be read at the moment. */
+  private readonly unread = new Map<string, string>()
+  /** The stores that were in the storage at the last look. */
+  private stores = new Set<string>()
+  /** The storage was there before, so when it is missing now it is away and not new. */
+  private hadStorage = false
+  /** Stores with an operation record of this run. Only that of an earlier run tells of a crash. */
+  private readonly ownJournals = new Set<string>()
 
   private readonly maxSteps: number
   private readonly maxFileBytes: number
@@ -833,19 +858,36 @@ export class Checkpoints {
     return this.deps.baseDir ? this.deps.baseDir() : join(homedir(), '.regatta', 'checkpoints')
   }
 
-  /** The storage folder, created if needed, with symlinks resolved. */
+  /** The storage folder, with symlinks resolved. Created at the first start, but not in the place of one that is away. */
   private realBase(): string {
     const base = resolve(this.getBaseDir())
+    const broken = brokenLink(base)
+    if (broken) throw new CheckpointError(`Checkpoint storage ${base} is not there: ${broken}. Is its disk connected?`)
+    if (this.hadStorage && !existsSync(base)) {
+      throw new CheckpointError(`Checkpoint storage ${base} is not there any more. Is its disk connected? If you removed it, restart Regatta to begin a new one.`)
+    }
     try {
       mkdirSync(base, { recursive: true })
-      return onDisk(base)
+      const real = onDisk(base)
+      this.hadStorage = true
+      return real
     } catch (err) {
       throw new CheckpointError(`Checkpoint storage ${base} is not usable: ${errText(err)}`)
     }
   }
 
   private shadowDirFor(base: string, root: string): string {
-    return join(base, createHash('sha1').update(root).digest('hex').slice(0, 12))
+    return this.storeAt(base, createHash('sha1').update(root).digest('hex').slice(0, 12))
+  }
+
+  /** One store has one name here, also when its folder is a link. */
+  private storeAt(base: string, name: string): string {
+    const dir = join(base, name)
+    try {
+      return onDisk(dir)
+    } catch {
+      return dir
+    }
   }
 
   private queueFor(shadowDir: string): ShadowQueue {
@@ -1377,79 +1419,117 @@ export class Checkpoints {
     return { step }
   }
 
-  /** Reads a history file: the parsed array, null if the file is absent, or an Error if it cannot be used. */
+  /** Reads a history file: the parsed array, null if the file is absent, or an Error if it is damaged. Throws when it cannot be read now. */
   private readHistory(file: string): unknown[] | null | Error {
-    if (!existsSync(file)) return null
+    let text: string
     try {
-      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
-      if (!Array.isArray(parsed)) return new Error('the file is not a list')
-      return parsed
+      text = readFileSync(file, 'utf8')
+    } catch (err) {
+      if (errCode(err) === 'ENOENT' || errCode(err) === 'ENOTDIR') return null
+      if (errCode(err) === 'EISDIR') return new Error('it is a folder')
+      throw err
+    }
+    try {
+      const parsed: unknown = JSON.parse(text)
+      return Array.isArray(parsed) ? parsed : new Error('the file is not a list')
     } catch (err) {
       return err instanceof Error ? err : new Error(String(err))
     }
   }
 
+  /** Notes why something in the storage cannot be read, and logs it once. */
+  private cannotRead(path: string, err: unknown): void {
+    const why = `Could not read the checkpoint ${path === this.getBaseDir() ? 'storage' : 'history in'} ${path} (${errText(err)})`
+    if (this.unread.get(path) !== why) this.log(why)
+    this.unread.set(path, why)
+  }
+
+  /**
+   * Reads every list in the storage that this run has not read or written yet. It looks each time, because a disk can be
+   * connected later, come back, or be another one.
+   */
   private ensureLoaded(): void {
-    if (this.loaded) return
-    this.loaded = true
-    let base = this.getBaseDir()
-    if (!existsSync(base)) return
-    let entries
+    const given = this.getBaseDir()
     try {
       // By the same name as in `realBase`: a store under two names would lose what was saved before at the next step.
-      base = onDisk(base)
-      entries = readdirSync(base, { withFileTypes: true })
+      const base = onDisk(given)
+      const folders = readdirSync(base, { withFileTypes: true }).filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      this.stores = new Set(folders.map((entry) => this.storeAt(base, entry.name)))
     } catch (err) {
-      this.log(`Could not read the checkpoint storage ${base}`, err)
+      // Not there: a first start, or the storage is away, which `realBase` tells apart when something needs it.
+      if (errCode(err) !== 'ENOENT') this.cannotRead(given, err)
       return
     }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue
-      const shadowDir = join(base, entry.name)
-      let cwdFromTxt = ''
-      try {
-        cwdFromTxt = readFileSync(join(shadowDir, 'cwd.txt'), 'utf8').trim()
-      } catch {
-        // no folder recorded
-      }
-      const stepsFile = join(shadowDir, 'steps.json')
-      let items = this.readHistory(stepsFile)
+    this.hadStorage = true
+    for (const path of this.unread.keys()) if (!this.stores.has(path)) this.unread.delete(path)
+    for (const shadowDir of this.stores) this.readStore(shadowDir)
+  }
+
+  /** Reads the list of one store if this run does not know what is there. False when it cannot be read: then nothing may replace it. */
+  private readStore(shadowDir: string): boolean {
+    const stepsFile = join(shadowDir, 'steps.json')
+    const first = !this.read.has(shadowDir)
+    let items: unknown[] | null | Error
+    try {
+      let mark = markOf(stepsFile)
+      if (first ? !existsSync(shadowDir) : this.read.get(shadowDir) === mark) return true
+      items = this.readHistory(stepsFile)
       if (items instanceof Error) {
         this.log(`Checkpoint history ${stepsFile} is unreadable (${items.message}); looking for a backup`)
+        const backup = this.readHistory(`${stepsFile}.bak`)
         try {
           renameSync(stepsFile, `${stepsFile}.corrupt-${Date.now()}`)
+          mark = null
         } catch {
           // keep going with the backup
         }
-        items = this.readHistory(`${stepsFile}.bak`)
+        items = backup
         if (items instanceof Error) {
           this.log(`The backup of ${stepsFile} is unreadable too (${items.message}); that history is lost`)
           items = null
         } else if (items) this.log(`Recovered ${items.length} checkpoint steps from the backup of ${stepsFile}`)
-      } else if (items === null && existsSync(`${stepsFile}.bak`)) {
+      } else if (items === null) {
         items = this.readHistory(`${stepsFile}.bak`)
         if (items instanceof Error) items = null
         else if (items) this.log(`${stepsFile} was missing; recovered ${items.length} steps from its backup`)
       }
-      for (const item of items ?? []) {
-        const checked = this.validateStep(item, shadowDir, cwdFromTxt)
-        if ('reason' in checked) {
-          this.log(`Dropped an invalid checkpoint record from ${stepsFile} (${checked.reason})`)
-          continue
-        }
-        this.allSteps.set(checked.step.id, checked.step)
-      }
-      this.reconcileJournal(shadowDir)
+      this.read.set(shadowDir, mark)
+      this.unread.delete(shadowDir)
+    } catch (err) {
+      this.cannotRead(shadowDir, err)
+      return false
     }
+    let cwdFromTxt = ''
+    try {
+      cwdFromTxt = readFileSync(join(shadowDir, 'cwd.txt'), 'utf8').trim()
+    } catch {
+      // no folder recorded
+    }
+    for (const item of items ?? []) {
+      const checked = this.validateStep(item, shadowDir, cwdFromTxt)
+      if ('reason' in checked) {
+        this.log(`Dropped an invalid checkpoint record from ${stepsFile} (${checked.reason})`)
+        continue
+      }
+      // What this run knows about a step is newer. Only when its store is gone from the storage, this copy takes its place.
+      const known = this.allSteps.get(checked.step.id)
+      if (!known) this.allSteps.set(checked.step.id, checked.step)
+      else if (known.shadowDir !== shadowDir && !this.stores.has(known.shadowDir)) this.allSteps.set(known.id, { ...known, shadowDir })
+    }
+    if (first && !this.ownJournals.has(shadowDir)) this.reconcileJournal(shadowDir)
+    return true
   }
 
   private saveSteps(shadowDir: string): boolean {
+    // Never replaces a list this run has not read, whatever the reason.
+    if (!this.readStore(shadowDir)) return false
     const stepsToSave = [...this.allSteps.values()].filter((s) => s.shadowDir === shadowDir)
     stepsToSave.sort((a, b) => b.endedAt - a.endedAt)
     const stepsFile = join(shadowDir, 'steps.json')
     const tmp = `${stepsFile}.${process.pid}.tmp`
     try {
-      mkdirSync(shadowDir, { recursive: true })
+      // Only this folder: one that is made with all its parents would hide a storage that is away.
+      if (!existsSync(shadowDir)) mkdirSync(shadowDir)
       const fd = openSync(tmp, 'w')
       try {
         writeSync(fd, JSON.stringify(stepsToSave.slice(0, this.maxSteps), null, 2))
@@ -1468,7 +1548,9 @@ export class Checkpoints {
           this.log(`Could not back up ${stepsFile}`, err)
         }
       }
+      const mark = markOf(tmp)
       renameSync(tmp, stepsFile)
+      this.read.set(shadowDir, mark)
       fsyncDir(shadowDir)
       return true
     } catch (err) {
@@ -1829,11 +1911,19 @@ export class Checkpoints {
     }
     await this.queueFor(open.shadowDir).enqueue(async () => {
       this.ensureLoaded()
-      const ctx = this.ctxFor(open.root, open.shadowDir, this.realBase())
       // Whatever happens below, this step is over: the next one starts from its own new baseline.
       const close = (): void => {
         if (this.openSteps.get(open.sessionId) === open) this.openSteps.delete(open.sessionId)
         this.regs.delete(open)
+      }
+      let ctx: Ctx
+      try {
+        ctx = this.ctxFor(open.root, open.shadowDir, this.realBase())
+      } catch (err) {
+        close()
+        this.log(`Checkpoint end failed for session ${open.sessionId} (${open.label})`, err)
+        this.recordBroken(open, open.unprotected ? 'unprotected' : 'failed', open.unprotected ?? errText(err))
+        throw err
       }
       if (open.unprotected) {
         close()
@@ -1986,7 +2076,14 @@ export class Checkpoints {
   private restoreOp(stepId: string, dir: 'rollback' | 'redo', deleteAll = false, retry = false): Promise<RollbackResult> {
     this.ensureLoaded()
     const step = this.allSteps.get(stepId)
-    if (!step) return Promise.reject(new Error(`Checkpoint step ${stepId} not found`))
+    if (!step) {
+      try {
+        this.realBase()
+      } catch (err) {
+        return Promise.reject(err)
+      }
+      return Promise.reject(new Error([...this.unread.values()][0] ?? `Checkpoint step ${stepId} not found`))
+    }
     return this.queueFor(this.newStoreOf(step)).enqueue(() => this.restore(step, dir, deleteAll, retry))
   }
 
@@ -2354,6 +2451,7 @@ export class Checkpoints {
 
   /** Writes the intent of a roll back or redo to disk before anything is touched. Throws on failure. */
   private writeJournal(shadowDir: string, journal: Journal): void {
+    this.ownJournals.add(shadowDir)
     const file = this.journalPath(shadowDir)
     const tmp = `${file}.${process.pid}.tmp`
     const fd = openSync(tmp, 'w')
@@ -2539,6 +2637,7 @@ export class Checkpoints {
         return refuse('Nothing was changed: the project folder is not the one this step was recorded in (it was moved, replaced or is now a link).')
       }
     } catch (err) {
+      if (err instanceof CheckpointError) return refuse(`Nothing was changed: ${err.message}`)
       return refuse(`Nothing was changed: the folder ${step.cwd} cannot be read (${errText(err)}).`)
     }
     if (isInside(base, folder)) return refuse("Nothing was changed: this folder is inside Regatta's checkpoint storage.")

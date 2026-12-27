@@ -15,6 +15,13 @@ All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
 `.gitignore` rules still apply. `snapshot(label)` is `git add -A` then
 `git commit --allow-empty --no-verify -m <label>` and returns the commit sha.
 
+**The lists** (`steps.json`) are what a roll back needs after a restart, so a save never replaces one this run has not read.
+Regatta remembers which version of each it read or wrote last. When another one is there, it reads that first and adds its
+steps: the disk was connected later or came back, the storage leads somewhere else now, or another Regatta wrote it. A list
+that cannot be read at the moment stays as it is, and the new steps are only kept until Regatta ends or it can be read again.
+A damaged one is moved aside and its backup is used. When the storage was there and is gone, or a link leads to a disk that is not
+connected, Regatta makes no new one in its place. The turn is shown as not protected, with that reason.
+
 **Many files at once.** From 100 new or changed files on, `git add` runs with `core.bigFileThreshold=0`, so git writes
 their content into one pack and flushes it to the disk once. Without that it writes and flushes one file per object, about
 6 ms each on a Mac: 20 seconds for the first snapshot of 3,000 files, and a project of 20,000 files never got one.
