@@ -7,6 +7,7 @@ import { cleanEnv } from './env'
 import { runSearch } from './search'
 
 const roots: string[] = []
+const longLine = `${'x'.repeat(400)} needle ${'y'.repeat(400)}\n`
 
 function makeRoot(): string {
   const dir = mkdtempSync(join(tmpdir(), 'regatta-search-'))
@@ -50,6 +51,14 @@ describe('runSearch: node fallback', () => {
     expect(result.truncated).toBe(false)
     expect(result.matches).toHaveLength(1)
     expect(result.matches[0]).toEqual({ path: 'a.txt', line: 1, column: 5, text: 'log a.b(c) here' })
+  })
+
+  it('keeps a match visible when the line is longer than the display limit', async () => {
+    const root = makeRoot()
+    writeFileSync(join(root, 'long.txt'), longLine)
+    const result = await runSearch(root, { text: 'needle' }, noRgEnv)
+    expect(result.matches).toHaveLength(1)
+    expect(result.matches[0]!.text).toContain('needle')
   })
 
   it('treats the query as a pattern when regex is on', async () => {
@@ -168,6 +177,16 @@ describe('runSearch: git grep', () => {
       ])
     })
 
+    it('keeps a match visible when the line is longer than the display limit', async () => {
+      const root = makeRoot()
+      execFileSync('git', ['init', '-q'], { cwd: root })
+      writeFileSync(join(root, 'long.txt'), longLine)
+      const result = await runSearch(root, { text: 'needle' }, gitOnlyEnv())
+      expect(result.engine).toBe('git-grep')
+      expect(result.matches).toHaveLength(1)
+      expect(result.matches[0]!.text).toContain('needle')
+    })
+
     it('reads a pattern the way the other engines do', async () => {
       const root = makeRoot()
       execFileSync('git', ['init', '-q'], { cwd: root })
@@ -237,6 +256,35 @@ describe('runSearch: rg', () => {
       expect(result.matches).toHaveLength(1)
       expect(result.matches[0]).toEqual({ path: 'a.txt', line: 1, column: 1, text: 'needle in rg land' })
     })
+
+    it('keeps a match visible when the line is longer than the display limit', async () => {
+      const root = makeRoot()
+      writeFileSync(join(root, 'long.txt'), longLine)
+      const result = await runSearch(root, { text: 'needle' }, { ...noRgEnv, PATH: dirname(rgPath!) })
+      expect(result.engine).toBe('rg')
+      expect(result.matches).toHaveLength(1)
+      expect(result.matches[0]!.text).toContain('needle')
+    })
+  })
+
+  it.skipIf(process.platform === 'win32')('reads the match offset from rg JSON when the line is clipped', async () => {
+    const root = makeRoot()
+    const bin = makeRoot()
+    const record = {
+      type: 'match',
+      data: {
+        path: { text: './long.txt' },
+        lines: { text: longLine },
+        line_number: 1,
+        submatches: [{ match: { text: 'needle' }, start: 401, end: 407 }]
+      }
+    }
+    const source = `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(record))})\n`
+    writeFileSync(join(bin, 'rg'), source, { mode: 0o755 })
+    const result = await runSearch(root, { text: 'needle' }, { ...noRgEnv, PATH: bin })
+    expect(result.engine).toBe('rg')
+    expect(result.matches).toHaveLength(1)
+    expect(result.matches[0]!.text).toContain('needle')
   })
 })
 

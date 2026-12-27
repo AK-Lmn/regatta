@@ -71,6 +71,19 @@ function posix(path: string): string {
   return path.split(sep).join('/').replace(/^\.\//, '')
 }
 
+/** Converts a tool's zero-based UTF-8 byte offset to a one-based JavaScript string column. */
+function characterColumn(line: string, byteOffset: number): number {
+  if (!Number.isFinite(byteOffset) || byteOffset <= 0) return 1
+  return Buffer.from(line, 'utf8').subarray(0, byteOffset).toString('utf8').length + 1
+}
+
+/** Keeps the match in the displayed window instead of always keeping the line prefix. */
+function clipLine(line: string, column: number): string {
+  if (line.length <= MAX_COLUMNS) return line
+  const start = Math.max(0, Math.min(column - 1 - Math.floor(MAX_COLUMNS / 2), line.length - MAX_COLUMNS))
+  return line.slice(start, start + MAX_COLUMNS)
+}
+
 async function searchRg(rg: string, root: string, query: SearchQuery, env: Record<string, string>): Promise<SearchResult> {
   const limit = query.limit ?? DEFAULT_LIMIT
   const args = ['--json', '--max-columns', String(MAX_COLUMNS), '--glob', '!node_modules', '--glob', '!.git']
@@ -90,11 +103,9 @@ async function searchRg(rg: string, root: string, query: SearchQuery, env: Recor
     if (record.type !== 'match' || !record.data) continue
     const data = record.data
     const sub = data.submatches?.[0]
-    const subText = sub?.match?.text ?? ''
     const lineText = (data.lines?.text ?? '').replace(/[\r\n]+$/, '')
-    const text = lineText.slice(0, MAX_COLUMNS)
-    const found = subText ? text.indexOf(subText) : -1
-    const column = (found >= 0 ? found : Number(sub?.start ?? 0)) + 1
+    const column = characterColumn(lineText, Number(sub?.start ?? 0))
+    const text = clipLine(lineText, column)
     matches.push({ path: posix(data.path?.text ?? ''), line: Number(data.line_number ?? 0), column, text })
   }
   return { matches: matches.slice(0, limit), truncated: matches.length > limit, engine: 'rg' }
@@ -128,11 +139,13 @@ function parseGitGrepOutput(out: string): SearchMatch[] {
     if (columnEnd < 0) break
     const textEnd = out.indexOf('\n', columnEnd + 1)
     const end = textEnd < 0 ? out.length : textEnd
+    const lineText = out.slice(columnEnd + 1, end)
+    const column = characterColumn(lineText, Number(out.slice(lineEnd + 1, columnEnd)) - 1)
     matches.push({
       path: posix(out.slice(at, pathEnd)),
       line: Number(out.slice(pathEnd + 1, lineEnd)),
-      column: Number(out.slice(lineEnd + 1, columnEnd)),
-      text: out.slice(columnEnd + 1, end).slice(0, MAX_COLUMNS)
+      column,
+      text: clipLine(lineText, column)
     })
     at = end + 1
   }
@@ -204,9 +217,10 @@ function searchNode(root: string, query: SearchQuery): SearchResult {
     // A final newline ends the last line; what follows it is not another one.
     if (lines[lines.length - 1] === '') lines.pop()
     for (let i = 0; i < lines.length; i++) {
-      const column = firstMatchColumn(lines[i] ?? '', query, re)
+      const lineText = lines[i] ?? ''
+      const column = firstMatchColumn(lineText, query, re)
       if (column == null) continue
-      matches.push({ path, line: i + 1, column, text: (lines[i] ?? '').slice(0, MAX_COLUMNS) })
+      matches.push({ path, line: i + 1, column, text: clipLine(lineText, column) })
       if (matches.length > limit) {
         truncated = true
         return
