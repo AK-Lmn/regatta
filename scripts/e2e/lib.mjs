@@ -28,8 +28,9 @@ import {
   writeFileSync
 } from 'node:fs'
 import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-export const repo = new URL('../..', import.meta.url).pathname
+export const repo = fileURLToPath(new URL('../..', import.meta.url))
 
 const standinsDir = join(repo, 'scripts', 'e2e', 'standins')
 

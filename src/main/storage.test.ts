@@ -7,7 +7,7 @@ import type { ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import type { LeftoverWorktree, StorageReport } from '../shared/types'
 import { provideModules, setGitOpsHooksSandbox } from './heats/git-ops'
 import { emptyStorageTrash, licenseNotices, removeWorktrees, scanStorage, type StorageDeps } from './storage'
@@ -469,7 +469,22 @@ describe('leftovers that are moved to trash vs kept', () => {
     expect(branchExists(repo, 'regatta/one')).toBe(true)
   }, 60000)
 
-  it('moves a worktree to trash while a program runs inside it, skips it when emptying trash until the program stops, and then deletes it', async () => {
+  it.runIf(process.platform === 'darwin')('keeps a worktree, and says why, when it cannot see which programs run', async () => {
+    const worktreesDir = temp('regatta-storage-unknown-')
+    const path = addWorktree(makeRepo(), worktreesDir, 'proj', 'one')
+    const bin = temp('regatta-storage-bin-')
+    writeFileSync(join(bin, 'lsof'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`)
+    try {
+      const report = await removeWorktrees(deps({ worktreesDir }), [path])
+      expect(rowOf(report, 'one')).toMatchObject({ removable: false, reason: 'Kept, because Regatta could not check for running programs.' })
+      expect(existsSync(path)).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('keeps a worktree while a program runs inside it, in a move to trash and when emptying trash, until the program stops', async () => {
     const repo = makeRepo()
     const worktreesDir = temp('regatta-storage-busy-')
     const path = addWorktree(repo, worktreesDir, 'proj', 'one')
@@ -478,24 +493,31 @@ describe('leftovers that are moved to trash vs kept', () => {
     await started(program)
     const d = deps({ worktreesDir })
 
-    const scanned = rowOf(await scanStorage(d), 'one')
-    expect(scanned.removable).toBe(true)
+    // Regatta itself has nothing open there, so it is listed. The program can be an agent of another copy of Regatta.
+    expect(rowOf(await scanStorage(d), 'one').removable).toBe(true)
+    const refused = await removeWorktrees(d, [path])
+    expect(refused).toMatchObject({ moved: [], trash: [] })
+    expect(existsSync(join(path, 'deep'))).toBe(true)
+    expect(rowOf(refused, 'one')).toMatchObject({ removable: false, reason: expect.stringMatching(new RegExp(`^In use by .*${program.pid}.*, so it was kept\\.$`)) })
+    await stop(program)
 
     const moved = await removeWorktrees(d, [path])
     expect(existsSync(path)).toBe(false)
     expect(names(moved)).toEqual([])
-    expect(moved.trash).toHaveLength(1)
-    expect(moved.trash[0]!.inUse.join(' ')).toContain(String(program.pid))
+    expect(moved.trash).toMatchObject([{ inUse: [] }])
+    // One that starts in the trash keeps it there.
+    const later = sleeper(join(moved.trash[0]!.trashPath, 'deep'))
+    await started(later)
 
     const whileBusy = await emptyStorageTrash(d)
     expect(whileBusy.outcomes.filter((o) => o.status === 'deleted')).toHaveLength(0)
     const skipped = whileBusy.outcomes.filter((o) => o.status === 'skipped')
     expect(skipped).toHaveLength(1)
     expect(skipped[0]!.reason).toContain('in use by')
-    expect(skipped[0]!.reason).toContain(String(program.pid))
+    expect(skipped[0]!.reason).toContain(String(later.pid))
     expect(whileBusy.report.trash).toHaveLength(1)
 
-    await stop(program)
+    await stop(later)
     const done = await emptyStorageTrash(d)
     expect(done.outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
     expect(done.outcomes.filter((o) => o.status !== 'deleted')).toEqual([])
@@ -1089,16 +1111,16 @@ describe('removeWorktrees', () => {
     expect(existsSync(others[0]!)).toBe(false)
     expect(existsSync(others[1]!)).toBe(false)
     expect(existsSync(others[2]!)).toBe(true)
-    expect(existsSync(others[3]!)).toBe(false)
-    expect(names(report)).toEqual(['locked'])
-    expect(report.trash.map((t) => basename(t.trashPath)).sort()).toEqual(['busy', 'clean', 'edited', 'untracked'])
+    expect(existsSync(others[3]!)).toBe(true)
+    expect(names(report).sort()).toEqual(['busy', 'locked'])
+    expect(report.trash.map((t) => basename(t.trashPath)).sort()).toEqual(['clean', 'edited', 'untracked'])
 
     const calls = shim.calls()
     expect(calls.length).toBeGreaterThan(0)
     const removals = calls.filter((c) => c[0] === 'worktree' && c[1] === 'remove')
     expect(removals).toEqual([])
     const repairs = calls.filter((c) => c[0] === 'worktree' && c[1] === 'repair')
-    expect(repairs).toHaveLength(4)
+    expect(repairs).toHaveLength(3)
     for (const call of calls) {
       expect(call, call.join(' ')).not.toContain('prune')
       expect(call, call.join(' ')).not.toContain('--force')
@@ -1113,7 +1135,7 @@ describe('removeWorktrees', () => {
       if (call[0] === 'reflog') expect(['expire', 'delete']).not.toContain(call[1])
     }
     expect(calls.some((c) => c.includes('--no-deref') || c.includes('-d') || c.includes('-D'))).toBe(false)
-    expect(calls.filter((c) => c[0] === 'update-ref')).toHaveLength(4)
+    expect(calls.filter((c) => c[0] === 'update-ref')).toHaveLength(3)
     for (const name of ['clean', 'untracked', 'edited', 'locked', 'busy']) expect(branchExists(repo, `regatta/${name}`)).toBe(true)
   }, 90000)
 

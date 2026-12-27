@@ -100,6 +100,9 @@ what the user chose after being shown it; that is the user's own action, like em
      busy mount), the folder stays where it is with the reason. There is no copy-and-delete fallback. A
      program that later opens a file by the old path gets an error, or makes a new folder at the old path,
      which Regatta treats as not its own and never touches.
+   - **Storage asks who is there first.** A lane picked in Settings > Storage stays while a program uses something in it
+     (`processesInside`, as in Empty trash), or when that cannot be told: it can be the agent of another copy of Regatta,
+     which has the same worktrees folder but app data of its own. An engine that retires its own lane does not ask.
    - **Git keeps knowing it.** Then `git worktree repair <new path>`, sandboxed as in 8, runs only when
      `<new path>/.git` is a file naming the worktree's own git folder (a relative `gitdir:` line is resolved against
      the folder holding the file, as git does; repositories may set `worktree.useRelativePaths`), so git keeps its index, HEAD and logs
