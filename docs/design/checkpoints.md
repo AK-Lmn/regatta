@@ -27,6 +27,20 @@ works on a copy of it.
 Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
 open and no index lock is there.
 
+**Two windows.** Nothing keeps a second Regatta from opening the same folder, and the queue only orders the work of one.
+So no file of the store that a call needs for itself has a fixed name: the copy of the index, the ignore rules of one
+snapshot and the files of a roll back are called `<what>.<pid>-<random>.tmp`, and a snapshot removes those whose process no
+longer runs. Files both windows read (`info/attributes`, `info/exclude`, the history) are replaced as a whole and only when
+they change. `git gc` keeps what is younger than an hour, since a snapshot has no ref until it is finished. The index has
+git's own lock: when both windows add at the same moment, one of the turns is recorded as not protected.
+
+**A tree that lost its files.** git takes a missing index for an empty one and writes an empty tree without an error, and
+rolling back to that would delete the project. So every tree is counted (from the header of the index it was written from,
+read before and after; the empty tree counts as none) and compared with what the folder holds at the least: the files git
+listed as new or changed, or those in the index that it found unchanged. Less than half of that is an error, and the turn is
+not protected. A roll back that would leave less than a tenth of the files in the folder asks a second time, whatever the
+record says.
+
 **What git cannot record.** One file that cannot be read, or a git repository without a commit in a subfolder, makes
 `git add -A` give up on everything. Both are left out of the snapshot like files over the size limit (50 MB). Ignored files
 and these are never deleted or replaced by a roll back; the other files of the step are rolled back as usual.
@@ -45,12 +59,13 @@ is there when the user presses Enter, and only has to store what changed since. 
 quitting stops it. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
 came, the store is removed the next time a pane opens anywhere.
 
-**A snapshot that takes too long.** The first prompt waits 30 seconds at most, then the agent starts without a checkpoint,
-and so do the next prompts in that folder, at once, until the snapshot is through. When git reaches its time limit (120
-seconds), the panel says that the folder is too big, prompts no longer wait, and one more try runs in the background at a
-prompt 10 minutes or more later. Git is asked to stop (SIGTERM) and killed 5 seconds later, so it removes its own
-`index.lock`. A lock that is a minute old and that no program has open is removed before the next snapshot. If `lsof`
-cannot say, it stays.
+**A snapshot that takes too long.** The first prompt waits 30 seconds at most, then the agent starts without a
+checkpoint, and so do the next prompts in that folder, at once, until the snapshot is through. When git reaches its time
+limit (120 seconds), the next prompt tries again if the folder was recorded in time before: then the computer was
+probably busy. The second time in a row, or in a folder that was never recorded, the panel says that Regatta could not
+record it in time, prompts no longer wait, and one more try runs in the background at a prompt 10 minutes or more later.
+Git is asked to stop (SIGTERM) and killed 5 seconds later, so it removes its own `index.lock`. A lock that is a minute
+old and that no program has open is removed before the next snapshot. If `lsof` cannot say, it stays.
 
 ## Steps
 
@@ -92,10 +107,10 @@ back to `end`) for the files that were rewound.
 
 ## UI
 
-Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time,
-files and +/- totals). A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than
-50 MB) and 2 more. A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the
-waiting colour otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation listing what will be rewound and what will
-be kept; the result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or
-"kept: you edited it since" badge, a note that HEAD, the index and branches were not touched, and a
-Redo button.
+Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time, files and +/- totals).
+A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than 50 MB) and 2 more.
+A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the waiting colour
+otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation listing what will be rewound and
+what will be kept. When it would delete nearly every file, the panel says how many and has a "Delete 120 files" button
+for it. The result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or "kept: you edited it since"
+badge, a note that HEAD, the index and branches were not touched, and a Redo button.

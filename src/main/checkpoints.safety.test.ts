@@ -18,6 +18,7 @@ import {
   symlinkSync,
   truncateSync,
   unlinkSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -677,17 +678,24 @@ describe('finding 12: history persistence is validated and crash safe', () => {
 })
 
 describe('finding 13: retention and size budget', () => {
-  it('keeps only the newest steps and lets old snapshots be pruned', async () => {
+  it('keeps only the newest steps and prunes old snapshots, but nothing another window has just written', async () => {
     const cwd = workspace()
     const { c, base } = make({ maxSteps: 2, gcAfterDrops: 1 })
     const first = await turn(c, 's1', cwd, 't1', () => writeFileSync(join(cwd, 'a.txt'), '1\n'))
     await turn(c, 's1', cwd, 't2', () => writeFileSync(join(cwd, 'a.txt'), '2\n'))
+    const objects = join(shadowDirOf(base), 'git', 'objects')
+    const earlier = new Date(Date.now() - 2 * 3_600_000)
+    for (const name of readdirSync(objects, { recursive: true, encoding: 'utf8' })) utimesSync(join(objects, name), earlier, earlier)
+    writeFileSync(join(cwd, 'other.txt'), 'from another window\n')
+    const fresh = shadowGit(base, ['hash-object', '-w', join(cwd, 'other.txt')]).trim()
+    rmSync(join(cwd, 'other.txt'))
     await turn(c, 's1', cwd, 't3', () => writeFileSync(join(cwd, 'a.txt'), '3\n'))
     await turn(c, 's1', cwd, 't4', () => writeFileSync(join(cwd, 'a.txt'), '4\n'))
 
     expect(c.list('s1').map((s) => s.label).sort()).toEqual(['t3', 't4'])
     expect(() => shadowGit(base, ['cat-file', '-e', first.start])).toThrow()
     expect(() => shadowGit(base, ['cat-file', '-e', first.end])).toThrow()
+    expect(() => shadowGit(base, ['cat-file', '-e', fresh])).not.toThrow()
     const newest = c.list('s1')[0]!
     expect(() => shadowGit(base, ['cat-file', '-e', newest.start])).not.toThrow()
   })

@@ -182,7 +182,7 @@ describe('a snapshot that fails', () => {
     const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
     const bin = temp('regatta-large-fail-')
     // Whatever Regatta leaves out by itself, this add always ends with git's own failure on that folder.
-    writeFileSync(join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = add ] && : > "$GIT_DIR/info/exclude"; done\nexec '${real}' "$@"\n`, { mode: 0o755 })
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = add ] && for f in "$GIT_DIR"/../exclude.*; do : > "$f"; done; done\nexec '${real}' "$@"\n`, { mode: 0o755 })
     const oldPath = process.env['PATH']
     process.env['PATH'] = `${bin}:${oldPath}`
     try {
@@ -310,16 +310,16 @@ describe('a folder that is too big to record in time', () => {
       await c.stepEnd('s1')
       for (const id of ['s1', 's2']) {
         const from = Date.now()
-        await expect(c.stepStart(id, 'fake', cwd, 'next')).rejects.toThrow(/too many or too large files/)
+        await expect(c.stepStart(id, 'fake', cwd, 'next')).rejects.toThrow(/could not record this folder in time/)
         expect(Date.now() - from).toBeLessThan(400)
-        expect(c.list(id)[0]?.blockedReason).toContain('too many or too large files')
+        expect(c.list(id)[0]?.blockedReason).toContain('could not record this folder in time')
         await c.stepEnd(id)
       }
     })
     const now = performance.now()
     const clock = vi.spyOn(performance, 'now').mockReturnValue(now + 11 * 60_000)
     try {
-      await expect(c.stepStart('s1', 'fake', cwd, 'later')).rejects.toThrow(/too many or too large files/)
+      await expect(c.stepStart('s1', 'fake', cwd, 'later')).rejects.toThrow(/could not record this folder in time/)
       await c.stepEnd('s1')
       await vi.waitUntil(() => existsSync(join(shadowDirOf(base), 'index')) && !locked(base), { timeout: 10_000 })
       await vi.waitUntil(async () => {
@@ -332,12 +332,28 @@ describe('a folder that is too big to record in time', () => {
     }
   })
 
+  it('is not said of a folder that was recorded before and is late once: the next prompt tries again', async () => {
+    const cwd = project(3)
+    const { c, base } = make()
+    await c.stepStart('s1', 'fake', cwd, 'good')
+    await c.stepEnd('s1')
+    const slow = make({ gitTimeoutMs: 800 }, base).c
+    await withEndlessAdd(() => expect(slow.stepStart('s1', 'fake', cwd, 'busy')).rejects.toThrow(/timed out/))
+    await slow.stepEnd('s1')
+    await expect(make({}, base).c.stepStart('s2', 'fake', cwd, 'next')).resolves.toBeUndefined()
+    await withEndlessAdd(async () => {
+      await expect(slow.stepStart('s1', 'fake', cwd, 'busy again')).rejects.toThrow(/timed out/)
+      await slow.stepEnd('s1')
+      await expect(slow.stepStart('s1', 'fake', cwd, 'third')).rejects.toThrow(/could not record this folder in time/)
+    })
+  })
+
   it('keeps going on the first snapshot behind a prompt that stopped waiting, and protects the next one after it', async () => {
     const cwd = project(3)
     const { c } = make()
     const first = c.stepStart('s1', 'fake', cwd, 'first')
     c.markUnprotected('s1', 'still running after 30 seconds')
-    await expect(c.stepStart('s2', 'fake', cwd, 'second')).rejects.toThrow(/too many or too large files/)
+    await expect(c.stepStart('s2', 'fake', cwd, 'second')).rejects.toThrow(/could not record this folder in time/)
     await first
     await c.stepEnd('s2')
     await expect(c.stepStart('s2', 'fake', cwd, 'third')).resolves.toBeUndefined()
@@ -446,6 +462,141 @@ describe('files git cannot record', () => {
   })
 })
 
+/** Puts a `git` in front that runs `script` first; there "$1" to "$n" are the arguments and $GIT_INDEX_FILE the index. */
+async function withGit<T>(script: string, task: () => Promise<T>): Promise<T> {
+  const bin = temp('regatta-large-git-')
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\n${script}\nexec '${real}' "$@"\n`, { mode: 0o755 })
+  const path = process.env['PATH']
+  process.env['PATH'] = `${bin}:${path}`
+  try {
+    return await task()
+  } finally {
+    process.env['PATH'] = path
+  }
+}
+
+describe('two windows of Regatta in the same folder', () => {
+  /** How many rounds; the default keeps the suite short. */
+  const ROUNDS = Number(process.env['REGATTA_ROUNDS'] ?? 5)
+
+  it('never record an empty or altered project, and rolling back never deletes it', async () => {
+    const cwd = project(120)
+    // An attributes file that would change what is stored if the store's own rules were missing for a moment.
+    writeFileSync(join(cwd, '.gitattributes'), '* text=auto eol=lf\n')
+    writeFileSync(join(cwd, 'film.mov'), 'x'.repeat(5000))
+    mkdirSync(join(cwd, 'dist'))
+    writeFileSync(join(cwd, 'dist', 'out.js'), 'built')
+    const base = temp('regatta-large-base-')
+    const small = { maxFileBytes: 4000, retryDelayMs: 50 }
+    const windows = [make(small, base).c, make(small, base).c]
+    const names = Array.from({ length: 120 }, (_, i) => `part${Math.floor(i / 50)}/f${i}.txt`)
+    const protectedTurns = [0, 0]
+    for (let round = 0; round < ROUNDS; round++) {
+      for (const [i, name] of names.entries()) writeFileSync(join(cwd, name), `round ${round} file ${i}\r\n`)
+      const began = await Promise.all(
+        windows.map(async (c, w) => {
+          await new Promise((r) => setTimeout(r, w * ((round * 13) % 160)))
+          return c.stepStart(`w${w}`, 'fake', cwd, 'edit').then(() => true, () => false)
+        })
+      )
+      for (const [w, c] of windows.entries()) {
+        const name = names[(round * 2 + w) % 120]!
+        const before = readFileSync(join(cwd, name), 'utf8')
+        writeFileSync(join(cwd, name), 'agent\r\n')
+        await c.stepEnd(`w${w}`)
+        if (!began[w]) continue
+        protectedTurns[w]!++
+        const step = c.list(`w${w}`)[0]!
+        // The second window's turn can hold what the first one changed or put back meanwhile, nothing else.
+        const others = names[(round * 2 + 1 - w) % 120]!
+        expect(step.files.map((f) => f.path).filter((p) => p !== others)).toEqual([name])
+        expect(step.skipped?.map((s) => s.path)).toEqual(['film.mov', 'dist/'])
+        const result = await c.rollback(step.id)
+        expect(result.refused).toBeUndefined()
+        expect(readFileSync(join(cwd, name), 'utf8')).toBe(before)
+        expect(names.every((n) => existsSync(join(cwd, n)))).toBe(true)
+      }
+    }
+    if (process.env['REGATTA_ROUNDS']) console.log(`two windows: ${ROUNDS} rounds, protected turns ${protectedTurns.join(' and ')}`)
+    expect(protectedTurns[0]! + protectedTurns[1]!).toBeGreaterThanOrEqual(ROUNDS / 2)
+    expect(readdirSync(shadowDirOf(base)).filter((n) => /tmp|lock/.test(n))).toEqual([])
+  }, 1_800_000)
+
+  it.each([
+    ['many files, whose tree comes from a copy of the index', 150],
+    ['few files', 3]
+  ])('a tree that lost its files is not accepted: %s', async (_what, count) => {
+    const cwd = project(count)
+    const { c } = make()
+    // What git sees when the index vanishes in between: it takes that for an empty project and succeeds.
+    await withGit(`case " $* " in *" write-tree "*) rm -f "$GIT_INDEX_FILE";; esac`, async () => {
+      await expect(c.stepStart('s1', 'fake', cwd, 'edit')).rejects.toThrow(`holds only 0 of at least ${count} files`)
+    })
+    writeFileSync(join(cwd, 'part0', 'f1.txt'), 'agent\n')
+    await c.stepEnd('s1')
+    const step = c.list('s1')[0]!
+    expect(step.unprotected).toContain('holds only 0 of at least')
+    expect((await c.rollback(step.id, true)).refused).toBeDefined()
+    expect(existsSync(join(cwd, 'part0', 'f0.txt'))).toBe(true)
+    await expect(c.stepStart('s1', 'fake', cwd, 'next')).resolves.toBeUndefined()
+  })
+
+  it('a project the user emptied on purpose is recorded as empty', async () => {
+    const cwd = project(5)
+    const { c } = make()
+    await c.stepStart('s1', 'fake', cwd, 'edit')
+    for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true })
+    await c.stepEnd('s1')
+    const step = c.list('s1')[0]!
+    expect(step.files).toHaveLength(5)
+    await c.rollback(step.id)
+    expect(readFileSync(join(cwd, 'part0', 'f4.txt'), 'utf8')).toBe('file 4\r\n')
+  })
+
+  it('leftovers of a Regatta that no longer runs go, those of a running one stay', async () => {
+    const cwd = project(3)
+    const { c, base } = make()
+    await c.stepStart('s1', 'fake', cwd, 'first')
+    await c.stepEnd('s1')
+    const dead = Number(execFileSync('sh', ['-c', 'echo $$'], { encoding: 'utf8' }))
+    const names = [dead, process.ppid].flatMap((pid) => [`index-trees.${pid}-abc.tmp`, `index-trees.${pid}-abc.tmp.lock`, `steps.json.${pid}.tmp`])
+    for (const name of names) writeFileSync(join(shadowDirOf(base), name), '')
+    await c.stepStart('s1', 'fake', cwd, 'second')
+    expect(readdirSync(shadowDirOf(base)).filter((n) => n.includes('.tmp')).sort()).toEqual(names.slice(3).sort())
+  })
+})
+
+describe('a roll back that deletes nearly every file', () => {
+  it('asks first, then does it, and Redo brings the files back', async () => {
+    const cwd = temp('regatta-large-')
+    const { c } = make()
+    await c.stepStart('s1', 'fake', cwd, 'build it')
+    for (const n of [1, 2, 3]) writeFileSync(join(cwd, `${n}.txt`), `${n}\n`)
+    await c.stepEnd('s1')
+    const { id } = c.list('s1')[0]!
+
+    const asked = await c.rollback(id)
+    expect(asked).toMatchObject({ deletes: 3, refused: 'This would delete 3 of the 3 files in this folder: when the step began, they were not there.' })
+    expect(readdirSync(cwd)).toHaveLength(3)
+
+    expect((await c.rollback(id, true)).refused).toBeUndefined()
+    expect(readdirSync(cwd)).toEqual([])
+    expect((await c.redo(id)).verified).toBe(true)
+    expect(readdirSync(cwd)).toHaveLength(3)
+  })
+
+  it('does not ask when the folder keeps its other files', async () => {
+    const cwd = project(3)
+    const { c } = make()
+    await c.stepStart('s1', 'fake', cwd, 'add')
+    for (const n of [1, 2, 3]) writeFileSync(join(cwd, `${n}.txt`), `${n}\n`)
+    await c.stepEnd('s1')
+    expect((await c.rollback(c.list('s1')[0]!.id)).refused).toBeUndefined()
+    expect(readdirSync(cwd)).toEqual(['part0'])
+  })
+})
+
 describe('what a step says about files it left out', () => {
   const small = { maxFileBytes: 1000 }
   const large = (name: string, fill = 'x'): [string, string] => [name, fill.repeat(2000)]
@@ -533,6 +684,30 @@ describe('what a step says about files it left out', () => {
     expect(leftOutFiles((await turn(c, cwd, () => {}))!)).toBeNull()
     const step = await turn(c, cwd, () => writeFileSync(join(inner, 'src', 'a.txt'), 'agent\n'))
     expect(leftOutFiles(step!)).toEqual({ text: 'inner/ (a git repository without a commit)', count: 1 })
+    // The same when it is the only thing the turn changed: the panel must not stay silent.
+    const only = await turn(c, cwd, () => writeFileSync(join(inner, 'src', 'b.txt'), 'agent\n'), false)
+    expect(only).toMatchObject({ files: [], blockedReason: 'This turn is not protected: it changed only files that checkpoints leave out, inner/ (a git repository without a commit)' })
+  })
+
+  it('keeps to the ignore file the user has for all projects, also when it leaves out a large file', async () => {
+    const config = temp('regatta-large-config-')
+    mkdirSync(join(config, 'git'))
+    writeFileSync(join(config, 'git', 'ignore'), '*.log')
+    const before = process.env['XDG_CONFIG_HOME']
+    process.env['XDG_CONFIG_HOME'] = config
+    try {
+      const cwd = project(3)
+      const { c } = make(small)
+      const step = await turn(c, cwd, () => {
+        put(cwd, large('a.mov'))
+        writeFileSync(join(cwd, 'run.log'), 'x')
+      })
+      expect(step!.files.map((f) => f.path)).toEqual(['part0/f1.txt'])
+      expect(leftOutFiles(step!)?.text).toContain('a.mov')
+    } finally {
+      if (before === undefined) delete process.env['XDG_CONFIG_HOME']
+      else process.env['XDG_CONFIG_HOME'] = before
+    }
   })
 
   it('counts all of them when there are more than it can name, those that cannot be read first', async () => {

@@ -169,13 +169,32 @@ function StepRow({
   )
 }
 
-function ResultCard({ result, busy, onRedo, onRetry }: { result: RollbackResult; busy: boolean; onRedo: () => void; onRetry: () => void }): React.JSX.Element {
+function ResultCard({
+  result,
+  busy,
+  onRedo,
+  onRetry,
+  onDeleteAll
+}: {
+  result: RollbackResult
+  busy: boolean
+  onRedo: () => void
+  onRetry: () => void
+  onDeleteAll: () => void
+}): React.JSX.Element {
   const view = viewResult(result)
   if (view.refusal) {
     return (
       <div data-testid="checkpoint-refused" className="mb-1 rounded-lg border border-st-waiting/40 bg-st-waiting/[0.06] px-3 py-2.5">
         <p className="text-[12.5px] font-medium text-fg">Nothing was changed</p>
         <p className="mt-0.5 text-[11.5px] leading-relaxed text-st-waiting">{view.refusal}</p>
+        {result.deletes !== undefined && (
+          <div className="mt-2.5 flex justify-end">
+            <Button variant="outline" size="sm" data-testid="checkpoint-delete-all" disabled={busy} onClick={onDeleteAll}>
+              Delete {result.deletes === 1 ? '1 file' : `${result.deletes} files`}
+            </Button>
+          </div>
+        )}
       </div>
     )
   }
@@ -242,15 +261,15 @@ export function CheckpointsPanel({ onClose }: { onClose: () => void }): React.JS
     return off
   }, [sessionId, refresh])
 
-  const doRollback = async (step: CheckpointStep): Promise<void> => {
+  const doRollback = async (stepId: string, deleteAll = false): Promise<void> => {
     setBusy(true)
     try {
-      const res = await bridge.invoke('checkpoints:rollback', step.id)
+      const res = await bridge.invoke('checkpoints:rollback', stepId, deleteAll)
       setResult(res)
       setConfirmingId(null)
       await refresh()
     } catch (err) {
-      setResult(failedResult(step.id, err))
+      setResult(failedResult(stepId, err))
       setConfirmingId(null)
     } finally {
       setBusy(false)
@@ -291,9 +310,10 @@ export function CheckpointsPanel({ onClose }: { onClose: () => void }): React.JS
               if (result.direction === 'redo') void doRedo(result.stepId)
               else {
                 const target = steps.find((x) => x.id === result.stepId)
-                if (target) void doRollback(target)
+                if (target) void doRollback(target.id)
               }
             }}
+            onDeleteAll={() => void doRollback(result.stepId, true)}
           />}
 
         {steps.length === 0 ? (
@@ -312,9 +332,9 @@ export function CheckpointsPanel({ onClose }: { onClose: () => void }): React.JS
                 confirming={confirmingId === step.id}
                 onRollback={() => setConfirmingId(step.id)}
                 onCancel={() => setConfirmingId(null)}
-                onConfirm={() => void doRollback(step)}
+                onConfirm={() => void doRollback(step.id)}
                 onRedo={() => void doRedo(step.id)}
-                onRetry={() => void (viewStep(step).retryDirection === 'redo' ? doRedo(step.id) : doRollback(step))}
+                onRetry={() => void (viewStep(step).retryDirection === 'redo' ? doRedo(step.id) : doRollback(step.id))}
               />
             ))}
           </div>

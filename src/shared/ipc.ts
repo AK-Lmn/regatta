@@ -99,7 +99,7 @@ export interface InvokeChannels {
   'heats:merge': (id: string, laneId: string) => MergeResult
   'heats:discard': (id: string) => void
   'checkpoints:list': (sessionId: string) => CheckpointStep[]
-  'checkpoints:rollback': (stepId: string) => RollbackResult
+  'checkpoints:rollback': (stepId: string, deleteAll?: boolean) => RollbackResult
   'checkpoints:redo': (stepId: string) => RollbackResult
   'chat:list': () => Conversation[]
   'chat:create': (opts: NewConversation) => Conversation

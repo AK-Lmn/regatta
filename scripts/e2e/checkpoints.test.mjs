@@ -1,7 +1,7 @@
 // Checkpoints: roll back an agent step from the pane menu, then redo.
 
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { launch } from './lib.mjs'
@@ -135,6 +135,29 @@ export default async function checkpoints() {
       await win.waitForSelector('[data-testid=checkpoint-result]', { timeout: 8000 })
       t.check('the rest is rolled back', readFileSync(join(repo, 'notes.txt'), 'utf8') === 'two')
       t.check('what was left out is still there', ['secret.txt', 'a.mov', 'b.mov', 'c.mov', 'old.mov'].every((name) => existsSync(join(repo, name))))
+    })
+
+    await t.step('a roll back that empties the folder', async () => {
+      await win.keyboard.press('Escape')
+      await win.waitForSelector('[data-testid=checkpoints-panel]', { state: 'detached', timeout: 5000 })
+      for (const name of readdirSync(repo)) if (name !== '.git') rmSync(join(repo, name), { force: true })
+      await t.typeInto(0, 'start over')
+      await t.waitForState(0, 'working', 6000)
+      await win.waitForTimeout(1200)
+      for (const name of ['one.txt', 'two.txt', 'three.txt']) writeFileSync(join(repo, name), name)
+      await t.waitForState(0, 'idle', 12000)
+      await win.locator('[data-testid=pane] button[aria-label="Pane actions"]').first().click()
+      await win.locator('[data-testid=pane] button', { hasText: 'Checkpoints' }).first().click()
+      await win.locator('[data-testid=checkpoint-step]', { hasText: 'three.txt' }).locator('[data-testid=checkpoint-rollback]').click()
+      await win.locator('[data-testid=checkpoint-confirm]').first().click()
+      const sure = win.locator('[data-testid=checkpoint-delete-all]')
+      await sure.waitFor({ timeout: 8000 })
+      t.check('it asks a second time and says how many files', (await sure.innerText()).trim() === 'Delete 3 files', await sure.innerText())
+      t.check('nothing is deleted before that', existsSync(join(repo, 'one.txt')))
+      await t.shot('06-delete-all')
+      await sure.click()
+      await win.waitForSelector('[data-testid=checkpoint-result]', { timeout: 8000 })
+      t.check('then the files are gone', !['one.txt', 'two.txt', 'three.txt'].some((name) => existsSync(join(repo, name))))
     })
   } finally {
     results = await t.close()

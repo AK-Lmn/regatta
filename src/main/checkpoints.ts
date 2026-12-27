@@ -28,6 +28,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -60,7 +61,7 @@ export interface CheckpointsDeps {
   gitTimeoutMs?: number
   /** Pause between attempts when an end snapshot fails (default 300 ms). */
   retryDelayMs?: number
-  /** Run `git gc --prune=now` after this many snapshots were dropped (default 100). */
+  /** Run `git gc` after this many snapshots were dropped (default 100). */
   gcAfterDrops?: number
   /** Failed and unprotected records kept per workspace (default 20). */
   maxFailedRecords?: number
@@ -104,12 +105,15 @@ const FSYNC = 'objects,pack-metadata,reference,index'
 const LEFT_BEHIND_MS = 60_000
 /** A folder that could not be recorded in time is tried again this long after. */
 const TOO_BIG_RETRY_MS = 10 * 60_000
-const TOO_BIG_REASON = 'this folder has too many or too large files to record before each turn. Regatta tries again in the background now and then'
+const TOO_BIG_REASON =
+  'Regatta could not record this folder in time. It has very many or very large files, or this computer was very busy. Regatta tries again in the background now and then'
 /** Marks a store made for a pane that has had no step yet. The time it was changed is when a pane was last opened there. */
 const UNUSED_MARK = 'unused.txt'
 const UNUSED_MS = 7 * 24 * 60 * 60_000
 /** Folders that hold dependencies or build output; they are never snapshotted. */
 const SKIP_FOLDERS = ['node_modules', 'dist', 'build', '.next', 'target']
+/** The id git gives a tree without files. */
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const MAX_SKIPPED_RECORDED = 100
 const SKIPPED_KINDS: unknown[] = ['size', 'unreadable', 'repository', 'folder']
 /** Shadow repository attributes: store raw bytes whatever the project's .gitattributes asks for. */
@@ -127,6 +131,12 @@ const SHARED_REASON =
 interface LeftOut extends SkippedItem {
   kind: NonNullable<SkippedItem['kind']>
   state?: string
+}
+
+interface Tree {
+  tree: string
+  /** How many files it holds. */
+  files: number
 }
 
 interface OpenStep {
@@ -366,6 +376,61 @@ function sigOf(st: Stats): string {
  */
 function stateOf(st: Stats): string {
   return `${st.dev}:${st.ino}:${st.mode}:${st.size}:${st.mtimeMs}`
+}
+
+/**
+ * How many files a git index holds, from its header. No file counts as none: git takes a missing index for an empty one,
+ * so a snapshot of a whole project would come out empty without an error.
+ */
+function indexEntries(file: string): number {
+  let fd: number
+  try {
+    fd = openSync(file, 'r')
+  } catch (err) {
+    if (errCode(err) === 'ENOENT') return 0
+    throw err
+  }
+  try {
+    const head = Buffer.alloc(12)
+    if (readSync(fd, head, 0, 12, 0) < 12 || head.toString('latin1', 0, 4) !== 'DIRC') throw new Error(`${file} is not a git index`)
+    return head.readUInt32BE(8)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/**
+ * Writes a file of the store that another Regatta may be reading right now: never half written, and not touched when it
+ * already says so.
+ */
+function writeShared(file: string, text: string): void {
+  try {
+    if (readFileSync(file, 'utf8') === text) return
+  } catch {
+    // not there yet
+  }
+  const tmp = `${file}.${process.pid}.tmp`
+  writeFileSync(tmp, text, 'utf8')
+  renameSync(tmp, file)
+}
+
+/** What git reads as `core.excludesFile` when nothing is configured. */
+function userIgnores(env: NodeJS.ProcessEnv): string {
+  const config = env['XDG_CONFIG_HOME'] || join(env['HOME'] ?? homedir(), '.config')
+  try {
+    return readFileSync(join(config, 'git', 'ignore'), 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return errCode(err) !== 'ESRCH'
+  }
 }
 
 /** The git blob id of some bytes, computed here (the shadow repository always uses SHA-1 objects). */
@@ -691,6 +756,8 @@ export class Checkpoints {
   private readonly quitting = new AbortController()
   /** Stores whose snapshot took too long, and when (on the clock that never jumps) to try again. Infinity while a try runs. */
   private readonly tooBig = new Map<string, number>()
+  /** Folders that are normally recorded in time and whose last snapshot was not. */
+  private readonly late = new Set<string>()
   private loaded = false
 
   private readonly maxSteps: number
@@ -808,26 +875,38 @@ export class Checkpoints {
     return (await this.git(ctx, args, extra)).toString('utf8')
   }
 
-  /** Static ignore rules, plus anything that must stay out of the snapshot. */
-  private writeExclude(ctx: Ctx, extra: string[]): void {
-    const lines = ['# Regatta checkpoint rules, rewritten before every snapshot', ...SKIP_FOLDERS.map((n) => `${n}/`)]
+  /** The ignore rules that are the same for every snapshot. What one snapshot leaves out besides is not written here. */
+  private writeExclude(ctx: Ctx): void {
+    const lines = ['# Regatta checkpoint rules', ...SKIP_FOLDERS.map((n) => `${n}/`)]
     if (isInside(ctx.root, ctx.base)) {
       const rel = relative(ctx.root, ctx.base).split(sep).join('/')
       if (rel) lines.push(`/${rel}/`)
     }
-    lines.push(...extra)
-    writeFileSync(join(ctx.gitDir, 'info', 'exclude'), `${lines.join('\n')}\n`, 'utf8')
+    writeShared(join(ctx.gitDir, 'info', 'exclude'), `${lines.join('\n')}\n`)
   }
 
+  /** A second window of Regatta can be setting up the same store at this moment; git then fails on what is half there. */
   private async ensureInit(ctx: Ctx): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.initStore(ctx)
+      } catch (err) {
+        if (attempt === 4 || err instanceof GitTimeoutError) throw err
+        await new Promise((resolve) => setTimeout(resolve, 100 * attempt))
+      }
+    }
+  }
+
+  private async initStore(ctx: Ctx): Promise<void> {
     mkdirSync(ctx.shadowDir, { recursive: true })
     mkdirSync(join(ctx.shadowDir, 'nohooks'), { recursive: true })
-    writeFileSync(join(ctx.shadowDir, 'empty-attributes'), '', 'utf8')
+    writeShared(join(ctx.shadowDir, 'empty-attributes'), '')
     if (!existsSync(join(ctx.gitDir, 'HEAD'))) {
       await this.git(ctx, ['init', '-q', '--template='])
     }
     mkdirSync(join(ctx.gitDir, 'info'), { recursive: true })
-    writeFileSync(join(ctx.gitDir, 'info', 'attributes'), RAW_ATTRIBUTES, 'utf8')
+    writeShared(join(ctx.gitDir, 'info', 'attributes'), RAW_ATTRIBUTES)
+    this.writeExclude(ctx)
     // Objects, refs and the index are flushed to disk as git writes them (survives power loss).
     let config = ''
     try {
@@ -842,7 +921,7 @@ export class Checkpoints {
     const cwdFile = join(ctx.shadowDir, 'cwd.txt')
     if (!existsSync(cwdFile)) {
       try {
-        writeFileSync(cwdFile, ctx.root, 'utf8')
+        writeShared(cwdFile, ctx.root)
       } catch {
         // cosmetic only
       }
@@ -866,6 +945,21 @@ export class Checkpoints {
       this.log(`Removed a lock an interrupted snapshot left at ${lock}`)
     } catch (err) {
       if (errCode(err) !== 'ENOENT') this.log(`Could not check the lock at ${lock}`, err)
+    }
+  }
+
+  /** The name of a file in the store for one call only, so that two windows never use the same one. */
+  private scratch(ctx: Ctx, what: string): string {
+    return join(ctx.shadowDir, `${what}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`)
+  }
+
+  /** Removes the files of `scratch` and `writeShared` that a Regatta left which no longer runs. */
+  private sweepScratch(ctx: Ctx): void {
+    for (const dir of [ctx.shadowDir, join(ctx.gitDir, 'info')]) {
+      for (const name of readdirSync(dir)) {
+        const pid = /\.(\d+)(-[0-9a-f]+)?\.tmp(\.lock)?$/.exec(name)?.[1]
+        if (pid !== undefined && !isRunning(Number(pid))) rmSync(join(dir, name), { recursive: true, force: true })
+      }
     }
   }
 
@@ -914,14 +1008,22 @@ export class Checkpoints {
    * `git write-tree` after a big add. It also saves the trees it found in the index, and the index must keep its full
    * flush, so this one works on a copy of it.
    */
-  private async writeManyTrees(ctx: Ctx): Promise<string> {
-    const copy = join(ctx.shadowDir, 'index-trees')
+  private async writeManyTrees(ctx: Ctx): Promise<Tree> {
+    const copy = this.scratch(ctx, 'index-trees')
     try {
       copyFileSync(join(ctx.shadowDir, 'index'), copy, fsConstants.COPYFILE_FICLONE)
-      return await this.gitText(ctx, ['write-tree'], { cfg: PACK_TREE_CFG, env: { GIT_INDEX_FILE: copy } })
+      return await this.writeTree(ctx, copy, PACK_TREE_CFG)
     } finally {
       rmSync(copy, { force: true })
+      rmSync(`${copy}.lock`, { force: true })
     }
+  }
+
+  /** `git write-tree` from this index, with the number of files in it. An index that is gone before or after counts as empty. */
+  private async writeTree(ctx: Ctx, index: string, cfg: string[]): Promise<Tree> {
+    const before = indexEntries(index)
+    const tree = (await this.gitText(ctx, ['write-tree'], { cfg, env: { GIT_INDEX_FILE: index } })).trim()
+    return { tree, files: tree === EMPTY_TREE ? 0 : Math.min(before, indexEntries(index)) }
   }
 
   /** Whether `dir` is a git repository without a commit. git cannot record one and gives up the whole add over it. */
@@ -988,9 +1090,12 @@ export class Checkpoints {
 
   /**
    * What git could not or should not store leaves the index and the snapshot: files over the size limit, files that
-   * cannot be read, repositories without a commit. Returns what was skipped and how many files are new or changed.
+   * cannot be read, repositories without a commit. Returns what was skipped, how many files are new or changed, and how
+   * many the folder holds at the least: those that are new or changed, or those the index knows and git found unchanged.
    */
-  private async skipOversize(ctx: Ctx): Promise<{ skipped: LeftOut[]; excludes: string[]; changed: number }> {
+  private async skipOversize(ctx: Ctx): Promise<{ skipped: LeftOut[]; excludes: string[]; changed: number; atLeast: number }> {
+    const known = indexEntries(join(ctx.shadowDir, 'index'))
+    let there = 0
     const listing = await this.gitText(ctx, ['ls-files', '-z', '-m', '-o', '--exclude-standard'])
     const seen = new Set<string>()
     const mb = Math.max(1, Math.round(this.maxFileBytes / (1024 * 1024)))
@@ -1005,7 +1110,7 @@ export class Checkpoints {
       if (p.endsWith('/')) {
         if (!p.includes('\n') && (await this.isEmptyRepository(ctx, p))) {
           empty.push({ path: p, reason: 'a git repository without a commit', kind: 'repository', state: await this.repositoryState(ctx, p) })
-        }
+        } else there++
         continue
       }
       let st: Stats
@@ -1014,6 +1119,7 @@ export class Checkpoints {
       } catch {
         continue
       }
+      there++
       // A path with a newline cannot be written into an ignore file, so it is snapshotted as usual.
       if (!st.isFile() || p.includes('\n')) continue
       if (st.size > this.maxFileBytes) big.push({ path: p, reason: tooLarge, kind: 'size', state: stateOf(st) })
@@ -1032,30 +1138,34 @@ export class Checkpoints {
     return {
       skipped: [...big, ...unreadable, ...empty],
       excludes: [...files, ...empty.map((s) => s.path)].map(excludePattern),
-      changed: seen.size - files.length - empty.length
+      changed: seen.size - files.length - empty.length,
+      atLeast: Math.max(there - files.length, known - seen.size)
     }
   }
 
-  /** Stores the folder as it is now and returns its tree. Remembers a folder that took too long. */
-  private async writeFolder(ctx: Ctx, stop?: AbortSignal): Promise<{ tree: string; skipped: LeftOut[] }> {
+  /** Stores the folder as it is now and returns its tree. Remembers a folder that took too long. Never returns a tree that lost files. */
+  private async writeFolder(ctx: Ctx, stop?: AbortSignal): Promise<Tree & { skipped: LeftOut[] }> {
     try {
       const done = await this.writeFolderNow(ctx, stop)
       this.tooBig.delete(ctx.shadowDir)
+      this.late.delete(ctx.shadowDir)
       return done
     } catch (err) {
-      if (err instanceof GitTimeoutError) this.tooBig.set(ctx.shadowDir, performance.now() + TOO_BIG_RETRY_MS)
+      // A folder that was recorded in time before is late once because the computer is busy: the next prompt tries again.
+      const busy = err instanceof GitTimeoutError && !this.late.has(ctx.shadowDir) && existsSync(join(ctx.shadowDir, 'index'))
+      if (busy) this.late.add(ctx.shadowDir)
+      if (err instanceof GitTimeoutError && !busy) this.tooBig.set(ctx.shadowDir, performance.now() + TOO_BIG_RETRY_MS)
       else this.tooBig.delete(ctx.shadowDir)
       throw err
     }
   }
 
-  private async writeFolderNow(ctx: Ctx, stop?: AbortSignal): Promise<{ tree: string; skipped: LeftOut[] }> {
+  private async writeFolderNow(ctx: Ctx, stop?: AbortSignal): Promise<Tree & { skipped: LeftOut[] }> {
     await this.ensureInit(ctx)
     await this.clearStaleLock(ctx)
     await this.sweepPacks(ctx)
-    this.writeExclude(ctx, [])
-    const { skipped, excludes, changed } = await this.skipOversize(ctx)
-    this.writeExclude(ctx, excludes)
+    this.sweepScratch(ctx)
+    const { skipped, excludes, changed, atLeast } = await this.skipOversize(ctx)
     for (const name of SKIP_FOLDERS) {
       try {
         if (lstatSync(join(ctx.root, name)).isDirectory()) skipped.push({ path: `${name}/`, reason: 'dependency or build folder, not checkpointed', kind: 'folder' })
@@ -1064,19 +1174,35 @@ export class Checkpoints {
       }
     }
     const many = changed >= PACK_FROM_FILES
-    await this.addAll(ctx, many ? PACK_CFG : [], stop)
-    const tree = many ? await this.writeManyTrees(ctx) : await this.gitText(ctx, ['write-tree'])
-    return { tree: tree.trim(), skipped }
+    const cfg = many ? [...PACK_CFG] : []
+    const rules = excludes.length > 0 ? this.scratch(ctx, 'exclude') : null
+    try {
+      if (rules) {
+        // This takes the place of the user's own ignore file for all projects, so what that says comes along.
+        writeFileSync(rules, `${userIgnores(ctx.env)}\n${excludes.join('\n')}\n`, 'utf8')
+        cfg.push('-c', `core.excludesFile=${rules}`)
+      }
+      await this.addAll(ctx, cfg, stop)
+    } finally {
+      if (rules) rmSync(rules, { force: true })
+    }
+    const done = many ? await this.writeManyTrees(ctx) : await this.writeTree(ctx, join(ctx.shadowDir, 'index'), [])
+    // Rolling back to a snapshot that lost its files would delete them from the project. A file or two can go while
+    // this runs, so only a tree that holds less than half of what is there counts as damaged.
+    if (done.files * 2 < atLeast) {
+      throw new Error(`the snapshot holds only ${done.files} of at least ${atLeast} files. Is another Regatta open in this folder?`)
+    }
+    return { ...done, skipped }
   }
 
   /** Records the folder as it is now: a parentless commit kept alive by `ref`. */
-  private async snapshot(ctx: Ctx, label: string, ref: string): Promise<{ sha: string; skipped: LeftOut[] }> {
-    const { tree, skipped } = await this.writeFolder(ctx)
+  private async snapshot(ctx: Ctx, label: string, ref: string): Promise<{ sha: string; files: number; skipped: LeftOut[] }> {
+    const { tree, files, skipped } = await this.writeFolder(ctx)
     const sha = (await this.gitText(ctx, ['commit-tree', tree, '-m', label])).trim()
     if (!HEX.test(sha)) throw new Error('git did not return a commit id')
     await this.git(ctx, ['update-ref', ref, sha])
     rmSync(join(ctx.shadowDir, UNUSED_MARK), { force: true })
-    return { sha, skipped }
+    return { sha, files, skipped }
   }
 
   private readGarbage(shadowDir: string): number {
@@ -1093,7 +1219,8 @@ export class Checkpoints {
     let total = this.readGarbage(ctx.shadowDir) + count
     if (total >= this.gcAfterDrops) {
       try {
-        await this.git(ctx, ['gc', '--prune=now', '-q'])
+        // What another window has just written is not in use by any ref yet, so nothing from the last hour goes.
+        await this.git(ctx, ['gc', '--prune=1.hour.ago', '-q'])
         total = 0
       } catch (err) {
         this.log('Checkpoint cleanup (git gc) failed', err)
@@ -1269,7 +1396,7 @@ export class Checkpoints {
     const stepsToSave = [...this.allSteps.values()].filter((s) => s.shadowDir === shadowDir)
     stepsToSave.sort((a, b) => b.endedAt - a.endedAt)
     const stepsFile = join(shadowDir, 'steps.json')
-    const tmp = `${stepsFile}.tmp`
+    const tmp = `${stepsFile}.${process.pid}.tmp`
     try {
       mkdirSync(shadowDir, { recursive: true })
       const fd = openSync(tmp, 'w')
@@ -1282,8 +1409,10 @@ export class Checkpoints {
       // Keep the last good file as a backup, but never replace a good backup with a damaged file.
       if (existsSync(stepsFile) && !(this.readHistory(stepsFile) instanceof Error)) {
         try {
-          copyFileSync(stepsFile, `${stepsFile}.bak`)
-          fsyncFile(`${stepsFile}.bak`)
+          const backup = `${stepsFile}.bak.${process.pid}.tmp`
+          copyFileSync(stepsFile, backup)
+          fsyncFile(backup)
+          renameSync(backup, `${stepsFile}.bak`)
         } catch (err) {
           this.log(`Could not back up ${stepsFile}`, err)
         }
@@ -1581,7 +1710,7 @@ export class Checkpoints {
           // Names only, nothing is read: what is here now but not in the snapshot (ignored), so rollback
           // never deletes it as if the step had made it. A wholly ignored folder is listed once as `dir/`.
           const listing = await this.gitText(ctx, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'])
-          reg.unrecorded = new Set(listing.split('\0').filter(Boolean))
+          reg.unrecorded = new Set([...listing.split('\0').filter(Boolean), ...snap.skipped.map((s) => s.path)])
           reg.startedAt = Date.now()
         })
         this.openSteps.set(sessionId, reg)
@@ -1787,19 +1916,20 @@ export class Checkpoints {
 
   // ---- roll back and redo ----
 
-  async rollback(stepId: string): Promise<RollbackResult> {
-    return this.restoreOp(stepId, 'rollback')
+  /** `deleteAll`: the user was told that this deletes nearly every file of the folder, and wants it. */
+  async rollback(stepId: string, deleteAll = false): Promise<RollbackResult> {
+    return this.restoreOp(stepId, 'rollback', deleteAll)
   }
 
   async redo(stepId: string): Promise<RollbackResult> {
     return this.restoreOp(stepId, 'redo')
   }
 
-  private restoreOp(stepId: string, dir: 'rollback' | 'redo'): Promise<RollbackResult> {
+  private restoreOp(stepId: string, dir: 'rollback' | 'redo', deleteAll = false): Promise<RollbackResult> {
     this.ensureLoaded()
     const step = this.allSteps.get(stepId)
     if (!step) return Promise.reject(new Error(`Checkpoint step ${stepId} not found`))
-    return this.queueFor(step.shadowDir).enqueue(() => this.restore(step, dir))
+    return this.queueFor(step.shadowDir).enqueue(() => this.restore(step, dir, deleteAll))
   }
 
   private anyActive(root: string): boolean {
@@ -2069,7 +2199,7 @@ export class Checkpoints {
   /** Writes the intent of a roll back or redo to disk before anything is touched. Throws on failure. */
   private writeJournal(shadowDir: string, journal: Journal): void {
     const file = this.journalPath(shadowDir)
-    const tmp = `${file}.tmp`
+    const tmp = `${file}.${process.pid}.tmp`
     const fd = openSync(tmp, 'w')
     try {
       writeSync(fd, JSON.stringify(journal))
@@ -2164,7 +2294,7 @@ export class Checkpoints {
     this.clearJournal(shadowDir)
   }
 
-  private async restore(step: StoredStep, dir: 'rollback' | 'redo'): Promise<RollbackResult> {
+  private async restore(step: StoredStep, dir: 'rollback' | 'redo', deleteAll: boolean): Promise<RollbackResult> {
     const verb = dir === 'rollback' ? 'rewound' : 'restored'
     const refuse = (reason: string): RollbackResult => ({
       stepId: step.id,
@@ -2251,10 +2381,10 @@ export class Checkpoints {
       else note(f, 'kept', 'not rolled back')
     }
 
-    // Leftovers of an interrupted roll back live here; restores are serialized per folder, so none is running.
+    // Older versions kept the files of a roll back here; now each has its own folder and `sweepScratch` removes leftovers.
     rmSync(join(step.shadowDir, 'tmp'), { recursive: true, force: true })
     const opId = randomBytes(6).toString('hex')
-    const tmpDir = join(step.shadowDir, 'tmp', opId)
+    const tmpDir = this.scratch(ctx, 'roll-back')
     let eligible: PlanItem[] = []
     // Files kept only because a program has them open: the step stays retryable for them.
     const busy = new Set<string>()
@@ -2368,12 +2498,19 @@ export class Checkpoints {
       // ---- a pinned safety copy of everything about to be overwritten, and a durable record of the intent ----
       if (eligible.length > 0) {
         let pre: string
+        let files: number
         try {
-          pre = (await this.snapshot(ctx, dir === 'rollback' ? 'before roll back' : 'before redo', refOf(step.id, `${dir === 'rollback' ? 'pre' : 'pre-redo'}-${opId}`))).sha
+          ;({ sha: pre, files } = await this.snapshot(ctx, dir === 'rollback' ? 'before roll back' : 'before redo', refOf(step.id, `${dir === 'rollback' ? 'pre' : 'pre-redo'}-${opId}`)))
         } catch (err) {
           return refuse(`Nothing was changed: Regatta could not save a safety copy first (${errText(err)}).`)
         }
         if (this.anyActive(root)) return refuse(ACTIVE_REASON)
+        const deletes = eligible.filter((i) => i.to.kind === 'absent' && i.cur.kind !== 'absent').length
+        const creates = eligible.filter((i) => i.to.kind !== 'absent' && i.cur.kind === 'absent').length
+        // Right for an agent that began in an empty folder, but the worst that can happen if the record were wrong.
+        if (dir === 'rollback' && !deleteAll && deletes > 0 && (files - deletes + creates) * 10 < files) {
+          return { ...refuse(`This would delete ${deletes} of the ${files} files in this folder: when the step began, they were not there.`), deletes }
+        }
         try {
           this.writeJournal(step.shadowDir, {
             v: 2,
