@@ -7,7 +7,7 @@ import type { ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import type { LeftoverWorktree, StorageReport } from '../shared/types'
 import { provideModules, setGitOpsHooksSandbox } from './heats/git-ops'
 import { emptyStorageTrash, licenseNotices, removeWorktrees, scanStorage, type StorageDeps } from './storage'
@@ -468,6 +468,21 @@ describe('leftovers that are moved to trash vs kept', () => {
     // Its branch is not Storage's to delete.
     expect(branchExists(repo, 'regatta/one')).toBe(true)
   }, 60000)
+
+  it.runIf(process.platform === 'darwin')('keeps a worktree, and says why, when it cannot see which programs run', async () => {
+    const worktreesDir = temp('regatta-storage-unknown-')
+    const path = addWorktree(makeRepo(), worktreesDir, 'proj', 'one')
+    const bin = temp('regatta-storage-bin-')
+    writeFileSync(join(bin, 'lsof'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`)
+    try {
+      const report = await removeWorktrees(deps({ worktreesDir }), [path])
+      expect(rowOf(report, 'one')).toMatchObject({ removable: false, reason: 'Kept, because Regatta could not check for running programs.' })
+      expect(existsSync(path)).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
 
   it('keeps a worktree while a program runs inside it, in a move to trash and when emptying trash, until the program stops', async () => {
     const repo = makeRepo()
