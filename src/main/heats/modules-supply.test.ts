@@ -26,8 +26,8 @@ beforeEach(() => {
     join(bin, 'cp'),
     `#!/bin/sh
 n=1; while ! mkdir '${bin}/call'$n 2>/dev/null; do n=$((n+1)); done
-echo "start $n" >> '${log}'
 trap 'echo "stop $n" >> "${log}"; exit 143' TERM
+echo "start $n" >> '${log}'
 while [ -e '${gate}/'$n ]; do sleep 0.05; done
 while [ "$1" = -c ] || [ "$1" = -R ] || [ "$1" = -P ] || [ "$1" = --reflink=always ]; do shift; done
 /bin/cp -R -P "$@"; r=$?
@@ -209,7 +209,7 @@ describe('a heat with dependencies', () => {
     writeFileSync(join(gate, 'rm'), '')
     await harness.engine.quit()
     // The app may end now: the removals of both have begun, but it does not wait for them.
-    expect(calls('stop')).toBe(1)
+    await waitFor('the copy to stop', () => calls('stop') === 1)
     await waitFor('both removals', () => calls('remove') >= before + 2, 1500)
     expect(existsSync(join(harness.worktrees, '.regatta-tmp'))).toBe(true)
     rmSync(join(gate, 'rm'))
