@@ -340,7 +340,7 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     manager.write(id, 'three\r')
     gate.resolve()
     await vi.waitUntil(() => pty.write.mock.calls.at(-1)?.[0] === 'three\r')
-    expect(steps.relabel.mock.calls.map((call) => call[1])).toEqual(['one', 'two', 'three'])
+    expect(steps.relabel.mock.calls.map((call) => call[1])).toEqual(['one', 'three'])
     expect(steps.start).toHaveBeenCalledTimes(2)
   })
 
@@ -359,6 +359,37 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     own.resolve()
     await flush()
     expect(written()).toEqual(['two', '\r'])
+    // The step that ended without the prompt never had its name.
+    expect(steps.relabel).not.toHaveBeenCalled()
+  })
+
+  it('gives the step the name of the prompt it waited for, not of one typed behind it', async () => {
+    const { manager, steps, id, pty, gate, written } = await typed()
+    manager.write(id, '\r')
+    manager.write(id, 'three\r')
+    expect(manager.lastPrompt(id)).toBe('one')
+    pty.data('\r\n> ')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
+    const own = deferred()
+    steps.start.mockImplementation(() => own.promise)
+    gate.resolve()
+    await flush()
+    expect(steps.start.mock.calls.slice(2).map((call) => call[3])).toEqual(['two'])
+    own.resolve()
+    await flush()
+    expect(written()).toEqual(['two', '\r', 'three\r'])
+    expect(manager.lastPrompt(id)).toBe('three')
+  })
+
+  it('names the step after the prompt before when the agent goes on by itself while the Enter waits', async () => {
+    const { manager, steps, id, pty, gate } = await typed()
+    manager.write(id, '\r')
+    await new Promise((r) => setTimeout(r, 1100))
+    pty.data('Reading files')
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one']])
+    gate.resolve()
+    await flush()
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one'], [id, 'two']])
   })
 
   it('is dropped by a Ctrl-C that comes in one piece with it', async () => {
@@ -684,6 +715,49 @@ describe('findings 13 and 14: queued input is cancelled by removal and by Ctrl-C
     expect(written).toEqual(['oops', '\x03'])
     // The unused checkpoint is closed.
     expect(steps.end).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('a step that was opened for a prompt the agent never got', () => {
+  type Manager = InstanceType<typeof SessionManager>
+  it.each<[string, (manager: Manager, id: string, cancel: () => void) => void]>([
+    ['Ctrl-C', (manager, id) => manager.write(id, '\x03')],
+    ['a cancelled hand-over', (_, __, cancel) => cancel()],
+    ['the pane being removed', (manager, id) => manager.remove(id)],
+    ['the end of the program', () => ptys[0]!.exit()]
+  ])('does not keep the name of that prompt after %s', async (_, stop) => {
+    const gate = deferred()
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    let cancelled = false
+    manager.write(id, 'two\r', false, { cancelled: () => cancelled })
+    await flush()
+    expect(steps.start.mock.calls.map((call) => call[3])).toEqual(['two'])
+    stop(manager, id, () => { cancelled = true })
+    gate.resolve()
+    await flush()
+    manager.remove(id)
+    await flush()
+    expect(ptys[0]!.write).not.toHaveBeenCalledWith('two\r')
+    expect(steps.relabel.mock.calls).toEqual([[id, 'Between two prompts']])
+    expect(steps.relabel.mock.invocationCallOrder[0]).toBeLessThan(steps.end.mock.invocationCallOrder[0]!)
+  })
+
+  it('keeps the name when the prompt was delivered, and has that of the next one when it was not', async () => {
+    const gate = deferred()
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    let cancelled = false
+    manager.write(id, 'two\r', false, { cancelled: () => cancelled })
+    manager.write(id, 'three\r')
+    await flush()
+    cancelled = true
+    gate.resolve()
+    await flush()
+    expect(steps.relabel.mock.calls).toEqual([[id, 'three']])
+    manager.remove(id)
+    expect(steps.relabel).toHaveBeenCalledTimes(1)
+    expect(steps.start).toHaveBeenCalledTimes(1)
   })
 })
 

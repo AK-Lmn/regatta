@@ -56,7 +56,7 @@ interface Session {
   pending: string
   flushTimer: NodeJS.Timeout | null
   screenTimer: NodeJS.Timeout | null
-  /** What the user is typing on the current line, and the last line they submitted. */
+  /** What the user is typing on the current line, and the last line they submitted that reached the agent. */
   typed: string
   heldKey: HeldKey
   lastPrompt: string
@@ -64,6 +64,8 @@ interface Session {
   stepOpen: boolean
   /** The step opened before its prompt was sent, so it does not have its name yet. */
   stepUnnamed: boolean
+  /** The waiting prompt that the open step was opened for and named after, until it is delivered. */
+  stepFor: QueuedInput | null
   /** The agent was let run before the snapshot of this step was there, so no other Enter waits for it either. */
   stepLate: boolean
   /** What the tracker takes it for. The window sees `info.status`, which does not call the echo of keys work. */
@@ -227,6 +229,7 @@ export class SessionManager {
       lastPrompt: '',
       stepOpen: false,
       stepUnnamed: false,
+      stepFor: null,
       stepLate: false,
       state: 'starting',
       onlyAnswersKeys: false,
@@ -413,12 +416,18 @@ export class SessionManager {
     if (before !== 'working' && status.state === 'working') {
       const opens = !session.stepOpen
       void this.beginStep(session, session.onlyAnswersKeys ? BETWEEN : undefined)
-      if (opens) session.stepUnnamed = session.onlyAnswersKeys || session.typed.trim() !== ''
+      if (opens) session.stepUnnamed = session.onlyAnswersKeys || this.hasUnsentPrompt(session)
     } else if (status.state === 'working' && answered && !session.onlyAnswersKeys && session.stepUnnamed) {
       // The agent went on by itself, so this is still about the prompt before.
       this.deps.steps.relabel?.(info.id, this.stepName(session))
-      session.stepUnnamed = session.typed.trim() !== ''
+      session.stepFor = null
+      session.stepUnnamed = this.hasUnsentPrompt(session)
     } else if (status.state !== 'working' && (before === 'working' || status.state === 'done' || status.state === 'failed')) void this.endStep(session)
+  }
+
+  /** A prompt that is not with the agent yet: half written, or sent and still waiting for its snapshot. */
+  private hasUnsentPrompt(session: Session): boolean {
+    return session.typed.trim() !== '' || session.inputQueue.some((job) => job.submitted !== '')
   }
 
   private stepName(session: Session): string {
@@ -438,6 +447,7 @@ export class SessionManager {
     if (session.stepOpen) return session.opening ?? Promise.resolve()
     session.stepOpen = true
     session.stepLate = session.stepUnnamed = false
+    session.stepFor = null
     const name = label || this.stepName(session)
     const opening = Promise.resolve()
       .then(() => steps.start(info.id, info.agent, info.cwd, name))
@@ -450,7 +460,7 @@ export class SessionManager {
   }
 
   /** Waits for the opening checkpoint, but not forever: past the ceiling the step is recorded as unprotected. */
-  private async startWithCeiling(session: Session, ceilingMs: number): Promise<void> {
+  private async startWithCeiling(session: Session, ceilingMs: number, job?: QueuedInput): Promise<void> {
     let timer: NodeJS.Timeout | undefined
     let timedOut = false
     const behind = session.late !== null
@@ -461,8 +471,11 @@ export class SessionManager {
         resolve()
       }, ceilingMs)
     })
+    const opens = !session.stepOpen
+    const begun = this.beginStep(session, job?.submitted.slice(0, STEP_LABEL))
+    if (opens && job?.submitted) session.stepFor = job
     try {
-      await Promise.race([this.beginStep(session), ceiling])
+      await Promise.race([begun, ceiling])
     } finally {
       if (timer) clearTimeout(timer)
     }
@@ -487,6 +500,9 @@ export class SessionManager {
     session.stepOpen = false
     const steps = this.deps.steps
     if (!steps) return Promise.resolve()
+    // The prompt it was opened for never reached the agent: cancelled, or over before the snapshot was there.
+    if (session.stepFor) steps.relabel?.(session.info.id, BETWEEN)
+    session.stepFor = null
     return Promise.resolve()
       .then(() => steps.end(session.info.id))
       .catch(() => undefined)
@@ -515,7 +531,20 @@ export class SessionManager {
   }
 
   private deliver(s: Session, job: QueuedInput): void {
-    if (!s.pty || job.control?.cancelled?.()) return
+    if (!s.pty) return
+    if (job.control?.cancelled?.()) {
+      if (s.stepFor === job) s.stepUnnamed = true
+      return
+    }
+    // Only now is the prompt part of the open step. While it waited, that step could still end without it.
+    if (job.submitted) {
+      s.lastPrompt = job.submitted
+      if (s.stepOpen && s.stepUnnamed) {
+        s.stepUnnamed = false
+        this.deps.steps?.relabel?.(s.info.id, this.stepName(s))
+      }
+      s.stepFor = null
+    }
     s.pty.write(job.data)
     this.applyStatus(s, s.tracker.onInput(job.data))
     job.control?.delivered?.()
@@ -537,13 +566,13 @@ export class SessionManager {
     s.draining = true
     try {
       while (s.inputQueue.length > 0) {
-        const job = s.inputQueue.shift()!
+        const job = s.inputQueue[0]!
         const alive = (): boolean => this.sessions.get(s.info.id) === s && s.pty !== null
         if (!alive()) break
         const epoch = s.epoch
         // Again when the step it waited for is over by now, because the agent was back at its prompt.
         while (job.submit && alive() && s.epoch === epoch && this.mustWait(s)) {
-          await this.startWithCeiling(s, this.deps.stepCeilingMs ?? STEP_START_CEILING_MS)
+          await this.startWithCeiling(s, this.deps.stepCeilingMs ?? STEP_START_CEILING_MS, job)
         }
         if (!alive()) break
         if (s.epoch !== epoch) {
@@ -551,6 +580,7 @@ export class SessionManager {
           if (s.state !== 'working') void this.endStep(s)
           continue
         }
+        s.inputQueue.shift()
         this.deliver(s, job)
       }
     } finally {
@@ -579,7 +609,7 @@ export class SessionManager {
     // Keys and paste marks are left out of the label only. The terminal gets the data as it is.
     for (const ch of typedText(s.heldKey, data.slice(interruptAt + 1), Date.now())) {
       if (ch === '\r' || ch === '\n') {
-        if (s.typed.trim()) s.lastPrompt = submitted = s.typed.trim().slice(0, MAX_PROMPT)
+        if (s.typed.trim()) submitted = s.typed.trim().slice(0, MAX_PROMPT)
         s.typed = ''
       } else if (ch === '\x7f' || ch === '\b') s.typed = s.typed.slice(0, -1)
       else if (ch >= ' ') {
@@ -589,10 +619,6 @@ export class SessionManager {
       if (s.typed === '') s.drafted = false
     }
     const job: QueuedInput = { data, fromUser, submit: /[\r\n]/.test(data), submitted, control }
-    if (submitted && s.stepOpen && s.stepUnnamed) {
-      s.stepUnnamed = false
-      this.deps.steps?.relabel?.(id, this.stepName(s))
-    }
     // Pressing Enter on an idle agent starts its work. The opening checkpoint must exist before the
     // agent can touch a file, so the Enter (and anything typed after it) waits for the snapshot.
     const waits = job.submit && this.mustWait(s)
