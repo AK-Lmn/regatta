@@ -37,6 +37,8 @@ export class StatusTracker {
   private touchedAt = -Infinity
   /** It is "working", but all it did since then was to answer keys. */
   private echo = false
+  /** The screen ended with a prompt and nothing behind it. */
+  private bare = false
   /** Text of the question currently shown, and of the last question the user answered. */
   private liveQuestion: string | null = null
   private answeredQuestion: string | null = null
@@ -70,6 +72,11 @@ export class StatusTracker {
   /** What the pane says. "Quiet" while it only answers keys: nobody has given it a new prompt, and it may be at work. */
   shown(): SessionStatus {
     return this.echo ? { ...this.status, state: 'quiet', reason: 'answers what you type' } : this.status
+  }
+
+  /** The screen, as last read, ends with a prompt and nothing behind it. */
+  atBarePrompt(): boolean {
+    return this.bare
   }
 
   /** Raw output arrived. Only counts as activity. */
@@ -113,6 +120,7 @@ export class StatusTracker {
     const recent = filled.slice(-8)
     const bottom = recent.map((r) => r.text).join('\n')
     const lastLine = filled[filled.length - 1]?.text ?? ''
+    this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
 
     // The lowest question on screen is live if the cursor sits on it, or if nobody answered it
     // and the agent has not started working again below it.
