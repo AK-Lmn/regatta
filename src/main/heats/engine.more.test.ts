@@ -311,9 +311,13 @@ describe('cleanup that can run twice', () => {
     await harness.engine.discard(id)
     expect(existsSync(lane.worktree!)).toBe(false)
     await emptyTrash(harness.worktrees)
-    expect(branches(harness.repo)).toEqual([])
+    // The winner's commit is on no other branch or tag, so Empty trash kept its branch; the other
+    // lane never committed, and its branch went with the base commit main holds.
+    expect(branches(harness.repo)).toEqual([lane.branch])
 
-    // The user makes a new worktree on a new branch with the very same names.
+    // The user deletes the kept branch (the note says where its commits are kept) and makes a new
+    // worktree on a new branch with the very same names.
+    sh(['branch', '-D', lane.branch!], harness.repo)
     sh(['worktree', 'add', '-b', lane.branch!, lane.worktree!, 'main'], harness.repo)
     writeFileSync(join(lane.worktree!, 'MINE.txt'), 'mine\n')
     const theirs = sh(['rev-parse', lane.branch!], harness.repo).trim()
@@ -644,21 +648,24 @@ describe('what a heat keeps instead of removing (round 3)', () => {
     const other = laneOf(heat(harness, id), 'codex')
     expect(pid).toBeGreaterThan(0)
 
+    // The merge itself goes through, but retiring the lane's worktree does not: the descendant still
+    // runs inside it, so the worktree stays where it is and the summary says so.
     const result = await harness.engine.merge(id, lane.id)
-    expect(result.summary).toContain('Removed 2 worktrees and 0 branches.')
-    expect(existsSync(lane.worktree!)).toBe(false)
+    expect(result.merged).toBe(true)
+    expect(result.summary).toContain('Removed 1 worktree and 0 branches.')
+    expect(result.summary).toContain('is in use by')
+    expect(existsSync(lane.worktree!)).toBe(true)
     expect(existsSync(other.worktree!)).toBe(false)
     expect(readFileSync(join(harness.repo, 'DONE.txt'), 'utf8')).toBe('done\n')
     expect(alive(pid)).toBe(true)
+    expect(branches(harness.repo).sort()).toEqual([lane.branch!, other.branch!].sort())
 
-    // Empty trash skips the trashed worktree that still has a running program inside it.
-    const firstEmpty = await emptyTrash(harness.worktrees)
-    expect(firstEmpty.outcomes.filter((o) => o.status === 'skipped').map((o) => o.reason).join(' ')).toContain('in use by')
-    expect(branches(harness.repo)).toEqual([lane.branch])
-
-    // Once the program is gone, emptying the trash finishes the job, branch included.
+    // Once the program is gone, a discard retires the worktree, and emptying the trash finishes the
+    // job, branches included: the winner's commit is on main now, and the other lane never committed.
     killSleepers()
     await new Promise((resolve) => setTimeout(resolve, 300))
+    await harness.engine.discard(id)
+    expect(existsSync(lane.worktree!)).toBe(false)
     await emptyTrash(harness.worktrees)
     expect(branches(harness.repo)).toEqual([])
   }, 60000)

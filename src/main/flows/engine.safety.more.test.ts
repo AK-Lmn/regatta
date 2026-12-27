@@ -43,29 +43,34 @@ describe('what a run keeps instead of removing', () => {
     }
   }, LONG)
 
-  it('moves a worktree with a program running inside it to the trash, and emptyTrash skips it while it is in use', async () => {
+  it('keeps a worktree a program is using when discarding, says so, and retires it once the program is gone', async () => {
     const h = writerHarness()
     const run = await endedRun(h)
     mkdirSync(join(run.worktree!, 'deep'))
     leaveSleeper(join(run.worktree!, 'deep'))
     await new Promise((resolve) => setTimeout(resolve, 200))
 
+    // The program inside keeps the worktree where it is: the discard says so and leaves the run's own.
     await h.engine.discard(run.id)
-    expect(existsSync(run.worktree!)).toBe(false)
+    expect(existsSync(run.worktree!)).toBe(true)
     expect(regattaBranches(h.repo)).toEqual([run.branch])
-    expect(runOf(h, run.id).worktree).toBeNull()
-    expect(runOf(h, run.id).branch).toBeNull()
+    expect(runOf(h, run.id).worktree).toBe(run.worktree)
+    expect(notesOf(h, run.id).join(' ')).toContain('is in use by')
+    expect(await listTrash(h.worktrees)).toHaveLength(0)
 
-    const first = await emptyTrash(h.worktrees)
-    expect(first.outcomes.filter((o) => o.status === 'skipped')).toHaveLength(1)
-    expect(first.outcomes[0]?.reason).toContain('in use')
-    expect(regattaBranches(h.repo)).toEqual([run.branch])
-
+    // Once the program is gone, the next discard moves the worktree into the trash.
     killSleepers()
     await new Promise((resolve) => setTimeout(resolve, 300))
-    const second = await emptyTrash(h.worktrees)
-    expect(second.outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(regattaBranches(h.repo)).toEqual([])
+    await h.engine.discard(run.id)
+    expect(existsSync(run.worktree!)).toBe(false)
+    expect(runOf(h, run.id).worktree).toBeNull()
+
+    // Emptying the trash deletes the folder. The branch stays: the run was discarded, not merged, so
+    // its recorded commit is on no other branch or tag.
+    const emptied = await emptyTrash(h.worktrees)
+    expect(emptied.outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
+    expect(emptied.outcomes[0]?.branchDeleted).toBe(false)
+    expect(regattaBranches(h.repo)).toEqual([run.branch])
   }, LONG)
 
   it('keeps the worktree and branch in place, and says why, when moving to the trash fails', async () => {

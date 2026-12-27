@@ -274,64 +274,51 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
     expect(lstatSync(join(trashed, 'vendor', 'nested')).ino).toBe(inodesBefore.nestedRepo)
   })
 
-  it('keeps open append descriptors and running child processes attached to the trashed folder', async () => {
-    const { path, record } = await makeLane('live-fd-lane')
+  it('keeps a lane a program is using when moving it to trash, says so, and moves it once the program is gone', async () => {
+    const { worktreesDir, path, record } = await makeLane('live-fd-lane')
     const logPath = join(path, 'append.log')
     writeFileSync(logPath, 'before-move\n')
     const fd = openSync(logPath, 'a')
 
     const readyFile = join(path, 'child-ready')
-    const childScript = [
-      'const fs = require("node:fs");',
-      'fs.writeFileSync("child-ready", "ready");',
-      'const timer = setInterval(() => {',
-      '  if (fs.existsSync("child-go")) {',
-      '    fs.writeFileSync("created-after-trash.txt", "from-child\\n");',
-      '    clearInterval(timer);',
-      '    process.exit(0);',
-      '  }',
-      '}, 20);'
-    ].join(' ')
-
-    const child = spawn(process.execPath, ['-e', childScript], { cwd: path, stdio: 'ignore' })
+    const child = spawn(
+      process.execPath,
+      ['-e', 'require("node:fs").writeFileSync("child-ready", "ready"); setInterval(() => {}, 1000)'],
+      { cwd: path, stdio: 'ignore' }
+    )
     children.push(child)
 
     while (!existsSync(readyFile)) {
       await new Promise((r) => setTimeout(r, 15))
     }
 
-    let res: Awaited<ReturnType<typeof trashOwnedWorktree>>
     try {
-      res = await trashOwnedWorktree(record)
-      expect(res.status).toBe('trashed')
-      const trashed = res.trashPath!
-
-      writeSync(fd, 'after-move\n')
+      // A child with its current folder inside and a file open inside: the lane stays where it is.
+      const kept = await trashOwnedWorktree(record)
+      expect(kept.status).toBe('kept')
+      expect(kept.reason).toContain('is in use by')
+      expect(kept.reason).toContain(String(child.pid))
+      expect(existsSync(path)).toBe(true)
+      expect(await listTrash(worktreesDir)).toHaveLength(0)
+      // Nothing moved: the open descriptor still writes to the same file at the original path.
+      writeSync(fd, 'while-kept\n')
       fsyncSync(fd)
-
-      const trashedLog = join(trashed, 'append.log')
-      expect(readFileSync(trashedLog, 'utf8')).toBe('before-move\nafter-move\n')
-      expect(lstatSync(trashedLog).nlink).toBe(1)
-
-      // Signal the child inside the moved folder and wait for it to write relative to its cwd.
-      writeFileSync(join(trashed, 'child-go'), 'go')
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('child did not exit in time')), 5000)
-        child.once('exit', (code) => {
-          clearTimeout(timeout)
-          expect(code).toBe(0)
-          resolve()
-        })
-      })
-
-      expect(readFileSync(join(trashed, 'created-after-trash.txt'), 'utf8')).toBe('from-child\n')
+      expect(readFileSync(logPath, 'utf8')).toBe('before-move\nwhile-kept\n')
     } finally {
+      closeSync(fd)
+      const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
       try {
-        closeSync(fd)
+        process.kill(child.pid!, 'SIGKILL')
       } catch {
-        // Already closed.
+        // Already gone.
       }
+      await exited
     }
+
+    // Once nothing uses it, the same call moves it, and the file is whole in the trash.
+    const moved = await trashOwnedWorktree(record)
+    expect(moved.status).toBe('trashed')
+    expect(readFileSync(join(moved.trashPath!, 'append.log'), 'utf8')).toBe('before-move\nwhile-kept\n')
   })
 
   it('repairs git pointers so git worktree list shows trashPath and locked, branch -D refuses, and git status works inside trashPath', async () => {
@@ -1027,6 +1014,52 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
     expect(outcomes[0]!.reason).toContain('no longer points to the recorded commit')
   })
 
+  it('keeps the branch at its recorded commit when no other branch or tag holds that commit', async () => {
+    const { repo, worktreesDir, path, branch, record } = await makeLane('recorded-private')
+    // The agent's own commit in the lane, recorded as the tip Regatta knows: no other ref holds it.
+    writeFileSync(join(path, 'work.txt'), 'lane work\n')
+    sh(['add', 'work.txt'], path)
+    sh([...IDENTITY, 'commit', '-q', '-m', 'lane work'], path)
+    const tip = sh(['rev-parse', 'HEAD'], path).trim()
+    expect(sh(['branch', '--contains', tip, '--list', 'main'], repo).trim()).toBe('')
+    record.expectedBranchTip = tip
+    const moved = await trashOwnedWorktree(record)
+    expect(moved.status).toBe('trashed')
+
+    const { outcomes } = await emptyTrash(worktreesDir)
+    expect(outcomes).toHaveLength(1)
+    expect(outcomes[0]!.status).toBe('deleted')
+    expect(outcomes[0]!.branchDeleted).toBe(false)
+    expect(outcomes[0]!.reason).toContain('no other branch or tag contains its latest commit')
+    // The folder and its git folder are gone; the branch stays at the recorded commit, and the keep
+    // ref holds the work, so nothing is lost either way.
+    expect(sh(['rev-parse', `refs/heads/${branch}`], repo).trim()).toBe(tip)
+    expect(sh(['rev-list', moved.keepRef!], repo)).toContain(tip)
+  })
+
+  it.each(['branch', 'tag', 'remote-tracking branch'] as const)(
+    'deletes the branch at its recorded commit when a %s holds that commit',
+    async (holder) => {
+      const { repo, worktreesDir, path, branch, record } = await makeLane(`recorded-held-${holder.replace(/ /g, '-')}`)
+      writeFileSync(join(path, 'work.txt'), 'lane work\n')
+      sh(['add', 'work.txt'], path)
+      sh([...IDENTITY, 'commit', '-q', '-m', 'lane work'], path)
+      const tip = sh(['rev-parse', 'HEAD'], path).trim()
+      record.expectedBranchTip = tip
+      const moved = await trashOwnedWorktree(record)
+      expect(moved.status).toBe('trashed')
+      if (holder === 'branch') sh(['branch', 'keeper', tip], repo)
+      else if (holder === 'tag') sh(['tag', 'keeper', tip], repo)
+      else sh(['update-ref', 'refs/remotes/origin/keeper', tip], repo)
+
+      const { outcomes } = await emptyTrash(worktreesDir)
+      expect(outcomes).toHaveLength(1)
+      expect(outcomes[0]!.status).toBe('deleted')
+      expect(outcomes[0]!.branchDeleted).toBe(true)
+      expect(sh(['branch', '--list', branch], repo).trim()).toBe('')
+    }
+  )
+
   it('keeps a personal branch named in an intact trash record even at the recorded tip', async () => {
     const repo = makeRepo()
     const worktreesDir = temp('regatta-trash-personal-')
@@ -1537,8 +1570,9 @@ describe('trash: the git folder, re-attached worktrees, the last check, keep ref
   }
 
   it('makes the worktree HEAD the first parent of the keep ref after a detach and a commit in the trash', async () => {
-    const { repo, worktreesDir, path, record } = await makeLane('first-parent-lane')
-    record.expectedBranchTip = commitIn(path, 'work.txt', 'lane work\n')
+    const { repo, worktreesDir, path, branch, record } = await makeLane('first-parent-lane')
+    const recorded = commitIn(path, 'work.txt', 'lane work\n')
+    record.expectedBranchTip = recorded
     const res = await trashOwnedWorktree(record)
     expect(res.status).toBe('trashed')
     sh(['switch', '-q', '--detach'], res.trashPath!)
@@ -1546,7 +1580,11 @@ describe('trash: the git folder, re-attached worktrees, the last check, keep ref
     const { outcomes } = await emptyTrash(worktreesDir, withRepoLock)
     expect(outcomes).toHaveLength(1)
     expect(outcomes[0]!.status).toBe('deleted')
-    expect(outcomes[0]!.branchDeleted).toBe(true)
+    // The recorded commit is on no other branch or tag, so the branch stays; the keep ref still
+    // leads with the worktree's HEAD, the commit made in the trash.
+    expect(outcomes[0]!.branchDeleted).toBe(false)
+    expect(outcomes[0]!.reason).toContain('no other branch or tag contains its latest commit')
+    expect(sh(['rev-parse', `refs/heads/${branch}`], repo).trim()).toBe(recorded)
     expect(outcomes[0]!.keepRef).toBe(res.keepRef)
     expect(sh(['rev-parse', `${res.keepRef!}^1`], repo).trim()).toBe(late)
   })

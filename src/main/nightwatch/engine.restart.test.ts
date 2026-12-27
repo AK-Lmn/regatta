@@ -437,16 +437,27 @@ describe('merging and discarding after a restart', () => {
     }
   }, 120000)
 
-  it('moves a worktree a program is using to the trash, and emptyTrash skips it while it is in use', async () => {
+  it('keeps a worktree a program is using when discarding, says so, and retires it once the program is gone', async () => {
     const { harness, run } = await readyRun()
     const pid = leaveSleeper(run.worktree!)
     await new Promise((resolve) => setTimeout(resolve, 300))
     await restart(harness).discard(run.id)
+    // The program inside keeps the worktree where it is; the run's note says so.
+    expect(existsSync(run.worktree!)).toBe(true)
+    expect(runOf(restart(harness)).note).toContain('is in use by')
+    expect(runOf(restart(harness)).note).toContain(String(pid))
+    expect(await listTrash(harness.worktrees)).toHaveLength(0)
+    // Once the program is gone, another discard retires the worktree, and emptying the trash finishes it.
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      // Already gone.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await restart(harness).discard(run.id)
     expect(existsSync(run.worktree!)).toBe(false)
-    expect(runOf(restart(harness)).note).toContain("Moved its worktree to Regatta's trash")
     const outcome = await emptyTrash(harness.worktrees)
-    expect(outcome.outcomes.filter((o) => o.status === 'skipped')).toHaveLength(1)
-    expect(outcome.outcomes[0]?.reason).toContain(String(pid))
+    expect(outcome.outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
   }, 90000)
 
   it('keeps the folder of an agent that could not be stopped held, though it holds nothing and could otherwise go', async () => {
