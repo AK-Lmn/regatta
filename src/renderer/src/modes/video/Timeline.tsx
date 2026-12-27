@@ -45,15 +45,12 @@ function SceneThumb({ videoId, path, version, wide }: { videoId: string; path: s
   const [src, setSrc] = useState<string | null>(null)
   useEffect(() => {
     let live = true
-    setSrc(null)
     bridge
       .invoke('video:thumbnail', videoId, path)
       .then((data) => {
         if (live) setSrc(`data:image/png;base64,${data}`)
       })
-      .catch(() => {
-        if (live) setSrc(null)
-      })
+      .catch(() => undefined)
     return () => {
       live = false
     }
@@ -79,6 +76,8 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
   // A wide frame fills its block like a film strip. A tall or square one is shown whole, or the strip would show
   // a band across its middle that no longer looks like anything.
   const wide = video.width / video.height >= 1.2
+  const busy = video.status === 'planning' || video.status === 'building' || video.status === 'checking'
+  const thumbVersion = busy ? 0 : video.updatedAt
 
   const ticks = useMemo(() => rulerTicks(total, rulerStep(total, width)), [total, width])
 
@@ -130,7 +129,7 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
                 className="group @container relative h-full shrink-0 overflow-hidden border-r border-line bg-raised text-left outline-none last:border-r-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
                 style={{ width: `${(scene.duration / total) * 100}%` }}
               >
-                {thumb && <SceneThumb videoId={video.id} path={thumb} version={video.updatedAt} wide={wide} />}
+                {thumb && <SceneThumb key={`${video.id}-${scene.id}`} videoId={video.id} path={thumb} version={thumbVersion} wide={wide} />}
                 <span className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/80 via-black/20 to-transparent" />
                 <span className="pointer-events-none absolute inset-x-0 top-0 flex items-baseline gap-1.5 px-1.5 pt-1">
                   <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg">{scene.title}</span>
