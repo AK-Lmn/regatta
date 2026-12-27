@@ -317,6 +317,19 @@ describe('the first snapshot of a big project', () => {
     expect(opening(base)).toBe(alone(cwd))
     expect(opening(base)).toContain('part0/new.txt')
   })
+
+  it('has the last of two edits in one second, also when the file gets its old size and time back', async () => {
+    const cwd = repository()
+    const file = join(cwd, 'part0', 'f3.txt')
+    const time = join(temp('regatta-ahead-time-'), 'time')
+    writeFileSync(time, '')
+    execFileSync('touch', ['-t', '202001010000', time])
+    const { c, base } = make()
+    const edit = `touch -r '${time}' '${file}'; '${REAL_GIT}' "$@"; code=$?; printf 'FILE 3' | dd of='${file}' conv=notrunc 2>/dev/null; touch -r '${time}' '${file}'; exit $code`
+    await withGit(`if [ "$cmd" = update-index ]; then ${edit}; fi`, () => c.stepStart('s1', 'fake', cwd, 'edit'))
+    expect(readFileSync(file, 'utf8')).toMatch(/^FILE 3/)
+    expect(opening(base)).toBe(alone(cwd))
+  })
 })
 
 describe('storing ahead that does not work out', () => {

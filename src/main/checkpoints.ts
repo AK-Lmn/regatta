@@ -1458,7 +1458,8 @@ export class Checkpoints {
           await all(read(files, 'store'))
           return true
         }
-        const since = new Date()
+        // A second earlier, since a file system can be behind the clock.
+        const since = new Date(Date.now() - 1000)
         const theirs = await this.packedInProject(ctx, files, git)
         const known = [...files].filter(([path]) => theirs.files.has(path))
         const other = [...files].filter(([path]) => !theirs.files.has(path))
@@ -1493,11 +1494,14 @@ export class Checkpoints {
   }
 
   /**
-   * Makes the first index of the store from the entries of several gits, each as git wrote it. Its time is that of their
-   * start: git reads a file again when it changed at that time or later, even if it looks the same.
+   * Makes the first index of the store from the entries of several gits, each as git wrote it. Its time is one before they
+   * began: git reads a file again when it changed at that time or later, even if it looks the same. But it goes by the time
+   * of the content, which a program can put back, and compares whole seconds. So a file with any change since then gets a
+   * size of 0 here, git's own mark for one to read again.
    */
   private makeIndex(ctx: Ctx, entries: IndexEntry[], since: Date): void {
     entries.sort((a, b) => Buffer.compare(a.name, b.name))
+    for (const { data } of entries) if (data.readUInt32BE(0) >= Math.floor(since.getTime() / 1000)) data.writeUInt32BE(0, 36)
     const head = Buffer.alloc(12)
     head.write('DIRC')
     head.writeUInt32BE(2, 4)

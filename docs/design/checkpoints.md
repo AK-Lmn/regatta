@@ -63,7 +63,8 @@ other programs. For a folder that has no index yet:
 3. **Store what is missing.** The id of a file says whether its content came with the copy. It did not when the file was edited,
    or when git keeps it in another form (other line ends, large file storage). These files are stored from the disk.
 4. **The index** is made from those of the parts, entry by entry as git wrote them. An entry of another kind than expected is not
-   used. It gets the time of the start, so git reads a file again when it changed since, also one that looks the same.
+   used. It gets a time just before the start, and what was touched since is marked, so git reads each of those files again, also
+   one that looks the same.
 
 A big change later (another branch, for example) is stored in parts too, without the copy.
 
