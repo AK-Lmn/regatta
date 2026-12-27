@@ -2,6 +2,7 @@
 // several gits side by side. Whatever happens there, the snapshot must be the one that a single `git add` makes.
 
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -89,12 +90,14 @@ async function withGit<T>(script: string, task: (calls: () => string[]) => Promi
 }
 const count = (calls: string[], command: string): number => calls.filter((c) => c.startsWith(`${command} `)).length
 
-/** Every file below a folder with its size, time and inode. */
+/** Every file below a folder with its size, times, inode and a sum of its content. */
 function listing(dir: string): string[] {
   return readdirSync(dir, { recursive: true, encoding: 'utf8' })
     .map((name) => {
-      const st = lstatSync(join(dir, name))
-      return `${name} ${st.ino} ${st.mode} ${st.size} ${st.mtimeMs}`
+      const file = join(dir, name)
+      const st = lstatSync(file)
+      const sum = st.isFile() ? createHash('sha1').update(readFileSync(file)).digest('hex') : ''
+      return `${name} ${st.ino} ${st.mode} ${st.size} ${st.mtimeMs} ${st.ctimeMs} ${sum}`
     })
     .sort()
 }
@@ -168,6 +171,89 @@ describe('the first snapshot of a big project', () => {
     })
     expect(opening(base)).toBe(alone(join(outer, 'app')))
     expect(opening(base)).not.toContain('top.txt')
+  })
+
+  /** A clone that fetches what it does not have when a git asks for it. */
+  function partial(filter: string, ...args: string[]): { from: string; cwd: string } {
+    const from = repository(2400)
+    git(from, 'config', 'uploadpack.allowFilter', 'true')
+    git(from, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+    const cwd = join(temp('regatta-ahead-clone-'), 'app')
+    git(from, 'clone', '-q', `--filter=${filter}`, ...args, `file://${from}`, cwd)
+    for (const name of ['gc.auto', 'maintenance.auto']) git(cwd, 'config', name, '0')
+    return { from, cwd }
+  }
+  const kinds: [string, boolean, () => { cwd: string; watched?: string }][] = [
+    [
+      'a clone without folder objects, on a commit it only has the name of',
+      false,
+      () => {
+        const { from, cwd } = partial('tree:0')
+        writeFileSync(join(from, 'part0', 'f1.txt'), 'newer\n')
+        git(from, 'commit', '-qam', 'second')
+        git(cwd, 'fetch', '-q')
+        git(cwd, 'reset', '-q', '--soft', 'FETCH_HEAD')
+        return { cwd }
+      }
+    ],
+    [
+      'a clone without file objects and with a sparse index',
+      false,
+      () => {
+        const { cwd } = partial('blob:none', '--sparse')
+        git(cwd, 'sparse-checkout', 'init', '--cone', '--sparse-index')
+        git(cwd, 'sparse-checkout', 'set', ...Array.from({ length: 30 }, (_, i) => `part${i}`))
+        expect(readFileSync(join(cwd, '.git', 'index')).includes('sdir')).toBe(true)
+        return { cwd }
+      }
+    ],
+    [
+      'a sparse index in a full repository',
+      false,
+      () => {
+        const cwd = repository(2400)
+        git(cwd, 'sparse-checkout', 'init', '--cone', '--sparse-index')
+        git(cwd, 'sparse-checkout', 'set', ...Array.from({ length: 30 }, (_, i) => `part${i}`))
+        expect(readFileSync(join(cwd, '.git', 'index')).includes('sdir')).toBe(true)
+        return { cwd }
+      }
+    ],
+    [
+      'a split index',
+      true,
+      () => {
+        const cwd = repository()
+        git(cwd, 'update-index', '--split-index')
+        writeFileSync(join(cwd, 'part0', 'f1.txt'), 'staged\n')
+        git(cwd, 'add', 'part0/f1.txt')
+        expect(readdirSync(join(cwd, '.git')).some((n) => n.startsWith('sharedindex.'))).toBe(true)
+        return { cwd }
+      }
+    ],
+    [
+      'a linked worktree',
+      true,
+      () => {
+        const repo = repository()
+        const cwd = join(temp('regatta-ahead-lane-'), 'lane')
+        git(repo, 'worktree', 'add', '-q', '--detach', cwd)
+        return { cwd, watched: join(repo, '.git') }
+      }
+    ]
+  ]
+  it.each(kinds)('changes and fetches nothing in the repository of the project: %s', async (_, copies, build) => {
+    const { cwd, watched = join(cwd, '.git') } = build()
+    // A git that marks a file as used gives it the time of now.
+    await new Promise((r) => setTimeout(r, 50))
+    const before = listing(watched)
+    const { c, base, logs } = make()
+    await withGit('', async (calls) => {
+      await c.stepStart('s1', 'fake', cwd, 'edit')
+      expect(count(calls(), 'pack-objects') > 0).toBe(copies)
+      expect(count(calls(), 'update-index')).toBeGreaterThan(0)
+    })
+    expect(listing(watched)).toEqual(before)
+    expect([opening(base) === alone(cwd), logs]).toEqual([true, []])
   })
 
   it('takes in every file as it is on the disk, whatever the repository says about it', async () => {
@@ -263,6 +349,26 @@ describe('storing ahead that does not work out', () => {
     expect(sizes[0]).toBeGreaterThan(0)
     expect(sizes[3]! - sizes[0]!).toBeLessThan(sizes[0]! / 5)
     expect(leftovers(base)).toEqual([])
+  })
+
+  it('leaves the unfinished pack of another Regatta that is storing here, and removes its own', async () => {
+    const cwd = plain()
+    const pack = '"$GIT_DIR"/objects/pack/tmp_pack_'
+    const other = `storing.${process.ppid}-0a1b2c.tmp`
+    const fail = (mark: string): string => `if [ "$cmd" = update-index ]; then ${mark} echo x > ${pack}$$; exit 1; fi; [ "$cmd" = add ] && exit 1`
+    const both = make()
+    await withGit(fail(`: > "$GIT_DIR"/../${other};`), () => expect(both.c.stepStart('s1', 'fake', cwd, 'edit')).rejects.toThrow())
+    expect(leftovers(both.base).filter((n) => n.startsWith('tmp_pack_')).length).toBeGreaterThan(0)
+    const single = make()
+    await withGit(fail(''), () => expect(single.c.stepStart('s1', 'fake', cwd, 'edit')).rejects.toThrow())
+    expect(leftovers(single.base)).toEqual([])
+  })
+
+  it('does not count the time a folder waits for the gits of others', async () => {
+    const { c, logs } = make({ gitTimeoutMs: 6000 })
+    const folders = [1, 2, 3, 4].map(() => plain(4100))
+    await withGit('[ "$cmd" = update-index ] && sleep 1.5', () => Promise.all(folders.map((cwd, i) => c.stepStart(`s${i}`, 'fake', cwd, 'edit'))))
+    expect(logs).toEqual([])
   })
 
   it('never takes a damaged object from the repository of the project', async () => {

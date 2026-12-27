@@ -45,8 +45,8 @@ works on a copy of it.
 **A big first snapshot.** One git needs 10 to 40 seconds to store 80,000 files. It reads and packs one after the other, looks
 through its folder of packs for each and compares each with all it has packed before. So from 1,000 new or changed files or
 32 MB on, `storeAhead` does most of the work before the `git add`, in several gits side by side. Half the cores work on it, 2 to
-4 gits for all folders together; what a prompt waits for goes first, and work ahead of a prompt has a lower priority than other
-programs. For a folder that has no index yet:
+4 gits for all folders together; what a prompt waits for goes first, and when no prompt waits these gits have a lower priority than
+other programs. For a folder that has no index yet:
 
 1. **Read every file once.** On a Mac this is most of the time that is left, since files that are not in memory come from the
    disk again at every pass. `git update-index` gets the files in parts of at most 2,000 files or 16 MB, each with an index of
@@ -56,8 +56,10 @@ programs. For a folder that has no index yet:
    `git pack-objects` writes the objects to a file, compressed as they are, and `git index-pack` takes that in and works out
    every id from the content again: a damaged object of the project never gets in under a wrong name. The folder objects of the
    last commit come along. Each of these gits runs with the store as its repository and has the project's object folder only as
-   a second place to look in. So nothing in the project is written, and its settings, hooks and filters are not used. Nothing is
-   fetched for a partial clone. The copy is complete, so the project may tidy up or be deleted later.
+   a second place to look in. So nothing in the project is written, and its settings, hooks and filters are not used. A
+   partial clone is left out: its index names content that is not there, and git would fetch it. So is a sparse index, which git
+   would complete first and then mark packs of the project as used. The copy is complete, so the project may tidy up or be
+   deleted later.
 3. **Store what is missing.** The id of a file says whether its content came with the copy. It did not when the file was edited,
    or when git keeps it in another form (other line ends, large file storage). These files are stored from the disk.
 4. **The index** is made from those of the parts, entry by entry as git wrote them. An entry of another kind than expected is not
@@ -74,7 +76,8 @@ a filter, or a small file in large file storage, that can be something else of t
 
 **A `git add` that fails or is stopped** leaves its unfinished pack (`objects/pack/tmp_*`), as big as what it had written.
 Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
-open and no index lock is there.
+open, no index lock is there and no other Regatta is storing in that folder. The gits of a big first snapshot take no lock, so
+each Regatta keeps a file `storing.<process id>-*.tmp` there meanwhile.
 
 **Two copies of Regatta.** One app data folder belongs to one open copy: a second start brings the window that is open to the
 front and ends. A copy with app data of its own (`REGATTA_USER_DATA`) runs beside it and has its own checkpoints. But the
@@ -118,10 +121,13 @@ came, the store is removed the next time a pane opens anywhere.
 **Quitting in the middle of a turn.** The panes close, so their turns end there. Quitting waits for their closing snapshots,
 as part of the 6 seconds it gives everything at most. Cut short, the turn would be a failed checkpoint after the restart.
 
-**A snapshot that takes too long.** After a second the pane says what the prompt waits for. Escape or Cancel takes the prompt
-back: the agent keeps the text and gets no Enter. The first prompt waits 30 seconds at most, then the agent starts without a
-checkpoint, and so do the next prompts in that folder, at once, until the snapshot is through. When git reaches its time
-limit (120 seconds), the next prompt tries again if the folder was recorded in time before: then the computer was
+**A snapshot that takes too long.** After a second the pane says what the prompt waits for, also when Claude Code has the prompt
+already and waits for the answer to its hook. It is only a line. Keys go on as always: they reach the agent in order after the
+prompt, Escape too, and Ctrl-C drops what waits. A Cancel there could not keep every text: what waits can be a paste or a
+hand-over of several lines, and typing that into the agent would send a part of it. The first prompt waits 30 seconds at most,
+then the agent starts without a checkpoint, and so do the next prompts in that folder, at once, until the snapshot is through.
+When git reaches its time limit (120 seconds, not counting the time in line behind the gits of other folders), the next prompt
+tries again if the folder was recorded in time before: then the computer was
 probably busy. The second time in a row, or in a folder that was never recorded, the panel says that Regatta could not
 record it in time, prompts no longer wait, and one more try runs in the background at a prompt 10 minutes or more later.
 Git is asked to stop (SIGTERM) and killed 5 seconds later, so it removes its own `index.lock`. A lock that is a minute

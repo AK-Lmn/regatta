@@ -600,6 +600,22 @@ function looseObjects(objects: string): Set<string> {
   return ids
 }
 
+/** Whether a repository leaves some of its objects on the server and fetches them when they are needed. */
+function isPartialClone(objects: string): boolean {
+  try {
+    return readdirSync(join(objects, 'pack')).some((name) => name.endsWith('.promisor'))
+  } catch {
+    return false
+  }
+}
+
+/** Whether an index of git can have entries for whole folders. It says so with an empty part at its end. */
+function isSparseIndex(index: string): boolean {
+  const data = readFileSync(index)
+  // After it come only a part that says where the entries end, at most 40 bytes, and the checksum of at most 32.
+  return data.subarray(-80).includes('sdir\0\0\0\0')
+}
+
 async function withFile(file: string, flags: 'r' | 'w', task: (fd: number) => Promise<unknown>): Promise<void> {
   const fd = openSync(file, flags)
   try {
@@ -1312,12 +1328,20 @@ export class Checkpoints {
     }
   }
 
+  /** Whether a Regatta that still runs is storing content here, besides the one that made the file `own`. */
+  private isStoring(shadowDir: string, own?: string): boolean {
+    return readdirSync(shadowDir).some((name) => {
+      const pid = /^storing\.(\d+)-/.exec(name)?.[1]
+      return pid !== undefined && join(shadowDir, name) !== own && isRunning(Number(pid))
+    })
+  }
+
   /**
    * Removes unfinished packs an earlier run left (a crash, the app quit). A git that still writes one has it open or
    * holds the index lock, so with a lock there, with a file that is young or open, or without an answer they stay.
    */
   private async sweepPacks(ctx: Ctx): Promise<void> {
-    if (existsSync(join(ctx.shadowDir, 'index.lock'))) return
+    if (existsSync(join(ctx.shadowDir, 'index.lock')) || this.isStoring(ctx.shadowDir)) return
     try {
       const old = this.unfinishedPacks(ctx).filter((file) => Math.abs(Date.now() - lstatSync(file).mtimeMs) >= LEFT_BEHIND_MS)
       if (old.length === 0) return
@@ -1330,15 +1354,23 @@ export class Checkpoints {
 
   /** Runs a task that stores content. What it began and did not finish goes again at once, or every prompt would leave another copy. */
   private async cleaningUp<T>(ctx: Ctx, task: () => Promise<T>): Promise<T> {
-    const before = new Set(this.unfinishedPacks(ctx))
+    // The gits that store ahead take no lock, so this file tells another Regatta that there can be unfinished packs.
+    const mark = this.scratch(ctx, 'storing')
+    writeFileSync(mark, '')
     try {
-      return await task()
-    } catch (err) {
-      // With a lock there, the unfinished packs can belong to another Regatta that is adding right now.
-      if (!existsSync(join(ctx.shadowDir, 'index.lock'))) {
-        for (const file of this.unfinishedPacks(ctx)) if (!before.has(file)) rmSync(file, { force: true })
+      const before = new Set(this.unfinishedPacks(ctx))
+      try {
+        return await task()
+      } catch (err) {
+        // Listed first: a pack that another Regatta began has its mark or its lock there by now. `sweepPacks` gets what stays.
+        const left = this.unfinishedPacks(ctx).filter((file) => !before.has(file))
+        if (!existsSync(join(ctx.shadowDir, 'index.lock')) && !this.isStoring(ctx.shadowDir, mark)) {
+          for (const file of left) rmSync(file, { force: true })
+        }
+        throw err
       }
-      throw err
+    } finally {
+      rmSync(mark, { force: true })
     }
   }
 
@@ -1376,12 +1408,19 @@ export class Checkpoints {
     if (!(await this.canPackTogether(ctx))) return false
     const failed = new AbortController()
     const signal = AbortSignal.any([this.stopSignal(stop), failed.signal])
-    const until = performance.now() + this.gitTimeoutMs
+    // What all its gits may take together. Waiting for a turn does not count: other folders can be at work.
+    let left = this.gitTimeoutMs * STORE_JOBS
     // Work ahead of a prompt gives way to everything else, until somebody presses Enter.
     const background = (): boolean =>
       stop !== undefined && ![...this.regs].some((reg) => reg.shadowDir === ctx.shadowDir && reg.start === null)
-    const git: StoreGit = (args, extra = {}) =>
-      this.git(ctx, args, { signal, background: background(), timeoutMs: Math.max(1, until - performance.now()), ...extra })
+    const git: StoreGit = async (args, extra = {}) => {
+      const start = performance.now()
+      try {
+        return await this.git(ctx, args, { signal, background: background(), timeoutMs: Math.max(1, Math.min(this.gitTimeoutMs, left)), ...extra })
+      } finally {
+        left -= performance.now() - start
+      }
+    }
     // Every task ends before this returns, so that no git still writes when the failed ones are cleaned up.
     const all = async (tasks: (() => Promise<void>)[]): Promise<void> => {
       const results = await Promise.allSettled(
@@ -1469,8 +1508,8 @@ export class Checkpoints {
     const fd = openSync(`${index}.lock`, 'wx')
     try {
       try {
-        writeSync(fd, data)
-        writeSync(fd, createHash('sha1').update(data).digest())
+        writeFileSync(fd, data)
+        writeFileSync(fd, createHash('sha1').update(data).digest())
         fsyncSync(fd)
       } finally {
         closeSync(fd)
@@ -1499,7 +1538,9 @@ export class Checkpoints {
    * The files whose committed or staged content the project's own repository has in a pack, with the id of that, and the
    * objects of its folders (one file each otherwise, 1 ms on a Mac). The repository is only read: its index as a list of
    * names, its object folder as a second place to look in. No git runs with that repository as its own, except to say where
-   * these are, so none of its settings, hooks or filters matter.
+   * these are and which commit is checked out, so none looks for an object there that it would fetch, and none of its
+   * settings, hooks or filters matter. A partial clone is left out, since it does not have everything its index names, and
+   * so is a sparse index: git makes a full one of that in memory, and marks packs of the project as used on the way.
    */
   private async packedInProject(ctx: Ctx, files: Map<string, number>, git: StoreGit): Promise<Packed> {
     const none: Packed = { files: new Map(), folders: [], env: {} }
@@ -1518,6 +1559,7 @@ export class Checkpoints {
     const [prefix, index, objects] = [where[0]!, resolve(ctx.root, where[1]!), resolve(ctx.root, where[2]!)]
     // The list of object folders is separated by colons.
     if (/[:"\n]/.test(objects) || !existsSync(index)) return none
+    if (isPartialClone(objects) || isSparseIndex(index)) return none
     const theirs = { GIT_ALTERNATE_OBJECT_DIRECTORIES: objects, GIT_NO_LAZY_FETCH: '1' }
     const found: Packed = { files: new Map(), folders: [], env: theirs }
     try {
@@ -1531,8 +1573,9 @@ export class Checkpoints {
         if (files.has(path)) found.files.set(path, id)
       }
       if (found.files.size < PACK_FROM_FILES) return none
-      const [tree] = await ask('--verify', '--quiet', 'HEAD:./')
-      if (tree && HEX.test(tree)) {
+      const [commit] = await ask('--verify', '--quiet', 'HEAD')
+      const tree = commit && HEX.test(commit) ? await this.treeAt(git, `${commit}:${prefix.replace(/\/$/, '')}`, theirs) : null
+      if (tree) {
         const folders = await git(['ls-tree', '-r', '-d', '-z', tree], { env: theirs })
         found.folders.push(tree, ...folders.toString('utf8').split('\0').flatMap((line) => /^040000 tree ([0-9a-f]{40})\t/.exec(line)?.[1] ?? []))
       }
@@ -1542,6 +1585,16 @@ export class Checkpoints {
       return none
     }
     return found
+  }
+
+  /** The id of this folder of a commit, or null when the commit does not have it. */
+  private async treeAt(git: StoreGit, name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+    try {
+      return (await git(['rev-parse', '--verify', '--quiet', name], { env })).toString('utf8').trim()
+    } catch (err) {
+      if (err instanceof GitTimeoutError || err instanceof GitStoppedError) throw err
+      return null
+    }
   }
 
   /**
@@ -2361,7 +2414,7 @@ export class Checkpoints {
       }
       if ([...this.panes.values()].some((root) => this.shadowDirFor(base, root) === shadowDir)) return false
       // A step or a ref means it was used after all; with a lock there a git is at work.
-      return !['steps.json', 'steps.json.bak', 'op.json', 'index.lock', 'git/refs/regatta', 'git/packed-refs'].some((f) => existsSync(join(shadowDir, f)))
+      return !['steps.json', 'steps.json.bak', 'op.json', 'index.lock', 'git/refs/regatta', 'git/packed-refs'].some((f) => existsSync(join(shadowDir, f))) && !this.isStoring(shadowDir)
     }
     for (const shadowDir of readdirSync(base).map((name) => join(base, name))) {
       if (!unused(shadowDir)) continue
