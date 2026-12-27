@@ -356,6 +356,11 @@ export default async function video() {
     t.check('the first scene is the one marked as playing', (await win.getAttribute('[data-testid=video-scene-panes]', 'data-active')) === 'true')
     t.check('every scene block has its thumbnail', (await win.locator('[data-testid^=video-scene-] img').count()) === 4)
     t.check('a wide video fills its blocks with the thumbnails', (await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].every((img) => getComputedStyle(img).objectFit === 'cover'))))
+    await win.waitForFunction(
+      () => [...document.querySelectorAll('[data-testid^=video-scene-] img')].every((img) => img.complete && img.naturalWidth > 0),
+      undefined,
+      { timeout: 10000 }
+    )
     const broken = await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].filter((img) => !img.complete || img.naturalWidth === 0).length)
     t.check('and every thumbnail loaded', broken === 0, `${broken} broken`)
     await checkLayout(t, 'at 1440 wide')
