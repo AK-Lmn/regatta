@@ -153,6 +153,15 @@ function createWindow(): void {
   else win.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+/** The window is open but nothing would ever answer it, so say what went wrong and end, with whatever has already begun. */
+async function startFailed(err: unknown): Promise<void> {
+  console.error('Regatta could not start:', err)
+  const reason = err instanceof Error ? err.message : String(err)
+  dialog.showErrorBox('Regatta could not start', `${reason}\n\nOpen it again. If this keeps happening, report it with the text above at github.com/draarivpatel-ui/regatta/issues.`)
+  await stopAllGroups(2000).catch(() => null)
+  app.exit(1)
+}
+
 if (renderJobFile) runRenderJob(renderJobFile)
 else app.whenReady().then(async () => {
   const settings = new SettingsStore(app.getPath('userData'))
@@ -754,6 +763,6 @@ else app.whenReady().then(async () => {
   })
 
   started()
-})
+}).catch(startFailed)
 
 if (!renderJobFile) app.on('window-all-closed', () => app.quit())

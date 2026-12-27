@@ -28,7 +28,7 @@ export default async function start() {
   mkdirSync(profile)
   writeFileSync(join(profile, 'regatta-settings.json'), JSON.stringify({ prefs: { welcomeSeen: false, theme: 'daylight' } }))
 
-  const app = await electron.launch({
+  const options = {
     args: ['.'],
     cwd: repo,
     timeout: 120000,
@@ -43,7 +43,8 @@ export default async function start() {
       REGATTA_CWD: project,
       REGATTA_USER_DATA: profile
     }
-  })
+  }
+  const app = await electron.launch(options)
   try {
     const win = await app.firstWindow({ timeout: 120000 })
     await win.getByText('Skipper').first().waitFor({ timeout: 20000 })
@@ -72,6 +73,29 @@ export default async function start() {
     check('the start', false, String(err.message).split('\n')[0])
   } finally {
     await app.close().catch(() => undefined)
+  }
+
+  // A step of the start that fails while the window is already open: it must be said, and the app must not sit there.
+  const failing = await electron.launch(options)
+  try {
+    let out = ''
+    failing.process().stdout.on('data', (chunk) => (out += chunk))
+    const ended = new Promise((resolve) => failing.process().once('exit', resolve))
+    await failing.firstWindow({ timeout: 120000 })
+    // During the login shell: the stores ask for the version right after it.
+    await failing.evaluate(({ app: electronApp, dialog }) => {
+      electronApp.getVersion = () => {
+        throw new Error('a store is damaged')
+      }
+      dialog.showErrorBox = (title, text) => process.stdout.write(`BOX ${title}: ${text}\n`)
+    })
+    const code = await Promise.race([ended, new Promise((resolve) => setTimeout(() => resolve('still running'), 20000))])
+    check('a start that fails says so', /BOX Regatta could not start: a store is damaged/.test(out), out.split('\n').find((l) => l.startsWith('BOX')) ?? 'nothing said')
+    check('and the app ends', code === 1, String(code))
+  } catch (err) {
+    check('a start that fails', false, String(err.message).split('\n')[0])
+  } finally {
+    await failing.close().catch(() => undefined)
     removeWorld(world)
     rmSync(project, { recursive: true, force: true })
   }
