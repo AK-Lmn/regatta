@@ -58,7 +58,10 @@ export function viewStep(step: CheckpointStep): StepView {
       canRetry: true,
       retryDirection: 'rollback',
       canRedo: true,
-      partialNote: `Partly rolled back: a later step changed ${step.waiting === 1 ? 'one of the files' : `${step.waiting} of the files`} too. Roll that step back first, then Retry.`
+      partialNote:
+        step.waitsFor === undefined
+          ? 'Partly rolled back. Retry to roll back the rest too.'
+          : `Partly rolled back: "${step.waitsFor}" changed ${step.waiting === 1 ? 'one of the files' : `${step.waiting} of the files`} later. Roll that step back first, then Retry.`
     }
   }
   const partial = step.rolledBack && step.partial === true

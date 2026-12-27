@@ -45,6 +45,10 @@ export interface CheckpointStep {
   partialDirection?: 'rollback' | 'redo'
   /** Rolled back except for this many files, which a later step had changed too. They can follow once that step is rolled back. */
   waiting?: number
+  /** The prompt of the newest step that still holds those files. Not set when none does any more. */
+  waitsFor?: string
+  /** In the list of a project: where the step worked, when that is a folder inside or around it. */
+  folder?: string
   /** Files and folders left out of the snapshots on purpose (too big, or a build folder). */
   skipped?: SkippedItem[]
   /** How many left out files changed during the step. `skipped` names only the first hundred. */
@@ -80,7 +84,7 @@ export interface RollbackFile extends StepFile {
   /** The file could not be written (a disk or git failure), as opposed to being kept because the user edited it. */
   error?: boolean
   /** Kept because it is as this later step left it. */
-  /** `folder`: where it worked, when that is a folder inside or around this one, which has a list of its own. */
+  /** `folder`: where it worked, when that is a folder inside or around this one. */
   later?: { label: string; endedAt: number; folder?: string }
   /** Kept because it changed after its part was rolled back. Nothing waits for it. */
   since?: boolean

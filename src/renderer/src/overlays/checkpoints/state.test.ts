@@ -56,10 +56,12 @@ describe('viewStep', () => {
   })
 
   it('offers the rest of a step again that a later step had changed too', () => {
-    const v = viewStep(step({ rolledBack: true, waiting: 1 }))
+    const v = viewStep(step({ rolledBack: true, waiting: 1, waitsFor: 'add a footer' }))
     expect(v).toMatchObject({ canRetry: true, retryDirection: 'rollback', canRedo: true, canRollback: false })
-    expect(v.partialNote).toBe('Partly rolled back: a later step changed one of the files too. Roll that step back first, then Retry.')
-    expect(viewStep(step({ rolledBack: true, waiting: 3 })).partialNote).toContain('3 of the files')
+    expect(v.partialNote).toBe('Partly rolled back: "add a footer" changed one of the files later. Roll that step back first, then Retry.')
+    expect(viewStep(step({ rolledBack: true, waiting: 3, waitsFor: 'x' })).partialNote).toContain('3 of the files')
+    // Rolled back by now, or not kept any more: nothing to send the user to.
+    expect(viewStep(step({ rolledBack: true, waiting: 1 }))).toMatchObject({ canRetry: true, partialNote: 'Partly rolled back. Retry to roll back the rest too.' })
     // An unfinished redo or roll back goes first.
     expect(viewStep(step({ rolledBack: true, waiting: 1, partial: true, partialDirection: 'redo' })).retryDirection).toBe('redo')
   })

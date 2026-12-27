@@ -2106,7 +2106,7 @@ export class Checkpoints {
   }
 
   /** What the window gets to see of a step. */
-  private shown(step: StoredStep): CheckpointStep {
+  private shown(step: StoredStep, names: (path: string) => string): CheckpointStep {
     const item: CheckpointStep = {
       id: step.id,
       sessionId: step.sessionId,
@@ -2125,22 +2125,49 @@ export class Checkpoints {
     if (step.unprotected) item.unprotected = step.unprotected
     if (step.partial) item.partial = true
     if (step.partial && step.partialDirection) item.partialDirection = step.partialDirection
-    if (step.rolledBack && step.laterPaths?.length) item.waiting = step.laterPaths.length
+    if (step.rolledBack && step.laterPaths?.length) {
+      item.waiting = step.laterPaths.length
+      const holder = this.holderOf(step, names)
+      if (holder) item.waitsFor = holder.label
+    }
     if (step.skipped?.length) item.skipped = step.skipped
     if (step.skippedChanged) item.skippedChanged = step.skippedChanged
     if (this.unsaved.has(step.id)) item.unsaved = true
     return item
   }
 
-  /** Every step kept for this folder, newest first: of any pane, from before a restart, and from each store it has had. */
+  /** The newest step that still holds back the rest of this one. None when it is rolled back meanwhile, or not kept any more. */
+  private holderOf(step: StoredStep, names: (path: string) => string): StoredStep | undefined {
+    const waiting = new Set(step.laterPaths)
+    const holds = (other: StoredStep): boolean =>
+      other.files.some((f) => waiting.has(nameIn(names(step.cwd), names(other.cwd), f.path) ?? '') && !isUndone(other, f.path))
+    return [...this.allSteps.values()]
+      .filter((other) => other.startedAt > step.startedAt && holds(other))
+      .sort((a, b) => b.startedAt - a.startedAt)[0]
+  }
+
+  /**
+   * Every step kept for this folder, newest first: of any pane, from before a restart, from each store it has had, and those
+   * that are not saved yet. Steps of a folder inside or around it are in here when they changed a file of a step that is: such a
+   * step can be named as the one that has to go first, so the user must be able to see it.
+   */
   project(cwd: string): CheckpointStep[] {
     this.ensureLoaded()
     const names = this.folderNames()
     const folder = names(resolve(cwd))
-    return [...this.allSteps.values()]
-      .filter((step) => names(step.cwd) === folder)
+    const found = new Set<StoredStep>()
+    const files = new Set<string>()
+    let next = [...this.allSteps.values()].filter((step) => names(step.cwd) === folder)
+    while (next.length > 0) {
+      for (const step of next) {
+        found.add(step)
+        for (const f of step.files) files.add(join(names(step.cwd), f.path))
+      }
+      next = [...this.allSteps.values()].filter((step) => !found.has(step) && step.files.some((f) => files.has(join(names(step.cwd), f.path))))
+    }
+    return [...found]
       .sort((a, b) => b.endedAt - a.endedAt)
-      .map((step) => this.shown(step))
+      .map((step) => ({ ...this.shown(step, names), ...(names(step.cwd) === folder ? {} : { folder: step.cwd }) }))
   }
 
   /** The name a folder has on disk, looked up once each. One that is gone keeps the name it was recorded with. */
@@ -2162,7 +2189,8 @@ export class Checkpoints {
 
   list(sessionId: string): CheckpointStep[] {
     this.ensureLoaded()
-    const results = [...this.allSteps.values()].filter((step) => step.sessionId === sessionId).map((step) => this.shown(step))
+    const names = this.folderNames()
+    const results = [...this.allSteps.values()].filter((step) => step.sessionId === sessionId).map((step) => this.shown(step, names))
     const notice = this.notices.get(sessionId)
     if (notice) {
       results.push({

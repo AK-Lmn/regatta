@@ -163,6 +163,7 @@ rolled back, the file stays and the result names the step. The other files go ba
   around it. What they left is asked from git as one list of names per store, by blob id, without reading a file. If a store
   cannot answer, the files its later steps changed stay.
 - The step remembers which files it waits for (`laterPaths`). When the later step is rolled back, Retry gives back the rest.
+  Until then the step names the newest one that holds them. When that one is not kept any more, it only offers Retry.
 - Redo goes the other way. If an older step that changed the same file is rolled back too, the redo is refused and names it:
   that one first. What a step made that began after the roll back stays. A redo that could put nothing back leaves the step
   rolled back, so that it can be tried again.
@@ -172,8 +173,8 @@ undo a good day of work to get rid of one bad step. Why not write over the later
 step could not bring the later one back, only the hidden safety copy has it.
 
 **The preview** is the roll back itself, stopped before the safety copy: the same lookups and checks, so it cannot say
-something else than what then happens. It writes nothing. The roll back gets the list of files the user agreed to. If another
-one would change by then, all of it is refused.
+something else than what then happens. It changes no file of the project and no step. The roll back gets the list of files
+the user agreed to. If another one would change by then, all of it is refused.
 
 `rolledBackAt` and `laterPaths` are new in `steps.json`. A list without them works as before, and an older Regatta leaves
 them out: there the step counts as rolled back, with Redo.
@@ -195,7 +196,9 @@ Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest f
 "Whole project" shows every step that is kept for the folder of the pane: of the other panes, of closed ones and from before a
 restart, in one list, since the order matters for a roll back. Each says which agent it was, and its files open on request. A
 pane without steps of its own opens on that list. Quick actions (Cmd+K) has it too, for the project folder, without a pane.
-Only what is in `steps.json` is read for it. A lane or another folder has its own list.
+Only what is in `steps.json` is read for it. A step that could not be saved is in it too, and says so. A lane or another folder
+has its own list. But a step of a folder inside or around this one is listed here as well, with that folder, when it changed the
+same files: a roll back can name it as the one that goes first, and never names a step that is not in the list.
 
 A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than 50 MB) and 2 more.
 A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the waiting colour

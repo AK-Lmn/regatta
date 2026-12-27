@@ -112,6 +112,7 @@ function StepRow({
           </p>
           <p className="mt-0.5 text-[11px] text-faint">
             {stepTime(step.endedAt, Date.now())} · {whole && `${agent?.name ?? step.agent} · `}
+            {step.folder && <span title={step.folder}>in {basename(step.folder)} · </span>}
             {whole && step.files.length > 0 ? (
               <button
                 type="button"

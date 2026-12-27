@@ -155,7 +155,10 @@ describe('steps come off in order', () => {
     expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['3', '1'])
     expect(c.project(cwd)[1]).toMatchObject({ rolledBack: true, waiting: 1 })
     // Once the later step is rolled back, the rest can follow, also after a restart.
+    expect(c.project(cwd)[1]!.waitsFor).toBe('two')
     await c.rollback(two)
+    expect(c.project(cwd)[1]).toMatchObject({ waiting: 1 })
+    expect(c.project(cwd)[1]!.waitsFor).toBeUndefined()
     const { c: again } = start(base)
     expect(said(await again.preview(one))).toEqual({ page: 'rewound', style: 'rolled back already' })
     expect((await again.rollback(one)).verified).toBe(true)
@@ -222,6 +225,63 @@ describe('steps come off in order', () => {
     const outer = await turn(cwd, 'outer', { 'app/style': '5' })
     await turn(join(cwd, 'app'), 'inside', { style: '6' })
     expect(said(await start(base).c.preview(outer))).toEqual({ 'app/style': `${LATER}: inside` })
+  })
+
+  it('lists every step it can name, also of other folders, and says where those worked', async () => {
+    const { cwd, base, turn } = setup({ 'app/page': '1', 'lib/util': '1' })
+    const app = join(cwd, 'app')
+    const inner = await turn(app, 'inner', { page: '2' })
+    // It holds the page of the first step, and is held itself by a step of a third folder.
+    const around = await turn(cwd, 'around', { 'app/page': '3', 'lib/util': '2' })
+    await turn(join(cwd, 'lib'), 'beside', { util: '3' })
+    await turn(join(cwd, 'lib'), 'nothing to do with it', { other: '1' })
+    const { c } = start(base)
+    const steps = c.project(app)
+    expect(steps.map((s) => [s.label, s.folder])).toEqual([['beside', join(cwd, 'lib')], ['around', cwd], ['inner', undefined]])
+    for (const id of [inner, around]) {
+      for (const file of (await c.preview(id)).files) expect(labels(steps)).toContain(file.later!.label)
+    }
+  })
+
+  it('names a step that is not saved yet, and lists it with that mark', async () => {
+    const { cwd, base, turn } = setup({ page: '1', style: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2' })
+    const { c, turn: next } = start(base)
+    c.project(cwd)
+    // Every save fails from here on, as on a full disk.
+    const blocked = join(base, key(cwd), `steps.json.${process.pid}.tmp`)
+    mkdirSync(blocked)
+    const two = await next(cwd, 'two', { page: '3' })
+    expect(c.project(cwd).map((s) => [s.label, s.unsaved])).toEqual([['two', true], ['one', undefined]])
+    expect(said(await c.preview(one))).toEqual({ page: `${LATER}: two`, style: 'rewound' })
+    rmSync(blocked, { recursive: true })
+    await c.rollback(one)
+    expect(c.project(cwd).map((s) => [s.label, s.unsaved, s.waitsFor])).toEqual([['two', undefined, undefined], ['one', undefined, 'two']])
+    const { c: again } = start(base)
+    await again.rollback(two)
+    expect((await again.rollback(one)).verified).toBe(true)
+    expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['1', '1'])
+  })
+
+  it('sends nobody to a later step that is gone with Regatta', async () => {
+    const { cwd, base, turn } = setup({ page: '1', style: '1' })
+    const one = await turn(cwd, 'one', { page: '2', style: '2' })
+    // The older step is in the store of another spelling, so it is saved while the later one is not.
+    renameSync(join(base, key(cwd)), join(base, key('older')))
+    const { c, turn: next } = start(base)
+    await c.prepare('pane', cwd)
+    mkdirSync(join(base, key(cwd), `steps.json.${process.pid}.tmp`))
+    await next(cwd, 'two', { page: '3' })
+    await c.rollback(one)
+    expect(c.project(cwd).map((s) => [s.label, s.unsaved, s.waitsFor])).toEqual([['two', true, undefined], ['one', undefined, 'two']])
+    const { c: again } = start(base)
+    const [step] = again.project(cwd)
+    expect(step).toMatchObject({ label: 'one', rolledBack: true, waiting: 1 })
+    expect(step!.waitsFor).toBeUndefined()
+    // Its work is still on disk and stays. It is not from this step, and nobody is named for it.
+    expect(said(await again.preview(one))).toEqual({ page: 'you edited it since', style: 'rolled back already' })
+    expect((await again.redo(one)).verified).toBe(true)
+    expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['3', '2'])
   })
 
   it('keeps the files of other steps when what they left cannot be read', async () => {
