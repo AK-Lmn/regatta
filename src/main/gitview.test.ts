@@ -1285,6 +1285,22 @@ describe('diffs do not write the index or run programs', () => {
     expect(existsSync(marker)).toBe(false)
   })
 
+  it('shows the staged submodule update even when ordinary submodule changes are ignored', async () => {
+    const repo = makeRepo()
+    const sub = join(repo, 'sub')
+    sh(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', makeRepo(), 'sub'], repo)
+    sh(['commit', '-qm', 'add sub'], repo)
+    sh(['config', 'submodule.sub.ignore', 'all'], repo)
+    writeFileSync(join(sub, 'README.md'), 'new version\n')
+    sh([...IDENTITY, 'commit', '-qam', 'update sub'], sub)
+    writeFileSync(join(repo, 'README.md'), 'other change\n')
+    sh(['add', 'README.md', 'sub'], repo)
+
+    await expect(gitCommit(repo, 'only the readme', ['README.md'])).rejects.toThrow('The staged files changed')
+    expect((await gitOverview(repo))?.files).toContainEqual(expect.objectContaining({ path: 'sub', staged: 'M' }))
+    expect((await gitDiff(repo, 'sub', true)).text).toContain('+Subproject commit ' + head(sub))
+  })
+
   it('a submodule diff runs neither the submodule hook nor diff.external', async () => {
     const source = temp('regatta-subsrc-')
     sh(['init', '-b', 'main'], source)
