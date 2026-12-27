@@ -151,6 +151,33 @@ describe('finding 3: operations are journaled and recoverable', () => {
     expect(after.list('s1')[0]?.rolledBack).toBe(false)
   })
 
+  it('removes the copy a crash left beside a file, so Redo can put a file in place of the folder', async () => {
+    const cwd = workspace({ 'data/a': 'A', 'data/b': 'B' })
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'make data a file', () => {
+      rmSync(join(cwd, 'data'), { recursive: true })
+      writeFileSync(join(cwd, 'data'), 'agent')
+    })
+    // A crash between putting data/b in place and removing the copy it came from.
+    unlinkSync(join(cwd, 'data'))
+    mkdirSync(join(cwd, 'data'))
+    for (const [name, text] of [['a', 'A'], ['b', 'B'], ['.regatta-0123456789ab.tmp', 'B']] as const) writeFileSync(join(cwd, 'data', name), text)
+    // Not ours, though they look alike, and one that lies where nothing was restored.
+    writeFileSync(join(cwd, '.regatta-notes.tmp'), 'mine')
+    mkdirSync(join(cwd, 'other'))
+    writeFileSync(join(cwd, 'other', '.regatta-0123456789ab.tmp'), 'mine')
+    const paths = ['data', 'data/a', 'data/b']
+    const dir = shadowDirOf(base)
+    writeFileSync(join(dir, 'op.json'), JSON.stringify({ v: 2, kind: 'rollback', stepId: step.id, opId: 'abc', paths, rewoundBefore: [], pre: step.end, startedAt: 1 }))
+    writeFileSync(join(dir, 'op.applied'), paths.map((path) => `\n["abc","${path}"]\n`).join(''))
+
+    const after = make({}, base).c
+    expect((await after.redo(step.id)).verified).toBe(true)
+    expect(readFileSync(join(cwd, 'data'), 'utf8')).toBe('agent')
+    expect(readFileSync(join(cwd, '.regatta-notes.tmp'), 'utf8')).toBe('mine')
+    expect(existsSync(join(cwd, 'other', '.regatta-0123456789ab.tmp'))).toBe(true)
+  })
+
   it.each([false, true])('offers redo only for recorded rollback writes after a crash (first write: %s)', async (written) => {
     const cwd = workspace()
     const { c, base } = make()

@@ -68,6 +68,21 @@ it('says in Daily budgets which total is partial, and only for that agent', asyn
   expect(html.split('budget-row-codex')[1]).not.toContain('Could not read all usage')
 })
 
+it('says in Daily budgets when the saved budgets could not be read, and where the old file is', async () => {
+  expect(await show(() => BudgetsPanel({ summary: summary() }))).not.toContain('could not be read')
+
+  for (const [copy, text] of [
+    ['/data/budgets.json.broken', 'Your old budgets could not be read. The file is kept at /data/budgets.json.broken.'],
+    [null, 'Your saved budgets could not be read or copied, so new budgets last only until you quit Regatta.']
+  ]) {
+    state = []
+    slot = 0
+    effects = []
+    replies['budgets:get'] = { daily: {}, broken: { copy } }
+    expect(await show(() => BudgetsPanel({ summary: summary() }))).toContain(text)
+  }
+})
+
 it('says nothing about partial totals in Daily budgets when all usage was read', async () => {
   const html = await show(() => BudgetsPanel({ summary: summary() }))
   expect(html).toContain('budget-row-claude')

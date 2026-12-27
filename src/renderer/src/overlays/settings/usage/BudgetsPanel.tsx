@@ -118,6 +118,13 @@ export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): Re
       <p className="mt-1 text-[12.5px] leading-relaxed text-muted">
         Headless runs stop when an agent passes its daily token budget. Chat and panes show a warning and keep running.
       </p>
+      {prefs?.broken && (
+        <p data-testid="budgets-broken" className="mt-1 break-words text-[12px] leading-relaxed text-st-waiting">
+          {prefs.broken.copy
+            ? `Your old budgets could not be read. The file is kept at ${prefs.broken.copy}.`
+            : 'Your saved budgets could not be read or copied, so new budgets last only until you quit Regatta.'}
+        </p>
+      )}
 
       <div className="mt-3 space-y-1.5">
         {prefs === null ? <p className="text-[12px] text-muted">Loading budgets…</p> : rows.map(({ agent, usedToday, state }) => {

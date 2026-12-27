@@ -1,7 +1,7 @@
 // Daily token budgets per agent, and the guard that keeps headless runs inside them and out of loops.
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { agentOrder as agentRank } from '../shared/agents'
 import type { BudgetLevel, BudgetPrefs, BudgetState } from '../shared/budgets'
@@ -77,6 +77,8 @@ function makeTokenMeter(agent: AgentKind): TokenMeter {
 export class BudgetGuard {
   private readonly file: string
   private data: StoredBudgets = { daily: {}, ledger: {} }
+  /** The file could not be read at the start. It is never written over while `copy` is null. */
+  private broken: { copy: string | null } | null = null
   private cachedUsage: { summary: UsageSummary; fetchedAt: number } | null = null
   private inflightUsage: { generation: number; promise: Promise<UsageSummary> } | null = null
   /** Goes up when a Codex run ends, so a scan that began before that is never cached as fresh. */
@@ -103,7 +105,7 @@ export class BudgetGuard {
     try {
       if (!existsSync(this.file)) return
       const raw = JSON.parse(readFileSync(this.file, 'utf8')) as unknown
-      if (!raw || typeof raw !== 'object') return
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('not a budgets file')
       const obj = raw as Record<string, unknown>
       const daily: Partial<Record<AgentKind, number>> = {}
       if (obj['daily'] && typeof obj['daily'] === 'object') {
@@ -131,6 +133,26 @@ export class BudgetGuard {
       this.pruneLedger()
     } catch {
       this.data = { daily: {}, ledger: {} }
+      this.broken = { copy: this.keepBrokenFile() }
+    }
+  }
+
+  /** Copies the broken file next to it and returns the path, or null. An older copy is never written over. */
+  private keepBrokenFile(): string | null {
+    try {
+      const content = readFileSync(this.file)
+      for (let n = 1; ; n++) {
+        const copy = `${this.file}.broken${n === 1 ? '' : `-${n}`}`
+        // The same file is still there when Regatta starts again before a save. One copy of it is enough.
+        if (existsSync(copy)) {
+          if (readFileSync(copy).equals(content)) return copy
+          continue
+        }
+        copyFileSync(this.file, copy, constants.COPYFILE_EXCL)
+        return copy
+      }
+    } catch {
+      return null
     }
   }
 
@@ -146,6 +168,10 @@ export class BudgetGuard {
 
   private save(): void {
     this.pruneLedger()
+    if (this.broken && !this.broken.copy && existsSync(this.file)) {
+      this.broken.copy = this.keepBrokenFile()
+      if (!this.broken.copy) return
+    }
     try {
       mkdirSync(this.deps.dataDir, { recursive: true })
       const tmp = `${this.file}.${randomBytes(6).toString('hex')}.tmp`
@@ -283,7 +309,7 @@ export class BudgetGuard {
   }
 
   prefs(): BudgetPrefs {
-    return { daily: { ...this.data.daily } }
+    return { daily: { ...this.data.daily }, ...(this.broken ? { broken: { ...this.broken } } : {}) }
   }
 
   /** Sets an agent's daily budget, or clears it with null. */

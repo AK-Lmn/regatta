@@ -49,8 +49,9 @@ and these are never deleted or replaced by a roll back; the other files of the s
 removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
 mode, size or time of the last change differ between the two snapshots; for a repository without a commit the same over its
 files. The panel names only those: a large video that is there at every turn says nothing. A turn that changed nothing else
-is recorded as not protected, since otherwise it would leave no step at all. Two cases are not noticed: what changes inside
-a nested repository that has a commit (git records the commit only), and a folder that cannot be opened. Top-level dependency
+is recorded as not protected, since otherwise it would leave no step at all. If git says it could not open a folder at
+either end of the step, its contents stay out of the file list. A change in access is reported under the folder's name.
+Changes inside a nested repository that has a commit go unnoticed (git records the commit only). Top-level dependency
 and build folders (`node_modules`, `dist`, ...) are never recorded and never marked as changed.
 
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
@@ -94,6 +95,34 @@ A file that was on disk when the step began but not in `start` (ignored, so not 
 deleted: at the start the step lists those names (`git ls-files -o -i --exclude-standard --directory`,
 a wholly ignored folder as one `dir/` entry, nothing read) and keeps, as `existedPaths`, the step's
 files among them.
+
+When a file or link takes the place of a folder, or the other way round, the name and everything recorded under it is one
+group. Roll back removes a blocking file or link before restoring the children. In the other direction it removes only
+empty folders, after checking and removing each recorded file. Redo and Spot fix Undo use the same checks.
+
+- What had to go and is gone already is no conflict: the group is restored. What the user has put back by hand counts as
+  kept, not as rewound. A folder counts as put back when the recorded files in it are the same by content. If some are
+  missing, they are added, but only when nothing else is in the folder. Any other folder at that name, also an empty one,
+  is in the way. This is asked as long as Regatta has not put the folder back itself. Once it has, Retry looks at each file
+  alone and adds the missing ones, also when the user has put another folder there meanwhile.
+- An edit, a link or an extra file, even an ignored one, keeps the whole group and only that. The other files of the step
+  roll back. The result names the path in the way, `heldBack` is set, and the step stays `partial`: when the user has
+  moved it away, Retry finishes the group. The same goes for a folder of the user where a deleted file belongs.
+- A nested git repository in the folder is not in a checkpoint. It is named as kept, and nothing waits for it. Only a
+  folder that has to go is kept as long as the repository is in it.
+
+Retry of a roll back, and each further Spot fix Undo, looks at each file the first try rewound and compares it with what
+the roll backs left there: the `start` of this step, or that of an older step which was rolled back after it.
+
+- The same, or as the `start` of this step has it: it counts as rewound. A file that an older step took further back is not
+  touched again.
+- The version of this step is back: it is rewound again.
+- Anything else: the file is kept and named as changed after the roll back. It holds nothing up, since its part was done,
+  and it stays in `rewoundPaths`, so that Redo still has it when the change is taken back. Only something else at the name
+  of a folder whose files are not all back yet still counts as in the way.
+
+A restore writes a copy beside the file (`.regatta-<12 hex>.tmp`) and then puts it in place. After a crash the next start
+removes such copies from the folders of the unfinished operation, before anything takes them for a file of the user.
 
 Before writing, take `pre = snapshot("before roll back")` so nothing is ever lost. After writing,
 read every rewound file back and compare bytes; any mismatch is reported. The result lists each file
