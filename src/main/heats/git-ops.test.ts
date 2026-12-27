@@ -31,6 +31,7 @@ import {
   mergeHeadExists,
   operationInProgress,
   parseShortstat,
+  repoTop,
   tryGit
 } from './git-ops'
 
@@ -49,8 +50,8 @@ function temp(prefix: string): string {
 }
 
 /** A repository with one commit, a test file and a guard file. */
-function makeRepo(): string {
-  const dir = temp('regatta-heat-repo-')
+function makeRepo(dir = temp('regatta-heat-repo-')): string {
+  mkdirSync(dir, { recursive: true })
   sh(['init', '-b', 'main'], dir)
   mkdirSync(join(dir, 'test'), { recursive: true })
   writeFileSync(join(dir, 'test', 'cart.test.js'), CART)
@@ -332,6 +333,20 @@ function tmpIsCaseInsensitive(): boolean {
   writeFileSync(join(dir, 'Probe'), 'x')
   return existsSync(join(dir, 'pROBE'))
 }
+
+describe('Git path output', () => {
+  it('does not trim a trailing space from the repository path', async () => {
+    const parent = temp('regatta-heat-space-')
+    const repo = makeRepo(join(parent, 'repo '))
+    const decoy = makeRepo(join(parent, 'repo'))
+    writeFileSync(join(decoy, 'test', 'cart.test.js'), "it('decoy', () => { expect(1).toBe(1) })\n")
+    sh(['add', '.'], decoy)
+    sh([...IDENTITY, 'commit', '-m', 'decoy'], decoy)
+
+    expect(await countTestsAt(repo, 'HEAD')).toEqual({ 'test/cart.test.js': { cases: 2, assertions: 2 } })
+    expect(await repoTop(repo)).toBe(repo)
+  })
+})
 
 describe('ignoredCollisions', () => {
   const ignore = (repo: string, text: string): void => writeFileSync(join(repo, '.gitignore'), text)

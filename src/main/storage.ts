@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process'
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { EmptyTrashResult, LeftoverWorktree, LicenseNotice, StorageItem, StorageReport } from '../shared/types'
-import { COULD_NOT_CHECK, TRASH_DIR_NAME, TRASH_LOCK_REASON, emptyTrash, inUseInside, listTrash, mapLimit, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
+import { COULD_NOT_CHECK, TRASH_DIR_NAME, TRASH_LOCK_REASON, emptyTrash, inUseInside, listTrash, mapLimit, sandboxGitArgs, stripGitNewline, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
 import { withRepoLock } from './heats/repo-lock'
 import { withoutRepoRouting } from './env'
 
@@ -265,7 +265,7 @@ interface RepositoryLookup {
  */
 async function findRepository(real: string): Promise<RepositoryLookup> {
   const common = await runGit(['rev-parse', '--git-common-dir'], real)
-  const printed = common.failed ? '' : common.stdout.trim()
+  const printed = common.failed ? '' : stripGitNewline(common.stdout)
   if (!printed) return whyNoRepository(real, firstLine(common.stderr))
   const repo = repositoryOf(isAbsolute(printed) ? printed : resolve(real, printed))
 
