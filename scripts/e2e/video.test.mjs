@@ -64,10 +64,10 @@ async function pictureOnScreen(t, area) {
       const sx = width / args.viewport.w
       const sy = height / args.viewport.h
       const bitmap = image.toBitmap()
-      const x0 = Math.max(0, Math.floor(args.area.x * sx))
-      const x1 = Math.min(width, Math.ceil((args.area.x + args.area.w) * sx))
-      const y0 = Math.max(0, Math.floor(args.area.y * sy))
-      const y1 = Math.min(height, Math.ceil((args.area.y + args.area.h) * sy))
+      const x0 = Math.max(0, Math.ceil(args.area.x * sx))
+      const x1 = Math.min(width, Math.floor((args.area.x + args.area.w) * sx))
+      const y0 = Math.max(0, Math.ceil(args.area.y * sy))
+      const y1 = Math.min(height, Math.floor((args.area.y + args.area.h) * sy))
       let minX = x1
       let maxX = -1
       let minY = y1
