@@ -361,6 +361,14 @@ function isInside(parent: string, child: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`)
 }
 
+/**
+ * The folder by the one name it has on disk, with links resolved. A Mac's disk opens it under others too: with other
+ * capitals, or with an accent stored another way. Plain `realpathSync` keeps the name it was asked with.
+ */
+function onDisk(path: string): string {
+  return realpathSync.native(path)
+}
+
 function related(a: string, b: string): boolean {
   return isInside(a, b) || isInside(b, a)
 }
@@ -830,7 +838,7 @@ export class Checkpoints {
     const base = resolve(this.getBaseDir())
     try {
       mkdirSync(base, { recursive: true })
-      return realpathSync(base)
+      return onDisk(base)
     } catch (err) {
       throw new CheckpointError(`Checkpoint storage ${base} is not usable: ${errText(err)}`)
     }
@@ -1384,10 +1392,12 @@ export class Checkpoints {
   private ensureLoaded(): void {
     if (this.loaded) return
     this.loaded = true
-    const base = this.getBaseDir()
+    let base = this.getBaseDir()
     if (!existsSync(base)) return
     let entries
     try {
+      // By the same name as in `realBase`: a store under two names would lose what was saved before at the next step.
+      base = onDisk(base)
       entries = readdirSync(base, { withFileTypes: true })
     } catch (err) {
       this.log(`Could not read the checkpoint storage ${base}`, err)
@@ -1533,7 +1543,7 @@ export class Checkpoints {
     }
     let root: string
     try {
-      root = realpathSync(resolve(cwd))
+      root = onDisk(resolve(cwd))
     } catch (err) {
       return track(make('', '', '', new CheckpointError(`Checkpoints are off: the folder ${resolve(cwd)} cannot be read (${errText(err)})`)))
     }
@@ -1645,7 +1655,7 @@ export class Checkpoints {
   prepare(sessionId: string, cwd: string): Promise<void> {
     let root: string
     try {
-      root = realpathSync(resolve(cwd))
+      root = onDisk(resolve(cwd))
     } catch (err) {
       this.log(`Could not record ${cwd} ahead of its first step`, err)
       return Promise.resolve()
@@ -1977,9 +1987,19 @@ export class Checkpoints {
     this.ensureLoaded()
     const step = this.allSteps.get(stepId)
     if (!step) return Promise.reject(new Error(`Checkpoint step ${stepId} not found`))
-    return this.queueFor(step.shadowDir).enqueue(() => this.restore(step, dir, deleteAll, retry))
+    return this.queueFor(this.newStoreOf(step)).enqueue(() => this.restore(step, dir, deleteAll, retry))
   }
 
+  /** Up to 0.1.5 a folder had a store for each name it was opened with. Work in it waits for one queue, that of the store it has now. */
+  private newStoreOf(step: StoredStep): string {
+    try {
+      return this.shadowDirFor(this.realBase(), onDisk(step.cwd))
+    } catch {
+      return step.shadowDir
+    }
+  }
+
+  /** Whether an agent works in `root`, or in a folder around or inside it. */
   private anyActive(root: string): boolean {
     for (const reg of this.regs) if (related(reg.root, root)) return true
     return false
@@ -2509,9 +2529,11 @@ export class Checkpoints {
     }
 
     let root: string
+    let folder: string
     let base: string
     try {
       root = realpathSync(step.cwd)
+      folder = onDisk(root)
       base = this.realBase()
       if (step.rootId && (root !== step.cwd || rootIdOf(root) !== step.rootId)) {
         return refuse('Nothing was changed: the project folder is not the one this step was recorded in (it was moved, replaced or is now a link).')
@@ -2519,8 +2541,8 @@ export class Checkpoints {
     } catch (err) {
       return refuse(`Nothing was changed: the folder ${step.cwd} cannot be read (${errText(err)}).`)
     }
-    if (isInside(base, root)) return refuse("Nothing was changed: this folder is inside Regatta's checkpoint storage.")
-    if (this.anyActive(root)) return refuse(ACTIVE_REASON)
+    if (isInside(base, folder)) return refuse("Nothing was changed: this folder is inside Regatta's checkpoint storage.")
+    if (this.anyActive(folder)) return refuse(ACTIVE_REASON)
 
     const ctx = this.ctxFor(root, step.shadowDir, base)
     ctx.rootId = step.rootId
@@ -2805,7 +2827,7 @@ export class Checkpoints {
         } catch (err) {
           return refuse(`Nothing was changed: Regatta could not save a safety copy first (${errText(err)}).`)
         }
-        if (this.anyActive(root)) return refuse(ACTIVE_REASON)
+        if (this.anyActive(folder)) return refuse(ACTIVE_REASON)
         const deletes = eligible.filter((i) => (i.to.kind === 'absent' || i.to.kind === 'dir') && i.cur.kind !== 'absent').length
         const creates = eligible.filter((i) => i.to.kind !== 'absent' && i.to.kind !== 'dir' && i.cur.kind === 'absent').length
         // Right for an agent that began in an empty folder, but the worst that can happen if the record were wrong.

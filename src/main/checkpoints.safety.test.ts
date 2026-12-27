@@ -2,6 +2,7 @@
 // Finding numbers match the review (1 to 15); finding 16 (hooks as step boundaries) is tested in sessions.steps.test.ts.
 
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -84,6 +85,12 @@ async function turn(c: Checkpoints, sessionId: string, cwd: string, label: strin
   const step = c.list(sessionId).find((s) => s.label === label)
   if (!step) throw new Error(`no step recorded for ${label}`)
   return step
+}
+
+/** On a disk that takes two names for one, as a Mac's does: the folder under its other name. Null on any other disk. */
+function otherName(dir: string, name: string, other: string): string | null {
+  mkdirSync(join(dir, name))
+  return existsSync(join(dir, other)) ? join(dir, other) : null
 }
 
 function shadowDirOf(base: string): string {
@@ -1410,5 +1417,82 @@ describe('a folder exchanged with a file, when the user did something before Rol
       expect(readFileSync(join(cwd, 'data/code'), 'utf8')).toBe('code')
       expect(readFileSync(join(cwd, 'page'), 'utf8')).toBe('before')
     })
+  })
+})
+
+describe('one folder under two names', () => {
+  const put = (cwd: string, files: Record<string, string>): void => {
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(cwd, name), text)
+  }
+  const tree = (cwd: string): Record<string, string> => Object.fromEntries(readdirSync(cwd).map((name) => [name, readFileSync(join(cwd, name), 'utf8')]))
+  const NAMES: [string, string, string][] = [
+    ['other capitals', 'Work', 'work'],
+    ['an accent stored another way', 'caf\u00e9', 'cafe\u0301'],
+    ['an accent stored another way round', 'cafe\u0301', 'caf\u00e9']
+  ]
+
+  it('keeps the history when the storage is reached through a link', async () => {
+    const cwd = workspace({ page: 'one' })
+    const link = join(temp('regatta-link-'), 'store')
+    const base = temp('regatta-base-')
+    symlinkSync(base, link)
+    const first = await turn(make({}, link).c, 's1', cwd, 'first', () => put(cwd, { page: 'two' }))
+    const { c } = make({}, link)
+    const second = await turn(c, 's1', cwd, 'second', () => put(cwd, { page: 'three' }))
+    const { c: again } = make({}, link)
+    expect(again.list('s1').map((s) => s.id)).toEqual([second.id, first.id])
+    expect((await again.rollback(second.id)).verified).toBe(true)
+    expect((await again.rollback(first.id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual({ page: 'one' })
+  })
+
+  it.each(NAMES)('has one store, and sees that two agents work in it, with %s', async (_, name, other) => {
+    const parent = realpathSync(temp('regatta-ws-'))
+    const second = otherName(parent, name, other)
+    if (!second) return
+    const cwd = join(parent, name)
+    put(cwd, { page: 'one', notes: 'one' })
+    const { c, base } = make()
+    const done = await turn(c, 's1', cwd, 'before', () => put(cwd, { notes: 'two' }))
+    await c.stepStart('s1', 'fake', cwd, 'one')
+    await c.stepStart('s2', 'fake', second, 'two')
+    put(cwd, { page: 'of the second agent' })
+    // The second agent is still working in the folder.
+    await c.stepEnd('s1')
+    expect(c.list('s1')[0]).toMatchObject({ shared: true })
+    expect((await c.rollback(done.id)).refused).toContain('An agent is still working in this folder')
+    await c.stepEnd('s2')
+    expect(readdirSync(base)).toHaveLength(1)
+    expect(readFileSync(join(shadowDirOf(base), 'cwd.txt'), 'utf8').trim()).toBe(cwd)
+  })
+
+  it.each(NAMES)('still rolls back what an older version saved under the other name, with %s', async (_, name, other) => {
+    const parent = realpathSync(temp('regatta-ws-'))
+    const second = otherName(parent, name, other)
+    if (!second) return
+    const cwd = join(parent, name)
+    put(cwd, { page: 'one', notes: 'one' })
+    const { c, base } = make()
+    const old = await turn(c, 's1', cwd, 'old', () => put(cwd, { page: 'two' }))
+    // The store as 0.1.5 made it for a project opened under its other name.
+    const key = (path: string): string => createHash('sha1').update(path).digest('hex').slice(0, 12)
+    renameSync(join(base, key(cwd)), join(base, key(second)))
+    const store = join(base, key(second))
+    writeFileSync(join(store, 'cwd.txt'), second)
+    const steps = join(store, 'steps.json')
+    writeFileSync(steps, JSON.stringify((JSON.parse(readFileSync(steps, 'utf8')) as object[]).map((s) => ({ ...s, cwd: second }))))
+    rmSync(`${steps}.bak`, { force: true })
+
+    const { c: again } = make({}, base)
+    const fresh = await turn(again, 's1', second, 'new', () => put(cwd, { notes: 'two' }))
+    expect(again.list('s1').map((s) => s.id)).toEqual([fresh.id, old.id])
+    await again.stepStart('s2', 'fake', cwd, 'working')
+    expect((await again.rollback(old.id)).refused).toContain('An agent is still working in this folder')
+    await again.stepEnd('s2')
+    expect((await again.rollback(old.id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual({ page: 'one', notes: 'two' })
+    expect((await again.redo(old.id)).verified).toBe(true)
+    // An older version finds all of it again, too.
+    expect(make({}, base).c.list('s1').map((s) => s.id)).toEqual([fresh.id, old.id])
   })
 })
