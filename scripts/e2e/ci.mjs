@@ -52,7 +52,7 @@ export const SECONDS = {
   tasks: 19,
   themes: 19,
   thread: 8,
-  video: 61,
+  video: 74,
   'video-render': 17,
   worktrees: 9,
   world: 17
