@@ -75,6 +75,10 @@ export interface RollbackFile extends StepFile {
   note: string
   /** The file could not be written (a disk or git failure), as opposed to being kept because the user edited it. */
   error?: boolean
+  /** Kept because it changed after its part was rolled back. Nothing waits for it. */
+  since?: boolean
+  /** What was on disk when Spot fix Undo first kept it, to see at a later try whether the user did something about it. */
+  state?: string
 }
 
 export interface RollbackResult {
@@ -86,6 +90,8 @@ export interface RollbackResult {
   summary: string
   /** Set when nothing was changed because the request was refused; the text is the reason. */
   refused?: string
+  /** Everything else is done and matched. The text names the folders that stay because of something the user changed, and what to do. */
+  heldBack?: string
   /** Refused only until the user agrees: the roll back would delete this many files, nearly all there are in the folder. */
   deletes?: number
   /** Which operation this result belongs to; Retry continues the same direction. */
