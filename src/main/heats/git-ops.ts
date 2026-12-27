@@ -2439,8 +2439,8 @@ function describeProcessesInside(users: readonly { pid: number }[]): string[] {
   })
 }
 
-/** The programs using something inside `entryPath`, for the Storage list. */
-async function inUseInside(entryPath: string): Promise<string[]> {
+/** The programs using something inside `entryPath`, by name and pid. Not empty when that cannot be told. */
+export async function inUseInside(entryPath: string): Promise<string[]> {
   try {
     return describeProcessesInside(await processesInside(entryPath, isCaseInsensitive(entryPath)))
   } catch {
