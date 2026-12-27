@@ -159,25 +159,36 @@ rolled back, the file stays and the result names the step. The other files go ba
   work of that agent, although it looks like the version of the first.
 - A later change that the user took back by hand is not on disk any more, so it holds nothing up. What the user changed is
   kept as before, and called that.
-- "Later" goes by the time the steps began. Steps of other stores of the folder count, and those of folders inside and
-  around it. What they left is asked from git as one list of names per store, by blob id, without reading a file. If a store
+- "Later" is the order in which the steps were recorded, not the clock, which can be changed. Each step gets a number when it
+  is saved (`order`), and a roll back notes the next one (`rolledBackOrder`). Within one store that decides.
+- Steps of other stores of the folder count, and those of folders inside and around it. Two stores have no common order that is
+  certain, for example with a second Regatta. There a step came before only when both the number and the clock say so.
+- When it cannot be told, the other step counts as later. A file that is kept without need is still there. One that is
+  overwritten is not.
+- What the other steps left is asked from git as one list of names per store, by blob id, without reading a file. If a store
   cannot answer, the files its later steps changed stay.
+- A later turn that could not be recorded has no files to compare. It holds nothing up, since then nothing could be rolled back
+  any more, but the preview and the result name it (`unrecorded`), and it is in the list of the project.
 - The step remembers which files it waits for (`laterPaths`). When the later step is rolled back, Retry gives back the rest.
   Until then the step names the newest one that holds them. When that one is not kept any more, it only offers Retry.
 - Redo goes the other way. If an older step that changed the same file is rolled back too, the redo is refused and names it:
-  that one first. What a step made that began after the roll back stays. A redo that could put nothing back leaves the step
-  rolled back, so that it can be tried again.
+  that one first. What a step made that began after the roll back stays. The step remains rolled back for the files a redo
+  left to a later step, so Retry can finish it once that one is rolled back.
 
 Why not refuse a step in the middle altogether: often the later steps have nothing to do with it, and the user would have to
 undo a good day of work to get rid of one bad step. Why not write over the later version after a question: Redo of the older
 step could not bring the later one back, only the hidden safety copy has it.
 
 **The preview** is the roll back itself, stopped before the safety copy: the same lookups and checks, so it cannot say
-something else than what then happens. It changes no file of the project and no step. The roll back gets the list of files
-the user agreed to. If another one would change by then, all of it is refused.
+something else than what then happens. It reads the saved copies too, so a damaged one is found here. It changes no file of
+the project and no step. The roll back gets the list of files the user agreed to. If another one would change by then, all of
+it is refused.
 
-`rolledBackAt` and `laterPaths` are new in `steps.json`. A list without them works as before, and an older Regatta leaves
-them out: there the step counts as rolled back, with Redo.
+`order`, `rolledBackAt`, `rolledBackOrder`, `unsure` and `laterPaths` are new in `steps.json`. Versions up to 0.1.7 do not know
+them, and drop them when they save the list. Such a list was sorted by the time the steps ended, so their place in it gives
+the order (`order` of 0 and less). A step whose times overlap those of its neighbours there is `unsure`: it counts as later
+than any other step of such a list. When the time of a roll back is missing, a redo counts every step as later that is not
+surely older than the step itself: of the same store, before it in the list, and over before it began.
 
 Before writing, take `pre = snapshot("before roll back")` so nothing is ever lost. After writing,
 read every rewound file back and compare bytes; any mismatch is reported. The result lists each file
@@ -198,7 +209,7 @@ restart, in one list, since the order matters for a roll back. Each says which a
 pane without steps of its own opens on that list. Quick actions (Cmd+K) has it too, for the project folder, without a pane.
 Only what is in `steps.json` is read for it. A step that could not be saved is in it too, and says so. A lane or another folder
 has its own list. But a step of a folder inside or around this one is listed here as well, with that folder, when it changed the
-same files: a roll back can name it as the one that goes first, and never names a step that is not in the list.
+same files, or when it is a later one that could not be recorded: a roll back never names a step that is not in the list.
 
 A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than 50 MB) and 2 more.
 A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the waiting colour

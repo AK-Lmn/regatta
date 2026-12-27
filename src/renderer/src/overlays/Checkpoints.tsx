@@ -198,6 +198,11 @@ function StepRow({
           <p role="status" data-testid="checkpoint-plan" className={cx('text-[12px] leading-relaxed', plan?.refused ? 'text-st-waiting' : 'text-muted')}>
             {plan?.refused ?? planned?.text ?? 'Checking the files…'}
           </p>
+          {plan?.unrecorded && (
+            <p data-testid="checkpoint-unrecorded" className="mt-1 text-[12px] leading-relaxed text-st-waiting [overflow-wrap:anywhere]">
+              {plan.unrecorded}
+            </p>
+          )}
           {planned && (
             <div className="mt-2 border-t border-line pt-1.5">
               {plan!.files.map((f) => (
@@ -260,9 +265,14 @@ function ResultCard({
     )
   }
   return (
-    <div ref={card} tabIndex={-1} role="group" aria-label={result.summary} data-testid="checkpoint-result" className="mb-1 outline-none rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
+    <div ref={card} tabIndex={-1} role="group" aria-label={[result.summary, result.unrecorded].filter(Boolean).join('. ')} data-testid="checkpoint-result" className="mb-1 outline-none rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
       <p className="text-[12.5px] font-medium text-fg">{result.summary}</p>
       {result.verified && <p className="mt-0.5 text-[11px] text-st-idle">Every rewound file was read back and matched.</p>}
+      {result.unrecorded && (
+        <p data-testid="checkpoint-unrecorded" className="mt-0.5 text-[11.5px] leading-relaxed text-st-waiting [overflow-wrap:anywhere]">
+          {result.unrecorded}
+        </p>
+      )}
       <div className="mt-2 border-t border-line pt-1.5">
         {result.files.map((f) => (
           <FileRow key={f.path} file={f} />

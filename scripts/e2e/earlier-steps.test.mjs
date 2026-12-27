@@ -1,6 +1,6 @@
 // Checkpoints after a restart: the steps of yesterday's panes are listed for the project and come off in order.
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { launch } from './lib.mjs'
@@ -121,6 +121,32 @@ export default async function earlierSteps() {
         await step(label).locator('[data-testid=checkpoint-rollback]').waitFor({ timeout: 8000 })
       }
       t.check('both steps are back', read('page.html') === 'three' && read('style.css') === 'two' && read('logo.svg') === 'new')
+    })
+
+    await t.step('a later turn that could not be recorded is named', async () => {
+      await win.keyboard.press('Escape')
+      await win.waitForSelector('[data-testid=checkpoints-panel]', { state: 'detached', timeout: 5000 })
+      const base = join(profile, 'checkpoints')
+      const lock = join(base, readdirSync(base)[0], 'index.lock')
+      await t.typeInto(0, 'fix the menu')
+      await t.waitForState(0, 'working', 6000)
+      await win.waitForTimeout(1200)
+      // Another git holds the index until the turn is over.
+      writeFileSync(lock, '')
+      await t.waitForState(0, 'idle', 12000)
+      await win.locator('[data-testid=pane] button[aria-label="Pane actions"]').first().click()
+      await win.locator('[data-testid=pane] button', { hasText: 'Checkpoints' }).first().click()
+      await win.locator('[data-testid=checkpoint-blocked]', { hasText: 'Checkpoint failed' }).waitFor({ timeout: 15000 })
+      rmSync(lock)
+      await win.locator('[data-testid=checkpoints-project]').click()
+      await ask('add a footer')
+      const said = (await win.locator('[data-testid=checkpoint-unrecorded]').allInnerTexts()).join(' | ')
+      t.check('the preview names it', said.startsWith('"fix the menu" ran later and could not be recorded'), said)
+      await t.shot('05-not-recorded')
+      await confirm('Rewound 1 of 1 files')
+      t.check('it held nothing up', read('page.html') === 'two')
+      const card = await win.locator('[data-testid=checkpoint-result] [data-testid=checkpoint-unrecorded]').innerText()
+      t.check('the result names it too', card === said, card)
     })
   } finally {
     if (t) results.push(...(await t.close()))

@@ -105,6 +105,8 @@ export interface RollbackResult {
   heldBack?: string
   /** Refused only until the user agrees: the roll back would delete this many files, nearly all there are in the folder. */
   deletes?: number
+  /** Later turns ran here whose changes were not recorded, so no file can be kept for them. One sentence that names them. */
+  unrecorded?: string
   /** Which operation this result belongs to; Retry continues the same direction. */
   direction?: 'rollback' | 'redo'
 }
