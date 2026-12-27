@@ -1,7 +1,7 @@
 // Git helpers for heats, against real repositories in temp folders.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -344,7 +344,8 @@ describe('Git path output', () => {
     sh([...IDENTITY, 'commit', '-m', 'decoy'], decoy)
 
     expect(await countTestsAt(repo, 'HEAD')).toEqual({ 'test/cart.test.js': { cases: 2, assertions: 2 } })
-    expect(await repoTop(repo)).toBe(repo)
+    // Git prints the real path; the temporary folder of macOS is behind a link.
+    expect(await repoTop(repo)).toBe(realpathSync(repo))
   })
 })
 
