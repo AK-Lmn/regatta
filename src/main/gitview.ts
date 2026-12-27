@@ -733,8 +733,9 @@ export async function gitDiff(cwd: string, path: string, staged: boolean): Promi
 
   if (staged || !untracked) {
     // The old path of a rename joins the request so git can show one rename; outside the folder it is left out.
+    // A staged gitlink will be committed even when submodule.<name>.ignore hides it from diff.
     const args = staged
-      ? ['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--', path, ...stagedSources(entry!).filter((p) => !leavesFolder(p))]
+      ? ['diff', '--cached', '--ignore-submodules=none', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--', path, ...stagedSources(entry!).filter((p) => !leavesFolder(p))]
       : ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--', path]
     const result = await run(args, cwd, { maxBytes: MAX_DIFF_SIZE + 1 })
     if (result.timedOut || result.stuck) throw new Error(`git diff took too long and was stopped${result.stuck ? STUCK_NOTE : ''}`)

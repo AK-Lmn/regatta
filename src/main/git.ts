@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, rmdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { withoutRepoRouting } from './env'
-import { createBranchIfFree, deleteOwnedBranch, GIT_TIMEOUT_MS, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
+import { createBranchIfFree, deleteOwnedBranch, GIT_TIMEOUT_MS, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity, worktreeProjectFolder } from './heats/git-ops'
 import { withRepoLock } from './heats/repo-lock'
 import type { GitChange, GitStatus, WorktreeInfo } from '../shared/types'
 
@@ -201,10 +201,7 @@ async function addPaneWorktree(root: string, folder: string): Promise<WorktreeIn
     try {
       await git(['worktree', 'add', path, branch], root, undefined, ADD_TIMEOUT_MS)
       const prefix = (await git(['rev-parse', '--show-prefix'], root)).replace(/\r?\n$/, '')
-      const cwd = join(path, prefix)
-      // A project folder git does not track yet is not in the new worktree.
-      mkdirSync(cwd, { recursive: true })
-      return { path, cwd: resolve(cwd), branch }
+      return { path, cwd: worktreeProjectFolder(path, prefix), branch }
     } catch (err) {
       const said = err instanceof Error ? err.message : String(err)
       // What went wrong first is what the person needs to know, also when clearing up fails.

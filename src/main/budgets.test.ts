@@ -171,6 +171,45 @@ describe('BudgetGuard', () => {
     expect(result.refused).toContain('1100 of 1000')
   })
 
+  it('keeps unreadable folder names out of activity and refusal text shared with other agents', async () => {
+    const folder = join(dataDir, 'private-account')
+    const { guard } = makeGuard({
+      usage: async () => emptySummary({ incomplete: ['codex'], unreadable: { codex: folder } })
+    })
+    guard.set('codex', 1000)
+    const activity: string[] = []
+    const result = await guard.wrap(vi.fn())(makeOpts('codex', { onActivity: (line) => activity.push(line) })).done
+    expect(activity).toHaveLength(1)
+    for (const text of [activity[0], result.refused]) {
+      expect(text).toContain('could not read all usage')
+      expect(text).not.toContain(folder)
+      expect(text).toContain('Settings')
+    }
+  })
+
+  it('keeps a partial flag with the cached budget total until the next complete scan', async () => {
+    let clock = NOW
+    let partial = true
+    const { guard, emitted } = makeGuard({
+      now: () => clock,
+      usage: async () => emptySummary({
+        checkedAt: clock,
+        agents: [{ agent: 'claude', runs: 1, tokensToday: 100, tokensMonth: 100, daily: [], reported: true }],
+        incomplete: partial ? ['claude'] : []
+      })
+    })
+    guard.set('claude', 1000)
+    await guard.states()
+    emitted.length = 0
+    partial = false
+    clock += 10_000
+    expect((await guard.states())[0]).toMatchObject({ usedToday: 100, incomplete: true })
+    clock += 51_000
+    expect((await guard.states())[0]?.incomplete).toBeFalsy()
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]?.[0]?.incomplete).toBeFalsy()
+  })
+
   it('caches deps.usage() for 60 seconds', async () => {
     let clock = NOW
     let calls = 0

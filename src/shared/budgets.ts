@@ -14,5 +14,7 @@ export interface BudgetState {
   agent: AgentKind
   budget: number
   usedToday: number
+  /** This total came from a partial scan, independent of the latest Settings refresh. */
+  incomplete?: boolean
   level: BudgetLevel
 }

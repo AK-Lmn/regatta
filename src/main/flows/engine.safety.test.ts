@@ -4,7 +4,7 @@
 // files; git, the shell and the programs left running are real.
 // The other half is in engine.safety.more.test.ts, so that CI can run both halves at the same time.
 
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { Flow, FlowRun } from '../../shared/flows'
@@ -396,6 +396,27 @@ describe('a project opened below the top of the repository', () => {
     commit(h.repo, { 'pkg/package.json': '{"name":"pkg"}\n' }, 'add pkg')
     return { h, inner: new FlowEngine({ ...h.deps, root: () => join(h.repo, 'pkg') }) }
   }
+
+  it.each(['agent', 'check'])('refuses a committed link before an isolated %s step', async (kind) => {
+    const h = writerHarness()
+    const other = temp('regatta-flow-other-')
+    const project = join(h.repo, 'pkg')
+    symlinkSync(other, project)
+    sh(['add', 'pkg'], h.repo)
+    sh([...IDENTITY, 'commit', '-m', 'link another project'], h.repo)
+    unlinkSync(project)
+    mkdirSync(project)
+
+    const inner = new FlowEngine({ ...h.deps, root: () => project })
+    const step = kind === 'agent' ? agentStep('s1') : checkStep('s1', 'echo checked > DONE.txt')
+    const saved = inner.save(makeFlow({ steps: [step] }))
+    await inner.run(saved.id)
+    await waitFor('the run to finish', () => inner.runs()[0]?.endedAt != null)
+    expect(readdirSync(other)).toEqual([])
+    expect(h.cwds).toEqual([])
+    expect(inner.runs()[0]?.status).toBe('failed')
+    expect(inner.runs()[0]?.steps[0]?.output).toContain('symlink')
+  }, LONG)
 
   it('works in the matching folder of the worktree, and the merged files land in the project folder', async () => {
     const { h, inner } = packageHarness({ claude: SCENARIOS['writer']! })

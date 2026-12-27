@@ -143,7 +143,7 @@ export function UsageSection(): React.JSX.Element {
     void bridge
       .invoke('usage:summary')
       .then((next) => setSummary(next))
-      .catch(() => setSummary({ agents: [], limits: [], checkedAt: Date.now() }))
+      .catch(() => setSummary(null))
       .finally(() => setBusy(false))
   }, [])
 
@@ -189,7 +189,10 @@ export function UsageSection(): React.JSX.Element {
       </div>
 
       <div className="mt-3 space-y-1.5" data-testid="usage-cards">
-        {cards.map((card) => (
+        {!summary && !busy && (
+          <p role="alert" className="text-[12.5px] text-st-waiting">Could not load usage. Click Refresh to try again.</p>
+        )}
+        {summary && cards.map((card) => (
           <AgentCard
             key={card.agent.kind}
             agent={card.agent}
@@ -200,7 +203,7 @@ export function UsageSection(): React.JSX.Element {
         ))}
       </div>
 
-      {cards.length === 0 && (
+      {summary && cards.length === 0 && (
         <p className="mt-3 text-[12.5px] leading-relaxed text-muted">
           No CLI records yet. Start an agent and its runs show up here.
         </p>

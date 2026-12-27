@@ -1,7 +1,7 @@
 // Worktree helpers against real git repositories in temp folders.
 
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -112,6 +112,25 @@ exec '${realGit}' "$@"
 })
 
 describe('createWorktree in a project below the top of its repository', () => {
+  it.each(['packages', 'packages/app'])('refuses a committed link at %s before making the pane folder', async (name) => {
+    const repo = makeRepo()
+    const other = temp('regatta-other-project-')
+    const link = join(repo, name)
+    mkdirSync(join(link, '..'), { recursive: true })
+    symlinkSync(other, link)
+    sh(['add', '.'], repo)
+    sh([...IDENTITY, 'commit', '-m', 'link another project'], repo)
+    rmSync(link)
+    const project = join(repo, 'packages', 'app')
+    mkdirSync(project, { recursive: true })
+
+    const branch = name === 'packages' ? 'linked-parent' : 'linked-app'
+    await expect(createWorktree(project, branch)).rejects.toThrow(/symlink/)
+    expect(existsSync(join(other, 'app'))).toBe(false)
+    const retired = (await listTrash(worktreesDir())).find((entry) => entry.branch === 'regatta/' + branch)
+    expect(retired).toBeDefined()
+  }, 30000)
+
   it('retires the checkout when a committed file blocks the project folder', async () => {
     const repo = makeRepo()
     const project = join(repo, 'README.md')

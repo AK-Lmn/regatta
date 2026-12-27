@@ -28,7 +28,14 @@ vi.mock('../../../store/sessions', () => ({
 }))
 const replies = vi.hoisted(() => ({}) as Record<string, unknown>)
 vi.mock('../../../lib/bridge', () => ({
-  bridge: { invoke: async (channel: string) => replies[channel], on: () => () => {} }
+  bridge: {
+    invoke: async (channel: string) => {
+      const reply = replies[channel]
+      if (reply instanceof Error) throw reply
+      return reply
+    },
+    on: () => () => {}
+  }
 }))
 
 const usage = (agent: 'claude' | 'codex'): AgentUsage =>
@@ -87,4 +94,23 @@ it('leaves complete usage cards as they were', async () => {
   const html = await show(UsageSection)
   expect(html).not.toContain('Could not read all usage')
   expect(html).toContain('Not reported by this CLI')
+})
+
+it('reports a failed usage request without claiming a successful empty check', async () => {
+  replies['usage:summary'] = new Error('request failed')
+  const html = await show(UsageSection)
+  expect(html).toContain('Could not load usage')
+  expect(html).toContain('usage-refresh')
+  expect(html).not.toContain('Checked ')
+  expect(html).not.toContain('Not reported by this CLI')
+  expect(html).not.toContain('No CLI records yet')
+})
+
+it('warns about a partial budget total even after the separate usage summary recovered', async () => {
+  replies['budgets:states'] = [{ agent: 'claude', budget: 1000, usedToday: 100, level: 'ok', incomplete: true }]
+  const html = await show(() => BudgetsPanel({ summary: summary() }))
+  const row = part(html, 'budget-row-claude', 'budget-row-codex')
+  expect(row).toContain('100 today')
+  expect(row).toContain('Could not read all usage')
+  expect(row).not.toContain('Within budget')
 })
