@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { CheckpointStep, RollbackFile, RollbackResult } from '@shared/checkpoints'
 import { fileLabel, leftOutNote, planText, stepTime, viewResult, viewStep } from './state'
 
@@ -120,7 +120,10 @@ describe('stepTime', () => {
   })
 
   it('knows the day before one that is an hour shorter or longer', () => {
-    for (let day = 1; day <= 28; day++) for (const month of [3, 10, 11]) expect(stepTime(at(2026, month, day), at(2026, month, day + 1, 0))).toContain('Yesterday')
+    vi.stubEnv('TZ', 'America/New_York')
+    // The clocks change on March 8 and November 1.
+    for (const [month, day] of [[3, 7], [3, 8], [10, 31], [11, 1]] as const) expect(stepTime(at(2026, month, day), at(2026, month, day + 1, 0))).toContain('Yesterday')
+    vi.unstubAllEnvs()
   })
 })
 

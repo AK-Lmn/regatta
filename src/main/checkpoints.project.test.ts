@@ -161,7 +161,7 @@ describe('steps come off in order', () => {
   ])('the work of a later step stays when it happens to look like that of this step: %s', async (_, before, after, between) => {
     const { cwd, base, turn } = setup({ other: '1', ...before })
     const one = await turn(cwd, 'one', after)
-    await turn(cwd, 'two', between)
+    const two = await turn(cwd, 'two', between)
     const three = await turn(cwd, 'three', after)
     const { c } = start(base)
     const now = read(cwd, 'page')
@@ -170,6 +170,11 @@ describe('steps come off in order', () => {
     expect(read(cwd, 'page')).toBe(now)
     expect((await c.rollback(three)).verified).toBe(true)
     expect(read(cwd, 'page')).toBe(Object.values(between)[0])
+    // Rolled back, it holds up nothing any more, although its version is the one that comes to light.
+    await c.rollback(two)
+    expect(read(cwd, 'page')).toBe(now)
+    expect((await c.rollback(one)).verified).toBe(true)
+    expect(read(cwd, 'page')).toBe((before as Files)['page'] ?? null)
   })
 
   it('a change of a later step that the user took back by hand is in nobody\'s way', async () => {
