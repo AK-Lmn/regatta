@@ -48,7 +48,7 @@ So I built Regatta around two main ideas: a live multi-pane terminal grid that t
 
 ## Building and Running from Source
 
-You need macOS on Apple Silicon (Intel is untested), Node.js 22.12 or newer, and `git`.
+You need macOS on Apple Silicon (Intel is untested), Node.js 22 (22.22.2 or newer) or 24.15 or newer, and `git`.
 
 ```sh
 git clone https://github.com/draarivpatel-ui/regatta.git
