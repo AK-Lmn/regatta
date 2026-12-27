@@ -11,8 +11,14 @@ vi.mock('../../store/accounts', () => ({
 }))
 vi.mock('../../lib/bridge', () => ({ bridge: { invoke: vi.fn() } }))
 
-it('keeps the account menu open for the restart question', () => {
-  const session = { agent: 'claude', status: { state: 'working' } } as SessionInfo
+it.each([
+  ['the agent works', { status: { state: 'working' } }],
+  ['the agent may be at work', { status: { state: 'quiet' } }],
+  ['the agent asks something, and the answer may be half written', { status: { state: 'waiting' } }],
+  ['a prompt is not sent yet', { status: { state: 'idle' }, draft: true }]
+])('keeps the account menu open for the restart question when %s', (_, info) => {
+  confirm.mockClear()
+  const session = { agent: 'claude', ...info } as SessionInfo
   const close = vi.fn()
   const menu = AccountPicker({ session })!.props.children(close)
   menu.props.children[0][0].props.onClick()

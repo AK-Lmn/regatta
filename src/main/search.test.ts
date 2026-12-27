@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { cleanEnv } from './env'
 import { runSearch } from './search'
 
@@ -38,6 +38,13 @@ function toolPath(tool: string): string | null {
 
 const gitPath = toolPath('git')
 const rgPath = toolPath('rg')
+
+function gitOnlyEnv(): Record<string, string> {
+  if (!gitPath) throw new Error('Git is required for the git-grep tests')
+  const bin = makeRoot()
+  symlinkSync(gitPath, join(bin, process.platform === 'win32' ? 'git.exe' : 'git'), 'file')
+  return { ...noRgEnv, PATH: bin }
+}
 
 describe('runSearch: node fallback', () => {
   it('finds literal text with regex characters and skips node_modules', async () => {
@@ -132,6 +139,28 @@ describe('runSearch: node fallback', () => {
     expect(result.matches.map((m) => [m.path, m.line])).toEqual([['a.txt', 2], ['b.txt', 2]])
   })
 
+  it('lets the rest of the app work while it searches', async () => {
+    const root = makeRoot()
+    for (let i = 10; i < 30; i++) writeFileSync(join(root, `${i}.txt`), 'needle\n')
+    // Every look at the clock is 6 ms later, so there is a pause at least at every second file.
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 6))
+    let turns = 0
+    let searching = true
+    const other = (): void => {
+      if (!searching) return
+      turns++
+      setImmediate(other)
+    }
+    setImmediate(other)
+    const result = await runSearch(root, { text: 'needle' }, noRgEnv).finally(() => {
+      searching = false
+      clock.mockRestore()
+    })
+    expect(result.matches.map((m) => m.path)).toEqual(Array.from({ length: 20 }, (_, i) => `${i + 10}.txt`))
+    expect(turns).toBeGreaterThanOrEqual(9)
+  })
+
   it('returns no matches for an empty query', async () => {
     const root = makeRoot()
     writeFileSync(join(root, 'a.txt'), 'needle\n')
@@ -143,13 +172,6 @@ describe('runSearch: node fallback', () => {
 
 describe('runSearch: git grep', () => {
   describe('with git on PATH and rg hidden', () => {
-    function gitOnlyEnv(): Record<string, string> {
-      if (!gitPath) throw new Error('Git is required for the git-grep tests')
-      const bin = makeRoot()
-      symlinkSync(gitPath, join(bin, process.platform === 'win32' ? 'git.exe' : 'git'), 'file')
-      return { ...noRgEnv, PATH: bin }
-    }
-
     it('searches a git repository', async () => {
       const root = makeRoot()
       execFileSync('git', ['init', '-q'], { cwd: root })
@@ -243,6 +265,38 @@ describe('runSearch: git grep', () => {
       expect(result.engine).toBe('git-grep')
       expect(result.matches.map((m) => m.path)).toEqual(['in-root.ts'])
     })
+  })
+})
+
+describe('runSearch: more matches than it shows', () => {
+  it('stops rg after the limit instead of failing when it prints too much', async () => {
+    const bin = makeRoot()
+    const match = JSON.stringify({ type: 'match', data: { path: { text: 'a.txt' }, lines: { text: 'needle\n' }, line_number: 1, submatches: [{ match: { text: 'needle' }, start: 0 }] } })
+    // It never ends by itself.
+    writeFileSync(join(bin, 'rg'), `#!/bin/sh\nexec /usr/bin/yes '${match}'\n`, { mode: 0o755 })
+    const result = await runSearch(makeRoot(), { text: 'needle' }, { ...noRgEnv, PATH: bin })
+    expect([result.engine, result.truncated, result.matches.length]).toEqual(['rg', true, 500])
+    expect(result.matches[499]).toEqual({ path: 'a.txt', line: 1, column: 1, text: 'needle' })
+  })
+
+  it('stops git grep after the limit, with the same first matches in the same order', async () => {
+    const root = makeRoot()
+    execFileSync('git', ['init', '-q'], { cwd: root })
+    writeFileSync(join(root, 'a.txt'), 'needle\n'.repeat(1_800_000))
+    writeFileSync(join(root, 'b.txt'), 'needle\n')
+    const result = await runSearch(root, { text: 'needle', limit: 700 }, gitOnlyEnv())
+    expect([result.engine, result.truncated]).toEqual(['git-grep', true])
+    expect(result.matches).toEqual(Array.from({ length: 700 }, (_, i) => ({ path: 'a.txt', line: i + 1, column: 1, text: 'needle' })))
+  })
+
+  it('does not take line breaks in file names for matches', async () => {
+    const root = makeRoot()
+    execFileSync('git', ['init', '-q'], { cwd: root })
+    for (const name of ['a\n\n\nx.txt', 'b\n\n\nx.txt']) writeFileSync(join(root, name), 'needle\n')
+    for (const [limit, truncated] of [[2, false], [1, true]] as const) {
+      const result = await runSearch(root, { text: 'needle', limit }, gitOnlyEnv())
+      expect([result.truncated, result.matches.length]).toEqual([truncated, limit])
+    }
   })
 })
 
