@@ -454,7 +454,9 @@ describe('recording the folder when a pane opens', () => {
 describe('a snapshot that takes too long', () => {
   it('holds only the first prompt; the next ones wait again once it is through', async () => {
     const gate = deferred()
-    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise, 300)
+    // A wide ceiling: the bound below sits between "sent at once" and "held for the whole ceiling",
+    // so a busy machine cannot fake the wait and a regression cannot hide inside the margin.
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise, 3000)
     const info = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
     const pty = ptys[0]!
     const enters = (): number => pty.write.mock.calls.filter(([data]) => data === '\r').length
@@ -464,7 +466,7 @@ describe('a snapshot that takes too long', () => {
     manager.write(info.id, '\r')
     await flush()
     expect(enters()).toBe(0)
-    await vi.waitUntil(() => enters() === 1)
+    await vi.waitUntil(() => enters() === 1, { timeout: 10000 })
     expect(steps.unprotected.mock.calls[0]?.[1]).toContain('still running after')
     endTurn()
     await vi.waitUntil(() => steps.end.mock.calls.length === 1)
@@ -472,8 +474,8 @@ describe('a snapshot that takes too long', () => {
     const pressed = Date.now()
     manager.write(info.id, 'two')
     manager.write(info.id, '\r')
-    await vi.waitUntil(() => enters() === 2)
-    expect(Date.now() - pressed).toBeLessThan(250)
+    await vi.waitUntil(() => enters() === 2, { timeout: 10000 })
+    expect(Date.now() - pressed).toBeLessThan(1500)
     expect(steps.unprotected.mock.calls[1]?.[1]).toContain('earlier prompt')
     endTurn()
     await vi.waitUntil(() => steps.end.mock.calls.length === 2)
@@ -489,7 +491,7 @@ describe('a snapshot that takes too long', () => {
     slow.resolve()
     await vi.waitUntil(() => enters() === 3)
     expect(steps.unprotected).toHaveBeenCalledTimes(2)
-  })
+  }, 30000)
 })
 
 describe('finding 8: the opening snapshot comes before submitted input', () => {

@@ -228,20 +228,35 @@ function pidIn(dir: string): number {
 describe('stopping a command', () => {
   it('leaves no child alive after a timeout', async () => {
     const dir = temp()
-    const result = await runShell('sleep 300 & echo $! > child.pid; wait', { cwd: dir, env: ENV, timeoutMs: 300 })
+    const running = runShell('sleep 300 & echo $! > child.pid; wait', { cwd: dir, env: ENV, timeoutMs: 5000 })
+    // Wait for the child to exist, however long this machine takes to start a shell; the timeout is only a ceiling.
+    for (let i = 0; i < 200 && !(existsSync(join(dir, 'child.pid')) && readFileSync(join(dir, 'child.pid'), 'utf8').trim()); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const pid = pidIn(dir)
+    expect(alive(pid)).toBe(true)
+    const result = await running
     expect(result.timedOut).toBe(true)
     expect(result.code).toBeNull()
-    const pid = pidIn(dir)
     expect(await gone(pid)).toBe(true)
   }, 30000)
 
   it('kills a child that ignores SIGTERM after the grace period, and only then resolves', async () => {
     const dir = temp()
     const started = Date.now()
-    const result = await runShell('trap "" TERM; sleep 300 & echo $! > child.pid; wait', { cwd: dir, env: ENV, timeoutMs: 300 })
+    const running = runShell('trap "" TERM; sleep 300 & echo $! > child.pid; wait', { cwd: dir, env: ENV, timeoutMs: 4000 })
+    // Wait for the child to exist, however long this machine takes to start a shell; the timeout is only a ceiling.
+    for (let i = 0; i < 150 && !(existsSync(join(dir, 'child.pid')) && readFileSync(join(dir, 'child.pid'), 'utf8').trim()); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const pid = pidIn(dir)
+    expect(alive(pid)).toBe(true)
+    const result = await running
     expect(result.timedOut).toBe(true)
-    expect(Date.now() - started).toBeGreaterThanOrEqual(3000)
-    expect(await gone(pidIn(dir), 2000)).toBe(true)
+    // The grace period is 3000 ms (KILL_GRACE_MS). The bound sits between the timeout and timeout + grace,
+    // so resolving before the grace period still fails, on a machine of any speed.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(6000)
+    expect(await gone(pid, 2000)).toBe(true)
   }, 30000)
 
   it('stops a check and its children when the caller cancels', async () => {
