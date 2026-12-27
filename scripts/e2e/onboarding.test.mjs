@@ -1,9 +1,10 @@
 // First-run welcome: shows on first launch, walks three steps, closes, stays closed
-// on relaunch, and reopens from Settings > General.
+// on relaunch, and reopens from Settings > General. With no agent installed, it shows how to install
+// one and finds it without a restart.
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { launch } from './lib.mjs'
+import { AGENT_COMMANDS, installStandin, launch } from './lib.mjs'
 
 export default async function onboarding() {
   const t = await launch('onboarding', { welcome: true })
@@ -87,5 +88,43 @@ export default async function onboarding() {
     t2.check('escape closes the welcome', true)
   })
 
-  return [...firstRun, ...(await t2.close())]
+  const relaunch = await t2.close()
+
+  const t3 = await launch('onboarding', { welcome: true, missingAgents: AGENT_COMMANDS })
+  const w3 = t3.win
+  await w3.setViewportSize({ width: 1100, height: 760 })
+  await t3.step('without an agent, the welcome says how to install one', async () => {
+    await w3.waitForSelector('[data-testid=welcome-step-1]', { timeout: 10000 })
+    const commands = await w3.locator('[data-testid^=welcome-install-]').count()
+    t3.check('every missing agent has an install command', commands === AGENT_COMMANDS.length, `${commands} commands`)
+    const others = await w3.locator('[data-testid=welcome-install-shell], [data-testid=welcome-install-fake]').count()
+    t3.check('Terminal and the test agent have none', others === 0)
+    await t3.shot('05-no-agent')
+  })
+
+  await t3.step('the copy button copies the command that is shown', async () => {
+    // Kept in the page, so the test never touches the clipboard of this computer.
+    await w3.evaluate(() => {
+      navigator.clipboard.writeText = async (text) => {
+        window.__copied = text
+      }
+    })
+    await w3.click('[data-testid=welcome-copy-gemini]')
+    await w3.waitForSelector('[data-testid=welcome-copy-gemini][data-copied=true]', { timeout: 4000 })
+    const shown = await w3.locator('[data-testid=welcome-install-gemini]').textContent()
+    const copied = await w3.evaluate(() => window.__copied)
+    t3.check('the copied text is the command that is shown', Boolean(shown) && copied === shown, `${copied}`)
+  })
+
+  await t3.step('look again finds an agent installed in the meantime', async () => {
+    const gemini = w3.locator('[data-testid=welcome-agent-gemini]')
+    t3.check('Gemini CLI is not found at first', ((await gemini.textContent()) ?? '').includes('Not found'))
+    installStandin(t3.world, 'gemini')
+    await w3.click('[data-testid=welcome-rescan]')
+    await w3.waitForSelector('[data-testid=welcome-install-gemini]', { state: 'detached', timeout: 10000 })
+    t3.check('Gemini CLI is found without a restart', /Found$/.test(((await gemini.textContent()) ?? '').trim()))
+    await t3.shot('06-found')
+  })
+
+  return [...firstRun, ...relaunch, ...(await t3.close())]
 }

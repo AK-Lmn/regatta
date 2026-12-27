@@ -418,6 +418,8 @@ else if (!isFirst) {
   })
   handle('agents:list', () => agents)
   handle('agents:rescan', async () => {
+    // An installer may have put its folder on the PATH after Regatta started.
+    shellEnv = await loadShellEnv(shellEnv)
     agents = await detectAgents(shellEnv, { includeFake: isTest, appPath: app.getAppPath() })
     return agents
   })

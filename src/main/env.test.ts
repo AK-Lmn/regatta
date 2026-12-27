@@ -1,7 +1,10 @@
 // The environment helpers: repository-routing variables are never inherited by git, agents or checks.
 
-import { afterEach, describe, expect, it } from 'vitest'
-import { cleanEnv, stripRepoRoutingFromProcess, withoutRepoRouting } from './env'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanEnv, loadShellEnv, stripRepoRoutingFromProcess, withoutRepoRouting } from './env'
 
 /** Exactly what `git rev-parse --local-env-vars` prints (git 2.54), plus the other routing variables. */
 const ROUTING = [
@@ -80,5 +83,31 @@ describe('stripRepoRoutingFromProcess', () => {
     expect(process.env['GIT_DIR']).toBeUndefined()
     expect(process.env['GIT_CONFIG_KEY_3']).toBeUndefined()
     expect(process.env['GIT_CONFIG_NOSYSTEM']).toBe('1')
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('loadShellEnv', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'regatta-env-test-'))
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('reads the PATH again, and keeps the environment it was given when the shell fails', async () => {
+    const shell = join(dir, 'shell')
+    const known = { PATH: '/known/bin' }
+    // Called as: shell -ilc <command>
+    const start = (body: string): void => {
+      writeFileSync(shell, `#!/bin/sh\n${body}\n`)
+      chmodSync(shell, 0o755)
+    }
+    vi.stubEnv('SHELL', shell)
+    vi.stubEnv('REGATTA_SKIP_LOGIN_ENV', '')
+
+    start('PATH="/just/installed:$PATH"; export PATH; eval "$2"')
+    expect((await loadShellEnv(known))['PATH']).toMatch(/^\/just\/installed:/)
+    start('exit 1')
+    expect(await loadShellEnv(known)).toEqual(known)
+    expect((await loadShellEnv())['PATH']).toBe(process.env['PATH'])
   })
 })
