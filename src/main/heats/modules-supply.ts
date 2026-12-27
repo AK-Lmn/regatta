@@ -13,6 +13,8 @@ export class ModulesSupply {
   /** Copies nobody has taken yet, in the order they are finished. */
   private readonly ahead: Promise<Made>[] = []
   private last: Promise<unknown> = Promise.resolve()
+  /** Copies being removed. */
+  private readonly removing: Promise<void>[] = []
 
   constructor(
     private readonly projectRoot: string,
@@ -33,7 +35,8 @@ export class ModulesSupply {
   async provide(worktree: string): Promise<ProvidedModules> {
     const made = await (this.ahead.shift() ?? this.make())
     if (this.stopped.aborted) {
-      if (made !== null && typeof made !== 'string') await removeStaging(made.staging)
+      if (made !== null && typeof made !== 'string') this.removing.push(removeStaging(made.staging))
+      await Promise.all(this.removing)
       throw new Error('Cancelled')
     }
     return made === null || typeof made === 'string' ? { clone: null, note: made } : placeModulesCopy(made, worktree)
@@ -41,22 +44,26 @@ export class ModulesSupply {
 
   /** Stops the copy in the making and removes every copy nobody took. */
   async close(): Promise<void> {
-    await Promise.all(await this.removals())
+    await this.discardAhead()
+    await Promise.all(this.removing)
   }
 
   /** As `close`, but resolves once the removal is under way, in processes that outlive the app. */
   async quit(): Promise<void> {
-    await this.removals()
+    await this.discardAhead()
   }
 
-  private async removals(): Promise<Promise<void>[]> {
+  private async discardAhead(): Promise<void> {
     this.closing.abort()
-    const left = await Promise.all(this.ahead.splice(0))
-    return left.flatMap((made) => (made !== null && typeof made !== 'string' ? [removeStaging(made.staging)] : []))
+    // Also the one a worktree is waiting for: its cp has to end before anything is removed.
+    await this.last
+    for (const made of await Promise.all(this.ahead.splice(0))) {
+      if (made !== null && typeof made !== 'string') this.removing.push(removeStaging(made.staging))
+    }
   }
 
   private make(): Promise<Made> {
-    const made = this.last.then(() => (this.stopped.aborted ? null : makeModulesCopy(this.projectRoot, this.base, this.stopped)))
+    const made = this.last.then(() => (this.stopped.aborted ? null : makeModulesCopy(this.projectRoot, this.base, this.stopped, this.removing)))
     this.last = made
     return made
   }

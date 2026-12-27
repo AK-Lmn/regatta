@@ -36,8 +36,8 @@ exit $r
 `,
     { mode: 0o755 }
   )
-  // Removals are noted when they begin.
-  writeFileSync(join(bin, 'rm'), `#!/bin/sh\necho "remove" >> '${log}'\nexec /bin/rm "$@"\n`, { mode: 0o755 })
+  // Removals are noted when they begin. While gate/rm exists they take their time.
+  writeFileSync(join(bin, 'rm'), `#!/bin/sh\necho "remove" >> '${log}'\nwhile [ -e '${gate}/rm' ]; do sleep 0.05; done\nexec /bin/rm "$@"\n`, { mode: 0o755 })
   process.env['PATH'] = `${bin}:${savedPath}`
 })
 
@@ -197,10 +197,13 @@ describe('a heat with dependencies', () => {
     // The baseline's own folder is empty by now and on its way out.
     await waitFor('two copies', () => readdirSync(join(harness.worktrees, '.regatta-tmp')).length === 2)
     const before = calls('remove')
+    writeFileSync(join(gate, 'rm'), '')
     await harness.engine.quit()
-    // The app may end now, so the removals of both must have begun.
+    // The app may end now: the removals of both have begun, but it does not wait for them.
     expect(calls('stop')).toBe(1)
     await waitFor('both removals', () => calls('remove') >= before + 2, 1500)
+    expect(existsSync(join(harness.worktrees, '.regatta-tmp'))).toBe(true)
+    rmSync(join(gate, 'rm'))
     await waitFor('the copies to go', () => !existsSync(join(harness.worktrees, '.regatta-tmp')))
     expect(calls()).toBe(3)
   })

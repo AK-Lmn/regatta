@@ -48,7 +48,7 @@ other lanes. All copies hold the dependencies as they were when they were made, 
 - **Where:** `<worktrees folder>/.regatta-tmp/copy-<pid>-<random>`, then renamed into the worktree. What is checked before and
   after the rename (the marker, links that leave the worktree) is the same for every copy.
 - **Nothing stays behind.** Cancelling, discarding or quitting stops the `cp` in the making, waits for it, and removes the
-  copies nobody took, in a process that outlives the app. The next heat removes copies whose process no longer runs.
+  copies nobody took, in a process that outlives the app; quitting does not wait for that. The next heat removes copies whose process no longer runs.
 - **None are made** with a setup command, or when the commit holds a `node_modules` of its own.
 
 ## Gates (pure function, unit tested)

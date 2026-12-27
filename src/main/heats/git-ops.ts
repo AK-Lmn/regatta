@@ -1460,9 +1460,15 @@ export function sweepStaging(base: string): void {
 
 /**
  * Copies the project's `node_modules` into a private folder below `base`. A string is what to tell the user when there is
- * no copy, null means that there is nothing to copy. A copy that fails or is stopped leaves nothing behind.
+ * no copy, null means that there is nothing to copy. A copy that fails or is stopped leaves nothing behind; its removal is
+ * waited for, or added to `removing` when the caller does that itself.
  */
-export async function makeModulesCopy(projectRoot: string, base: string, signal?: AbortSignal): Promise<ModulesCopy | string | null> {
+export async function makeModulesCopy(
+  projectRoot: string,
+  base: string,
+  signal?: AbortSignal,
+  removing?: Promise<void>[]
+): Promise<ModulesCopy | string | null> {
   const from = join(projectRoot, 'node_modules')
   try {
     if (!lstatSync(from).isDirectory()) throw new Error('not a folder')
@@ -1500,7 +1506,9 @@ export async function makeModulesCopy(projectRoot: string, base: string, signal?
     return { staging, links: await linksIn(copy) }
   } catch {
     // Not a clone, not a half copy: only the private folder goes.
-    if (staging) await removeStaging(staging)
+    const gone = staging ? removeStaging(staging) : Promise.resolve()
+    if (removing) removing.push(gone)
+    else await gone
     return NOT_COPIED
   }
 }
