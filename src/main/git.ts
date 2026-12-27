@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, rmdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { withoutRepoRouting } from './env'
-import { createBranchIfFree, deleteOwnedBranch, GIT_TIMEOUT_MS, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity, worktreeProjectFolder } from './heats/git-ops'
+import { createBranchIfFree, deleteOwnedBranch, GIT_TIMEOUT_MS, sandboxGitArgs, stripGitNewline, trashOwnedWorktree, worktreeIdentity, worktreeProjectFolder } from './heats/git-ops'
 import { withRepoLock } from './heats/repo-lock'
 import type { GitChange, GitStatus, WorktreeInfo } from '../shared/types'
 
@@ -64,7 +64,8 @@ async function isRepo(root: string): Promise<boolean> {
 /** The top level folder of the repository `root` is in, or `root` itself. */
 async function repoTop(root: string): Promise<string> {
   const top = await tryGit(['rev-parse', '--show-toplevel'], root)
-  return top && top.trim() ? top.trim() : resolve(root)
+  if (top === null) return resolve(root)
+  return stripGitNewline(top) || resolve(root)
 }
 
 /** Parses `git status --porcelain=v1 -z`: two-letter code, then the path, NUL separated. */

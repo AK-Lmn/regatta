@@ -15,7 +15,7 @@ export function canonical(p: string): string {
   let cur = abs
   for (;;) {
     try {
-      return join(realpathSync(cur), ...rest.reverse())
+      return join(realpathSync.native(cur), ...rest.reverse())
     } catch {
       const up = dirname(cur)
       if (up === cur) return abs
