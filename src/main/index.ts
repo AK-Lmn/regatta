@@ -3,7 +3,7 @@
 import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, shell, systemPreferences } from 'electron'
 import { spawn } from 'node:child_process'
 import { join, resolve } from 'node:path'
-import type { EventChannels, InvokeChannels, SendChannels } from '../shared/ipc'
+import { INVOKE_CHANNELS, type EventChannels, type InvokeChannels, type SendChannels } from '../shared/ipc'
 import type { DetectedAgent, SessionStatus } from '../shared/types'
 import { detectAgents } from './agents'
 import { cleanEnv, findOnPath, loadShellEnv, stripRepoRoutingFromProcess } from './env'
@@ -96,11 +96,29 @@ function send<K extends keyof EventChannels>(channel: K, payload: EventChannels[
   }
 }
 
+const handlers = new Map<string, (...args: unknown[]) => unknown>()
+
+/**
+ * Answers the window from the moment it opens. The login shell and the agents take up to a few seconds to say who they are;
+ * until `started` everything the window asks for waits, so no pane starts in the wrong environment and no agent is called
+ * missing. Only `atOnce` is answered before that.
+ */
+function answer(started: Promise<void>, atOnce: (keyof InvokeChannels)[]): void {
+  for (const channel of INVOKE_CHANNELS) {
+    ipcMain.handle(channel, async (_event, ...args) => {
+      if (!atOnce.includes(channel)) await started
+      const fn = handlers.get(channel)
+      if (!fn) throw new Error(`Nothing answers ${channel}.`)
+      return fn(...args)
+    })
+  }
+}
+
 function handle<K extends keyof InvokeChannels>(
   channel: K,
   fn: (...args: Parameters<InvokeChannels[K]>) => ReturnType<InvokeChannels[K]> | Promise<ReturnType<InvokeChannels[K]>>
 ): void {
-  ipcMain.handle(channel, (_event, ...args) => fn(...(args as Parameters<InvokeChannels[K]>)))
+  handlers.set(channel, (...args) => fn(...(args as Parameters<InvokeChannels[K]>)))
 }
 
 function listen<K extends keyof SendChannels>(channel: K, fn: (...args: Parameters<SendChannels[K]>) => void): void {
@@ -135,12 +153,28 @@ function createWindow(): void {
   else win.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+/** The window is open but nothing would ever answer it, so say what went wrong and end, with whatever has already begun. */
+async function startFailed(err: unknown): Promise<void> {
+  console.error('Regatta could not start:', err)
+  const reason = err instanceof Error ? err.message : String(err)
+  dialog.showErrorBox('Regatta could not start', `${reason}\n\nOpen it again. If this keeps happening, report it with the text above at github.com/draarivpatel-ui/regatta/issues.`)
+  await stopAllGroups(2000).catch(() => null)
+  app.exit(1)
+}
+
 if (renderJobFile) runRenderJob(renderJobFile)
 else app.whenReady().then(async () => {
   const settings = new SettingsStore(app.getPath('userData'))
   const defaultRoot = process.env['REGATTA_CWD'] || app.getPath('home')
   if (process.env['REGATTA_CWD']) settings.setWorkspace(process.env['REGATTA_CWD'])
   const root = (): string => settings.workspace(defaultRoot).root
+
+  // The theme is known already: without it a light window would open dark.
+  handle('prefs:get', () => settings.prefs())
+  let started = (): void => undefined
+  answer(new Promise((resolve) => (started = resolve)), ['prefs:get'])
+  buildMenu((command) => send('app:command', { command }))
+  createWindow()
 
   shellEnv = await loadShellEnv()
   agents = await detectAgents(shellEnv, { includeFake: isTest, appPath: app.getAppPath() })
@@ -412,7 +446,6 @@ else app.whenReady().then(async () => {
   handle('git:log', (cwd, limit) => gitLog(gitCwd(cwd), limit))
   handle('git:worktrees', (cwd) => gitWorktrees(gitCwd(cwd)))
   handle('worktree:create', (name) => createWorktree(root(), name))
-  handle('prefs:get', () => settings.prefs())
   handle('prefs:set', (patch) => {
     const prefs = settings.setPrefs(patch)
     anywhereRef?.apply(prefs)
@@ -699,7 +732,6 @@ else app.whenReady().then(async () => {
     return info ? readThread(info, app.getPath('home')) : []
   })
   if (isTest) handle('test:hook', (id, event, payload) => s.onHook(id, event, payload))
-  buildMenu((command) => send('app:command', { command }))
   listen('session:write', (id, data) => s.write(id, data))
   listen('session:resize', (id, cols, rows) => s.resize(id, cols, rows))
 
@@ -730,7 +762,7 @@ else app.whenReady().then(async () => {
     })
   })
 
-  createWindow()
-})
+  started()
+}).catch(startFailed)
 
 if (!renderJobFile) app.on('window-all-closed', () => app.quit())
