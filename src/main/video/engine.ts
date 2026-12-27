@@ -226,14 +226,6 @@ export class VideoEngine {
     return this.videos.get(id)?.folder ?? null
   }
 
-  /** One thumbnail as base64 for the trusted window. The custom scheme itself stays inside the player. */
-  thumbnail(id: string, path: string): string {
-    const state = this.stateOf(id)
-    const bytes = store.readThumbnail(state.folder, path)
-    if (!bytes) throw new Error('That thumbnail is not there.')
-    return bytes.toString('base64')
-  }
-
   /** The installed agent for a video, or the reason there is not one. */
   private agentFor(kind: VideoAgent): DetectedAgent {
     if (!canRunHeadless(kind)) throw new Error('That agent cannot work on videos yet.')

@@ -23,7 +23,7 @@ interface TimelineProps {
 
 export function Timeline(props: TimelineProps): React.JSX.Element {
   // Two components, so the size the strip measures belongs to the strip's own element for as long as it exists.
-  return props.enabled ? <Strip {...props} /> : <Placeholder />
+  return props.enabled ? <Strip key={props.video.id} {...props} /> : <Placeholder />
 }
 
 /** Before there is a video: one calm box, and nothing that could be dragged. */
@@ -39,33 +39,18 @@ function Placeholder(): React.JSX.Element {
   )
 }
 
-/** One scene picture, read through the trusted window instead of the player's own scheme. */
-function SceneThumb({ videoId, path, version, wide }: { videoId: string; path: string; version: number; wide: boolean }): React.JSX.Element | null {
-  const [src, setSrc] = useState<string | null>(null)
+/** The version last seen while no work was rewriting the pictures. A new version makes the browser load them again. */
+function useThumbVersion(video: VideoProject): number {
+  const busy =
+    video.status === 'planning' ||
+    video.status === 'building' ||
+    video.status === 'checking' ||
+    video.renders.some((render) => render.status === 'rendering')
+  const [version, setVersion] = useState(video.updatedAt)
   useEffect(() => {
-    let live = true
-    window.regatta
-      .invoke('video:thumbnail', videoId, path)
-      .then((data) => {
-        if (live) setSrc(`data:image/png;base64,${data}`)
-      })
-      .catch(() => undefined)
-    return () => {
-      live = false
-    }
-  }, [videoId, path, version])
-  if (!src) return null
-  return (
-    <img
-      src={src}
-      alt=""
-      draggable={false}
-      className={cx(
-        'pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-150 group-hover:opacity-90',
-        wide ? 'object-cover' : 'object-contain'
-      )}
-    />
-  )
+    if (!busy) setVersion(video.updatedAt)
+  }, [busy, video.updatedAt])
+  return version
 }
 
 function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps): React.JSX.Element {
@@ -75,12 +60,7 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
   // A wide frame fills its block like a film strip. A tall or square one is shown whole, or the strip would show
   // a band across its middle that no longer looks like anything.
   const wide = video.width / video.height >= 1.2
-  const busy =
-    video.status === 'planning' ||
-    video.status === 'building' ||
-    video.status === 'checking' ||
-    video.renders.some((render) => render.status === 'rendering')
-  const thumbVersion = busy ? 0 : video.updatedAt
+  const thumbVersion = useThumbVersion(video)
 
   const ticks = useMemo(() => rulerTicks(total, rulerStep(total, width)), [total, width])
 
@@ -132,7 +112,17 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
                 className="group @container relative h-full shrink-0 overflow-hidden border-r border-line bg-raised text-left outline-none last:border-r-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
                 style={{ width: `${(scene.duration / total) * 100}%` }}
               >
-                {thumb && <SceneThumb key={`${video.id}-${scene.id}`} videoId={video.id} path={thumb} version={thumbVersion} wide={wide} />}
+                {thumb && (
+                  <img
+                    src={`regatta-video://${video.id}/${thumb}?v=${thumbVersion}`}
+                    alt=""
+                    draggable={false}
+                    className={cx(
+                      'pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-150 group-hover:opacity-90',
+                      wide ? 'object-cover' : 'object-contain'
+                    )}
+                  />
+                )}
                 <span className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/80 via-black/20 to-transparent" />
                 <span className="pointer-events-none absolute inset-x-0 top-0 flex items-baseline gap-1.5 px-1.5 pt-1">
                   <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg">{scene.title}</span>

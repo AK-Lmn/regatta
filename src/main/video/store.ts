@@ -163,20 +163,6 @@ export function planIsFilled(folder: string): boolean {
   }
 }
 
-/** Reads one PNG from the video's thumbs folder, or null when the path is not exactly that. */
-export function readThumbnail(folder: string, path: string): Buffer | null {
-  if (!THUMB_PATH.test(path)) return null
-  const target = resolve(join(folder, path))
-  const base = resolve(join(folder, THUMBS_DIR))
-  if (!target.startsWith(withSlash(base))) return null
-  try {
-    if (!lstatSync(target).isFile()) return null
-    return readFileSync(target)
-  } catch {
-    return null
-  }
-}
-
 // What a video.json may hold. Anything outside these lists is dropped when it is read, so a file
 // that was edited by hand, or written by another version, can never crash the app.
 const ASPECTS = new Set<string>(Object.keys(VIDEO_SIZES))
