@@ -35,7 +35,10 @@ The checks of an isolated run run in a temporary copy of the run's committed wor
 folder. A check that changes tracked files or commits there fails, whatever its exit code, because
 its changes would not be part of what is merged. Merge and Discard move the run's folder to Regatta's
 trash (`<worktreesDir>/.regatta-trash/<entry>/<name>`) instead of deleting it, and keep its branch in
-place until the user empties the trash in Settings > Storage. Before the folder moves, a keep commit
+place until the user empties the trash in Settings > Storage. A folder a program is using stays where
+it is, with the reason on the run, and a later discard tries again. Emptying the trash deletes the
+branch only when another branch or tag holds its latest commit, and keeps it with the reason otherwise.
+Before the folder moves, a keep commit
 under `refs/regatta/discarded/` is made that holds the run's commits (its first parent is the tip),
 whoever else holds them. What is trashed or kept stays on the run with the reason (its notes). The note
 for a kept copy gives a command that can be pasted into a shell as it is, with a real branch name:

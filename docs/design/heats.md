@@ -29,11 +29,14 @@ project's own checks decide which change to keep. Nothing reaches the user's bra
    The winner's tested commit (not its branch name) is merged: by a fast-forward when HEAD is still
    `base`, otherwise a merge commit built in a temporary detached worktree and then fast-forwarded
    into. The user's folder only ever sees `git merge --ff-only --no-overwrite-ignore`, so git
-   refuses rather than overwrite an untracked or ignored file. Then every lane worktree is moved to
-   Regatta's trash through `trashOwnedWorktree` (after its commits are parked at
+   refuses rather than overwrite an untracked or ignored file. Then every lane worktree that no
+   program is using is moved to Regatta's trash through `trashOwnedWorktree` (one a program is using
+   stays where it is, with the reason on the heat, and a later discard tries again; after its commits
+   are parked at
    `refs/regatta/discarded/<heat id>/<lane>`; its branch stays checked out there until you empty the
-   trash in Settings > Storage, which deletes the trashed folder, its worktree git folder, and its
-   branch through `deleteOwnedBranch`).
+   trash in Settings > Storage, which deletes the trashed folder and its worktree git folder, and
+   deletes its branch through `deleteOwnedBranch` only when another branch or tag holds its latest
+   commit, keeping the branch and saying so otherwise).
    **Discard** asks first, then moves every lane worktree to Regatta's trash the same way.
 
 **Copies of the dependencies.** A heat of two lanes needs five copies of `node_modules`: for the baseline, for each lane,

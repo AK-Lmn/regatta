@@ -74,6 +74,14 @@ what the user chose after being shown it; that is the user's own action, like em
    - **Ownership.** The folder must be strictly inside `worktreesDir` and still be the worktree Regatta made
      (`sameWorktree` with the identity recorded when git created it). Another folder there is left alone
      (`foreign`); an unknown identity keeps the folder where it is (`kept`).
+   - **No lane moves while a program is using it.** Before anything is kept or moved, `trashOwnedWorktree` asks
+     `processesInside` (as in Empty trash) about the lane folder. A lane picked in Settings > Storage stays while a
+     program uses something in it, or when that cannot be told: it can be the agent of another copy of Regatta,
+     which has the same worktrees folder but app data of its own. An engine that retires its own lane asks the same
+     question, so a lane whose agent left a detached background job or a server running inside it stays where it is,
+     with one plain sentence naming the program; the engine keeps the lane on its card and a later discard tries
+     again. (Temporary worktrees are the documented exception below: they are never shown and are force-removed
+     once their identity is confirmed.)
    - **Commits are never asked about, they are kept.** `keepWorktreeHistory` makes one keep commit (Regatta's
      identity, hooks and signing off): an empty tree whose parents are the worktree's HEAD, the old and new id
      of every entry in every log the worktree owns (HEAD's and those of `refs/worktree/*`, `refs/bisect/*`,
@@ -93,16 +101,14 @@ what the user chose after being shown it; that is the user's own action, like em
      worktrees folders before and after the rename, so a power loss leaves either the folder at its old path or a
      complete entry. On one volume a rename is atomic: at
      every instant the folder is whole at exactly one path. Its contents, permissions, extended attributes,
-     ACLs, hard links and open files are untouched: a program writing through a file it has open keeps
-     writing into the same file, now in the trash, and a program whose current folder is inside keeps
-     working there. No git command reads or writes the folder's files during the move, so no hook, filter,
+     ACLs, hard links and open files are untouched by the rename itself: a program writing through a file it has
+     open keeps writing into the same file, now in the trash, and a program whose current folder is inside keeps
+     working there (the in-use check under Ownership means a move under a running program is only the sub-second
+     carve-out below, never a planned step). No git command reads or writes the folder's files during the move, so no hook, filter,
      lazy fetch or index refresh can run. If the rename fails for any reason (another volume, permissions, a
      busy mount), the folder stays where it is with the reason. There is no copy-and-delete fallback. A
      program that later opens a file by the old path gets an error, or makes a new folder at the old path,
      which Regatta treats as not its own and never touches.
-   - **Storage asks who is there first.** A lane picked in Settings > Storage stays while a program uses something in it
-     (`processesInside`, as in Empty trash), or when that cannot be told: it can be the agent of another copy of Regatta,
-     which has the same worktrees folder but app data of its own. An engine that retires its own lane does not ask.
    - **Git keeps knowing it.** Then `git worktree repair <new path>`, sandboxed as in 8, runs only when
      `<new path>/.git` is a file naming the worktree's own git folder (a relative `gitdir:` line is resolved against
      the folder holding the file, as git does; repositories may set `worktree.useRelativePaths`), so git keeps its index, HEAD and logs
@@ -172,7 +178,7 @@ what the user chose after being shown it; that is the user's own action, like em
      delete walk below is inside it is followed, see the README), and that no volume is mounted anywhere inside
      the folder; rename the folder to `<entry>/.regatta-deleting` (one `rename(2)` inside the entry) and delete it there,
      delete its git folder `<common dir>/worktrees/<id>` only when that folder's `gitdir` file, read before the
-     deletion and resolved as git does (a relative path against that git folder), names `<the deleted folder>/.git` (or, for an entry Regatta never repaired, `<originalPath>/.git` while nothing exists there), then delete its branch through `deleteOwnedBranch` (3). Nothing empties the trash on a timer, by
+     deletion and resolved as git does (a relative path against that git folder), names `<the deleted folder>/.git` (or, for an entry Regatta never repaired, `<originalPath>/.git` while nothing exists there), then delete its branch through `deleteOwnedBranch` (3), which at Empty trash also requires another branch or tag to hold the tip and otherwise keeps the branch with one plain sentence. Nothing empties the trash on a timer, by
      age or by size.
    - **Every delete stays on one volume** (2026-10-17 fix round 2: a disk image mounted inside a trashed lane moved
      with it, and Empty trash deleted the files on that volume; Node's recursive `rmSync` has no one-file-system mode).
@@ -217,10 +223,15 @@ what the user chose after being shown it; that is the user's own action, like em
      folder is created or anything runs, with `"Refused: the project folder inside the worktree leads outside it
      (a symlink)."`
 3. **Deleting an engine's branch** (`deleteOwnedBranch`). A lane branch stays while its worktree is in the
-   trash (it is checked out there) and is deleted when that trash entry is emptied. It is deleted only when the branch is not checked out
-   anywhere and points exactly at the commit the engine recorded (the tested commit, or the start
-   commit for a lane that never committed): `git update-ref --no-deref -d refs/heads/<name>
-   <expected sha>`. Every git command during preservation and branch deletion (`rev-parse`, `symbolic-ref`,
+   trash (it is checked out there) and is deleted when that trash entry is emptied. An engine that retires a lane
+   whose worktree is gone or not its own any more deletes the branch itself, only while the branch is not checked
+   out anywhere and points exactly at the commit the engine recorded (the tested commit, or the start commit for a
+   lane that never committed): `git update-ref --no-deref -d refs/heads/<name> <expected sha>`. Empty trash asks
+   more: there the branch is deleted only while another branch or tag (a remote-tracking branch counts) contains
+   its latest commit, with or without a recorded commit (`requireOtherRef`; without a recorded commit this check
+   alone decides, as it always has for lanes Storage moved). A recorded commit can be one no other ref holds, and
+   then the branch is that commit's only branch, so Empty trash keeps the branch and says so in one plain sentence
+   instead of deleting it. Every git command during preservation and branch deletion (`rev-parse`, `symbolic-ref`,
    `cat-file`, `hash-object`, `commit-tree`, and `update-ref` for both the keep ref and the branch delete)
    runs with `-c core.hooksPath=<an empty folder Regatta owns>` (refusing if that folder is not empty), so
    user hooks (`reference-transaction` and all others) never run during preservation or removal. A branch
