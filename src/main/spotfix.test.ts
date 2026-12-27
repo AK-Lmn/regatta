@@ -1390,6 +1390,36 @@ describe('files a checkpoint leaves out', () => {
     const done = await settle(h.engine, (await h.engine.start(request())).id)
     expect(done.rounds[0]).toMatchObject({ files: [], stepId: null, leftOut: { text: 'film.mov (larger than 50 MB)', count: 1 } })
     expect(done.rounds[0]!.error).toBeUndefined()
+    const undone = await h.engine.undo(done.id)
+    expect(undone.status).toBe('review')
+    expect(undone.undoNote).toContain('film.mov')
+  }, 30_000)
+
+  it.skipIf(process.getuid?.() === 0)('stops Undo before an older round when a folder became unreadable', async () => {
+    let first = true
+    const h = makeHarness({
+      startFiles: { page: 'original', 'data/db': 'original' },
+      apply: (cwd) => {
+        if (first) writeFileSync(join(cwd, 'page'), 'first round')
+        else {
+          writeFileSync(join(cwd, 'data/db'), 'second round')
+          chmodSync(join(cwd, 'data'), 0)
+        }
+        first = false
+      }
+    })
+    const done = await settle(h.engine, (await h.engine.start(request())).id)
+    try {
+      await h.engine.refine(done.id, 'edit data')
+      await settle(h.engine, done.id)
+    } finally {
+      chmodSync(join(h.project, 'data'), 0o755)
+    }
+    const stopped = await h.engine.undo(done.id)
+    expect(stopped.status).toBe('review')
+    expect(stopped.undoNote).toContain('data/')
+    expect(readFileSync(join(h.project, 'page'), 'utf8')).toBe('first round')
+    expect(readFileSync(join(h.project, 'data/db'), 'utf8')).toBe('second round')
   }, 30_000)
 })
 

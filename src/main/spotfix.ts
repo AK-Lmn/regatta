@@ -705,7 +705,14 @@ export class SpotFixEngine {
         break
       }
       if (stopped) break
-      // A finished round whose step dropped (it changed no tracked file) has nothing to roll back.
+      // A round with only unrecorded changes has no step either. It cannot be undone,
+      // and an older round could overwrite one of those changes.
+      if (!round.stepId && round.leftOut) {
+        stopped = `Stopped at round ${n}. Regatta could not record ${round.leftOut.text}. Older rounds were left as they are.`
+        clean = false
+        break
+      }
+      // A completed round with no changes needs no roll back.
       if (!round.stepId) continue
       const prior = done.get(round.stepId)
       if (prior && !prior.refused && prior.verified) {
