@@ -11,6 +11,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Cl',
     color: '#d9825b',
+    lightColor: '#943a1c',
     signals: 'hooks',
     // https://code.claude.com/docs/en/setup
     install: 'curl -fsSL https://claude.ai/install.sh | bash'
@@ -23,6 +24,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Cx',
     color: '#e5e7eb',
+    lightColor: '#4e5565',
     signals: 'notify',
     // https://github.com/openai/codex
     install: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'
@@ -35,6 +37,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Ge',
     color: '#8b9cf7',
+    lightColor: '#3346c0',
     signals: 'output',
     // https://github.com/google-gemini/gemini-cli
     install: 'npm install -g @google/gemini-cli'
@@ -47,6 +50,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Gk',
     color: '#cbd5e1',
+    lightColor: '#3c5a80',
     signals: 'output',
     // https://docs.grok.com/build/overview
     install: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash'
@@ -59,6 +63,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Cu',
     color: '#a3a3a3',
+    lightColor: '#565656',
     signals: 'output',
     // https://cursor.com/cli (the same installer as Grok, it adds both commands)
     install: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash'
@@ -71,6 +76,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Ai',
     color: '#4ade80',
+    lightColor: '#12612f',
     signals: 'output',
     // https://aider.chat/docs/install.html
     install: 'curl -LsSf https://aider.chat/install.sh | sh'
@@ -83,6 +89,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Oc',
     color: '#f0abfc',
+    lightColor: '#8b12a0',
     signals: 'output',
     // https://opencode.ai/docs
     install: 'curl -fsSL https://opencode.ai/v2/install | bash'
@@ -95,6 +102,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Qw',
     color: '#a78bfa',
+    lightColor: '#5b34c4',
     signals: 'output',
     // https://github.com/QwenLM/qwen-code
     install: 'npm install -g @qwen-code/qwen-code@latest'
@@ -107,6 +115,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Am',
     color: '#fb923c',
+    lightColor: '#7a4a06',
     signals: 'output',
     // https://ampcode.com/docs/cli
     install: 'curl -fsSL https://ampcode.com/install.sh | bash'
@@ -119,6 +128,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: '>_',
     color: '#94a3b8',
+    lightColor: '#47566c',
     signals: 'output'
   },
   fake: {
@@ -129,6 +139,7 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Ta',
     color: '#2dd4bf',
+    lightColor: '#135f55',
     signals: 'output',
     internal: true
   }

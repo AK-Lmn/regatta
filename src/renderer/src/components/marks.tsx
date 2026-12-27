@@ -32,6 +32,8 @@ export function AgentBadge({ kind, size = 18 }: { kind: AgentKind; size?: number
       </span>
     )
   }
+  // The theme sets color-scheme on the page, so the browser picks the right one of the two.
+  const color = def.lightColor ? `light-dark(${def.lightColor}, ${def.color})` : def.color
   return (
     <span
       className="inline-flex shrink-0 items-center justify-center rounded-[5px] font-mono font-semibold leading-none tracking-tight"
@@ -39,9 +41,9 @@ export function AgentBadge({ kind, size = 18 }: { kind: AgentKind; size?: number
         width: size,
         height: size,
         fontSize: size * 0.48,
-        color: def.color,
-        background: `color-mix(in srgb, ${def.color} 16%, transparent)`,
-        boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${def.color} 38%, transparent)`
+        color,
+        background: `color-mix(in srgb, ${color} 16%, transparent)`,
+        boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${color} 38%, transparent)`
       }}
       title={def.name}
     >
