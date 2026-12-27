@@ -278,6 +278,8 @@ class GitTimeoutError extends Error {
 
 /** The pane was closed or the app is quitting. */
 class GitStoppedError extends Error {}
+/** Git was ended by a signal that this file did not send, so it could not tidy up. */
+class GitKilledError extends Error {}
 
 /** Runs git and resolves with stdout. Rejects on a non-zero exit, a spawn error or a timeout. */
 function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> {
@@ -354,13 +356,13 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
         errLine = errLine.subarray(end + 1)
       }
     })
-    child.on('close', (code) => {
+    child.on('close', (code, killedBy) => {
       if (code === 0) {
         finish(null, Buffer.concat(out))
         return
       }
       const msg = Buffer.concat(errChunks).toString('utf8').trim()
-      finish(new Error(msg || `git ${sub} failed (exit ${code})`))
+      finish(killedBy ? new GitKilledError(`git ${sub} was ended by ${killedBy}`) : new Error(msg || `git ${sub} failed (exit ${code})`))
     })
     if (opts.input !== undefined && child.stdin) {
       child.stdin.on('error', () => {})
@@ -584,6 +586,11 @@ function entriesOf(file: string): IndexEntry[] {
     at = next
   }
   return entries
+}
+
+/** Whether the file or its rights changed at this time or later, in whole seconds. No program can put that time back. */
+function touched(entry: IndexEntry, since: Date): boolean {
+  return entry.data.readUInt32BE(0) >= Math.floor(since.getTime() / 1000)
 }
 
 /** The ids of the objects that this object folder of git keeps as single files. */
@@ -1286,14 +1293,15 @@ export class Checkpoints {
   /**
    * Removes an index lock that no git holds any more. Regatta 0.1.4 and older left one when a snapshot ran too long, and
    * a crash still can; every later snapshot of the folder failed on it. A lock that is young, open in any program, or
-   * cannot be looked at stays.
+   * cannot be looked at stays. Right after a git of our own was ended by force (`ours`) it can be a young one: git keeps
+   * its lock open until the index is complete, so the lock of another git that still runs stays then too.
    */
-  private async clearStaleLock(ctx: Ctx): Promise<void> {
+  private async clearStaleLock(ctx: Ctx, ours = false): Promise<void> {
     const lock = join(ctx.shadowDir, 'index.lock')
     try {
       const before = lstatSync(lock)
       // The clock can have been set back since, so a time far ahead counts as old too: whether it is open decides.
-      if (!before.isFile() || Math.abs(Date.now() - before.mtimeMs) < LEFT_BEHIND_MS) return
+      if (!before.isFile() || (!ours && Math.abs(Date.now() - before.mtimeMs) < LEFT_BEHIND_MS)) return
       if ((await runLsof([lock])) !== '') return
       if (sigOf(lstatSync(lock)) !== sigOf(before)) return
       unlinkSync(lock)
@@ -1382,7 +1390,12 @@ export class Checkpoints {
   private addAll(ctx: Ctx, cfg: string[], skipped: LeftOut[], stop?: AbortSignal): Promise<void> {
     return this.cleaningUp(ctx, async () => {
       const warnings = { start: 'warning: could not open directory', lines: [] as string[] }
-      await this.git(ctx, ['add', '-A'], { cfg, signal: this.stopSignal(stop), env: { LC_ALL: 'C' }, warnings })
+      try {
+        await this.git(ctx, ['add', '-A'], { cfg, signal: this.stopSignal(stop), env: { LC_ALL: 'C' }, warnings })
+      } catch (err) {
+        if (err instanceof GitKilledError || err instanceof GitTimeoutError || err instanceof GitStoppedError) await this.clearStaleLock(ctx, true)
+        throw err
+      }
       for (const line of warnings.lines) {
         const path = /^warning: could not open directory '(.+\/)': /.exec(line)?.[1]
         // A name split across lines cannot safely be used to decide which files a roll back may delete.
@@ -1401,7 +1414,7 @@ export class Checkpoints {
    * and reads those that changed since. Content that is out of date by then, or never came, costs time and nothing else. So
    * when something fails here, it stores everything itself. Returns whether it has little left to store.
    */
-  private async storeAhead(ctx: Ctx, files: Map<string, number>, stop?: AbortSignal): Promise<boolean> {
+  private async storeAhead(ctx: Ctx, files: Map<string, number>, since: Date, stop?: AbortSignal): Promise<boolean> {
     let bytes = 0
     for (const size of files.values()) bytes += size
     if (files.size < AHEAD_FROM_FILES && bytes < AHEAD_FROM_BYTES) return false
@@ -1458,8 +1471,6 @@ export class Checkpoints {
           await all(read(files, 'store'))
           return true
         }
-        // A second earlier, since a file system can be behind the clock.
-        const since = new Date(Date.now() - 1000)
         const theirs = await this.packedInProject(ctx, files, git)
         const known = [...files].filter(([path]) => theirs.files.has(path))
         const other = [...files].filter(([path]) => !theirs.files.has(path))
@@ -1475,7 +1486,7 @@ export class Checkpoints {
           await all(read(again.map((path) => [path, files.get(path) ?? 0]), 'store'))
           entries.push(...indexes.slice(before).flatMap(entriesOf))
         }
-        this.makeIndex(ctx, entries, since)
+        this.makeIndex(ctx, () => entries, since)
         return true
       })
     } catch (err) {
@@ -1499,19 +1510,20 @@ export class Checkpoints {
    * of the content, which a program can put back, and compares whole seconds. So a file with any change since then gets a
    * size of 0 here, git's own mark for one to read again.
    */
-  private makeIndex(ctx: Ctx, entries: IndexEntry[], since: Date): void {
-    entries.sort((a, b) => Buffer.compare(a.name, b.name))
-    for (const { data } of entries) if (data.readUInt32BE(0) >= Math.floor(since.getTime() / 1000)) data.writeUInt32BE(0, 36)
-    const head = Buffer.alloc(12)
-    head.write('DIRC')
-    head.writeUInt32BE(2, 4)
-    head.writeUInt32BE(entries.length, 8)
-    const data = Buffer.concat([head, ...entries.map((e) => e.data)])
+  private makeIndex(ctx: Ctx, read: () => IndexEntry[], since: Date, replace = false): void {
     const index = join(ctx.shadowDir, 'index')
     // As git does it, so that two copies of Regatta never write it at the same time.
     const fd = openSync(`${index}.lock`, 'wx')
     try {
       try {
+        if (!replace && existsSync(index)) throw new Error('another Regatta made an index meanwhile')
+        const entries = read().sort((a, b) => Buffer.compare(a.name, b.name))
+        for (const entry of entries) if (touched(entry, since)) entry.data.writeUInt32BE(0, 36)
+        const head = Buffer.alloc(12)
+        head.write('DIRC')
+        head.writeUInt32BE(2, 4)
+        head.writeUInt32BE(entries.length, 8)
+        const data = Buffer.concat([head, ...entries.map((e) => e.data)])
         writeFileSync(fd, data)
         writeFileSync(fd, createHash('sha1').update(data).digest())
         fsyncSync(fd)
@@ -1519,11 +1531,20 @@ export class Checkpoints {
         closeSync(fd)
       }
       utimesSync(`${index}.lock`, since, since)
-      if (existsSync(index)) throw new Error('another Regatta made an index meanwhile')
       renameSync(`${index}.lock`, index)
     } catch (err) {
       rmSync(`${index}.lock`, { force: true })
       throw err
+    }
+  }
+
+  /** The same marks after the `git add`, so that the next snapshot does not miss an edit made while this one was stored. */
+  private markTouched(ctx: Ctx, since: Date): void {
+    const index = join(ctx.shadowDir, 'index')
+    try {
+      if (entriesOf(index).some((entry) => touched(entry, since))) this.makeIndex(ctx, () => entriesOf(index), since, true)
+    } catch (err) {
+      this.log(`Could not mark what changed in ${ctx.root} meanwhile`, err)
     }
   }
 
@@ -1817,9 +1838,12 @@ export class Checkpoints {
       }
     }
     const many = changed >= PACK_FROM_FILES
-    // Only what changed since is left then, and a pack for that would hold little. git also compresses all it puts in one.
-    const stored = await this.storeAhead(ctx, files, stop)
-    const cfg = many && !stored ? [...PACK_CFG] : []
+    // A second earlier, since a file system can be behind the clock.
+    const since = new Date(Date.now() - 1000)
+    const stored = await this.storeAhead(ctx, files, since, stop)
+    // Also when hardly anything is left to store: this way git reads a file piece by piece. Otherwise it maps one of more than
+    // 32 KB into memory, and a program that cuts the file short at that moment ends git with a signal.
+    const cfg = many || stored ? [...PACK_CFG] : []
     const rules = excludes.length > 0 ? this.scratch(ctx, 'exclude') : null
     try {
       if (rules) {
@@ -1831,6 +1855,7 @@ export class Checkpoints {
     } finally {
       if (rules) rmSync(rules, { force: true })
     }
+    if (stored) this.markTouched(ctx, since)
     const done = many ? await this.writeManyTrees(ctx) : await this.writeTree(ctx, join(ctx.shadowDir, 'index'), [])
     // Rolling back to a snapshot that lost its files would delete them from the project. A file or two can go while
     // this runs, so only a tree that holds less than half of what is there counts as damaged.

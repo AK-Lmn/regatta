@@ -64,7 +64,7 @@ other programs. For a folder that has no index yet:
    or when git keeps it in another form (other line ends, large file storage). These files are stored from the disk.
 4. **The index** is made from those of the parts, entry by entry as git wrote them. An entry of another kind than expected is not
    used. It gets a time just before the start, and what was touched since is marked, so git reads each of those files again, also
-   one that looks the same.
+   one that looks the same. After the `git add` they are marked once more, for the next snapshot.
 
 A big change later (another branch, for example) is stored in parts too, without the copy.
 
@@ -79,6 +79,11 @@ a filter, or a small file in large file storage, that can be something else of t
 Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
 open, no index lock is there and no other Regatta is storing in that folder. The gits of a big first snapshot take no lock, so
 each Regatta keeps a file `storing.<process id>-*.tmp` there meanwhile.
+
+**A `git add` that is killed** leaves its `index.lock`, and every later snapshot would fail on it. Regatta removes the lock at once
+when its own git ended that way and no program has the lock open. A file of more than 32 KB that another program cuts short at
+that moment kills git too, since git has it mapped into memory. With `core.bigFileThreshold=0`, as at every big snapshot, git reads
+it piece by piece instead, and only that snapshot can fail.
 
 **Two copies of Regatta.** One app data folder belongs to one open copy: a second start brings the window that is open to the
 front and ends. A copy with app data of its own (`REGATTA_USER_DATA`) runs beside it and has its own checkpoints. But the

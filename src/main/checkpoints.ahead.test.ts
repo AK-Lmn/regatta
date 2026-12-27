@@ -3,7 +3,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -61,7 +61,7 @@ function store(base: string, ...args: string[]): string {
 const opening = (base: string): string => store(base, 'ls-tree', '-r', '-z', store(base, 'for-each-ref', '--format=%(objectname)', 'refs/regatta/s/').trim().split('\n')[0]!)
 
 /** What one plain `git add -A` with the same rules makes of the folder. */
-function alone(cwd: string): string {
+function alone(cwd: string, of = (tree: string): string[] => ['ls-tree', '-r', '-z', tree]): string {
   const dir = temp('regatta-ahead-alone-')
   const env = { ...process.env, GIT_DIR: join(dir, 'git'), GIT_WORK_TREE: cwd, GIT_INDEX_FILE: join(dir, 'index'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
   const run = (...args: string[]): string => execFileSync(REAL_GIT, ['-c', 'core.precomposeUnicode=false', '-c', 'advice.addEmbeddedRepo=false', ...args], { cwd, env, encoding: 'utf8', maxBuffer: 1e8 })
@@ -70,8 +70,9 @@ function alone(cwd: string): string {
   writeFileSync(join(dir, 'git', 'info', 'attributes'), '* -text -eol -filter -ident -working-tree-encoding\n')
   writeFileSync(join(dir, 'git', 'info', 'exclude'), 'node_modules/\ndist/\nbuild/\n.next/\ntarget/\n')
   run('add', '-A')
-  return run('ls-tree', '-r', '-z', run('write-tree').trim())
+  return run(...of(run('write-tree').trim()))
 }
+const aloneTree = (cwd: string): string => alone(cwd, (tree) => ['rev-parse', tree])
 
 /** Puts a `git` in front that writes down the command of each call, and runs `script` first ("$cmd" is the command). */
 async function withGit<T>(script: string, task: (calls: () => string[]) => Promise<T>): Promise<T> {
@@ -117,9 +118,9 @@ describe('the first snapshot of a big project', () => {
       await c.stepStart('s1', 'fake', cwd, 'edit')
       expect(count(calls(), 'pack-objects')).toBeGreaterThan(0)
       expect(count(calls(), 'update-index')).toBeGreaterThan(0)
-      // The big `git add` finds everything there, so it must not pack it all again.
-      expect(calls().filter((l) => l.startsWith('add ') && l.includes('bigFileThreshold'))).toEqual([])
     })
+    // The big `git add` finds everything there, so it does not pack it again: one pack of what was copied, one of the rest.
+    expect(readdirSync(join(storeOf(base), 'git', 'objects', 'pack')).filter((n) => n.endsWith('.pack')).length).toBeLessThanOrEqual(2)
     expect(logs).toEqual([])
     expect(opening(base)).toBe(alone(cwd))
     expect(listing(join(cwd, '.git'))).toEqual(before)
@@ -330,6 +331,17 @@ describe('the first snapshot of a big project', () => {
     expect(readFileSync(file, 'utf8')).toMatch(/^FILE 3/)
     expect(opening(base)).toBe(alone(cwd))
   })
+
+  it('has such an edit also when it comes after the folder was stored and before the first prompt', async () => {
+    const cwd = repository()
+    const file = join(cwd, 'part0', 'f3.txt')
+    const { c, base } = make()
+    await withGit(`[ "$cmd" = add ] && touch -t 202001011000 '${file}'`, () => c.prepare('s1', cwd))
+    writeFileSync(file, readFileSync(file, 'utf8').replace('file', 'FILE'))
+    execFileSync('touch', ['-t', '202001011000', file])
+    await c.stepStart('s1', 'fake', cwd, 'edit')
+    expect(opening(base)).toBe(alone(cwd))
+  })
 })
 
 describe('storing ahead that does not work out', () => {
@@ -420,6 +432,61 @@ describe('storing ahead that does not work out', () => {
     expect([logs, leftovers(base), existsSync(join(storeOf(base), 'index'))]).toEqual([[], [], false])
     await c.stepStart('s1', 'fake', cwd, 'edit')
     expect(opening(base)).toBe(alone(cwd))
+  })
+})
+
+describe('a git that is killed while it adds', () => {
+  it('is not killed by a file that is cut short at that moment, and the next undo point works', async () => {
+    const cwd = plain()
+    const logs = Array.from({ length: 60 }, (_, i) => join(cwd, `run${i}.log`))
+    const long = 'a line of a log\n'.repeat(20_000)
+    for (const file of logs) writeFileSync(file, long)
+    const source = join(temp('regatta-ahead-long-'), 'long')
+    writeFileSync(source, `${long}more\n`)
+    // Programs that begin their logs anew, again and again, for as long as the `git add` runs.
+    const cut = `for k in 0 1 2 3; do (while :; do for i in $(seq $k 4 59); do : > '${cwd}'/run$i.log; cat '${source}' > '${cwd}'/run$i.log; done; done) & p="$p $!"; done`
+    const script = `if [ "$cmd" = add ]; then ${cut}; '${REAL_GIT}' "$@"; code=$?; kill $p; wait $p 2>/dev/null; sleep 0.2; exit $code; fi`
+    for (let i = 0; i < 5; i++) {
+      const { c, base } = make()
+      // It can fail on such a file, as before. But it ends by itself and takes its lock along.
+      await withGit(script, () => c.stepStart('s1', 'fake', cwd, 'edit').catch(() => undefined))
+      expect(leftovers(base)).toEqual([])
+      await c.stepEnd('s1')
+      await c.stepStart('s1', 'fake', cwd, 'next')
+      expect(store(base, 'write-tree')).toBe(aloneTree(cwd))
+    }
+  })
+
+  it.each([
+    ['is removed when nothing has it open', false],
+    ['stays when another program has it open', true]
+  ])('leaves a lock, which %s', async (_, open) => {
+    const cwd = plain(120)
+    const { c, base } = make()
+    await c.stepStart('s1', 'fake', cwd, 'first')
+    await c.stepEnd('s1')
+    const lock = join(storeOf(base), 'index.lock')
+    writeFileSync(join(cwd, 'part0', 'f1.txt'), 'edited\n')
+    const held: number[] = []
+    try {
+      await withGit(`if [ "$cmd" = add ]; then : > "$GIT_INDEX_FILE.lock"; while [ ! -e "$(dirname "$0")/go" ]; do sleep 0.02; done; kill -9 $$; fi`, async () => {
+        const step = c.stepStart('s1', 'fake', cwd, 'edit').then(
+          () => '',
+          (err: Error) => err.message
+        )
+        await vi.waitUntil(() => existsSync(lock), { timeout: 10_000 })
+        if (open) held.push(openSync(lock, 'r+'))
+        writeFileSync(join(process.env['PATH']!.split(':')[0]!, 'go'), '')
+        expect(await step).toMatch(/SIGKILL/)
+      })
+      expect(existsSync(lock)).toBe(open)
+    } finally {
+      for (const fd of held) closeSync(fd)
+    }
+    if (open) return
+    await c.stepEnd('s1')
+    await c.stepStart('s1', 'fake', cwd, 'next')
+    expect(store(base, 'write-tree')).toBe(aloneTree(cwd))
   })
 })
 
