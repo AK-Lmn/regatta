@@ -221,7 +221,7 @@ describe('countTests: tests that are switched off', () => {
   it.each(['t.Skip("later")', 't.Skipf("later: %d", 3)', 't.SkipNow()'])('counts %s inside a Go test', (skip) => {
     const test = (line: string): string => `func TestPay(t *testing.T) {\n\t${line}\n\tassert.Equal(t, 3, pay())\n}\n`
     expect(countTests(test(skip), 'pay_test.go')).toEqual({ cases: 1, assertions: 1, skipped: 1 })
-    for (const line of ['x := 1', `// ${skip}`, `/*\n${skip}\n*/`, `x := "${skip.replace(/"/g, '\\"')}"`, `x := \`\n${skip}\n\``])
+    for (const line of ['x := 1', `// ${skip}`, `/*\n${skip}\n*/`, `x := ${JSON.stringify(skip)}`, `x := \`\n${skip}\n\``])
       expect(countTests(test(line), 'pay_test.go'), line).toEqual({ cases: 1, assertions: 1 })
   })
 
