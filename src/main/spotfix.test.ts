@@ -999,10 +999,7 @@ describe('Spot fix Undo, tried again after the user did something', () => {
     expect([textOf(join(fix.project, 'page')), textOf(join(fix.project, 'other'))]).toEqual([want && want + '!'.repeat(stops), 'orig'])
   }, 60_000)
 
-  it.each([
-    [3, 'undone', null, 'orig'],
-    [2, 'review', 'Stopped at round 2: its checkpoint is not in the list any more. Older rounds were left as they are.', 'two']
-  ])('uses what an earlier try did, or says why it stops, when the checkpoint of round %i is gone', async (round, status, undoNote, notes) => {
+  it.each([3, 2])('stops and says why when the checkpoint of round %i is gone, whatever an earlier try did', async (round) => {
     const fix = await afterRounds({ page: 'orig', notes: 'orig' }, { notes: 'one' }, { notes: 'two' }, { page: 'three' })
     writeFileSync(join(fix.project, 'notes'), 'mine')
     expect((await fix.open().undo(fix.id)).undoNote).toBe('Stopped at round 1: you edited notes since; older rounds were left as they are.')
@@ -1012,8 +1009,11 @@ describe('Spot fix Undo, tried again after the user did something', () => {
     const steps = JSON.parse(readFileSync(list, 'utf8')) as unknown[]
     expect(steps).toHaveLength(3)
     writeFileSync(list, JSON.stringify(steps.filter((_, i) => i !== 3 - round)))
-    expect(await fix.open().undo(fix.id)).toMatchObject({ status, undoNote })
-    expect([textOf(join(fix.project, 'page')), textOf(join(fix.project, 'notes'))]).toEqual(['orig', notes])
+    expect(await fix.open().undo(fix.id)).toMatchObject({
+      status: 'review',
+      undoNote: `Stopped at round ${round}: its checkpoint is not in the list any more. Older rounds were left as they are.`
+    })
+    expect([textOf(join(fix.project, 'page')), textOf(join(fix.project, 'notes'))]).toEqual(['orig', 'two'])
   }, 60_000)
 
   it('stops with the reason when a roll back fails, also for a round that was undone completely before', async () => {

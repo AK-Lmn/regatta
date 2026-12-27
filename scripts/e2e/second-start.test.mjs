@@ -1,10 +1,10 @@
 // A second start of the app with the same app data: the open window comes to the front and nothing else happens.
 
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { launch, repo } from './lib.mjs'
 
 /** Every file of Regatta below these folders with its text and time. What Chromium keeps in the profile is its own. */
@@ -56,7 +56,7 @@ export default async function secondStart() {
     for (const name of ['restore', 'show', 'focus']) win[name] = () => globalThis.shown.push(name)
     app.focus = () => globalThis.shown.push('app to the front')
     app.show = () => undefined
-    app.relaunch = () => globalThis.shown.push('open again')
+    app.relaunch = () => globalThis.shown.push(`open again with ${process.env.REGATTA_CWD}`)
   })
 
   try {
@@ -81,7 +81,8 @@ export default async function secondStart() {
     })
 
     await t.step('a project', async () => {
-      await start({ REGATTA_CWD: project })
+      // Seen from the folder of the second start, which the first copy does not know.
+      await start({ REGATTA_CWD: relative(repo, project) })
       await t.win.waitForFunction((root) => window.regatta.invoke('workspace:get').then((ws) => ws.root === root), project, { timeout: 5000 })
       const shown = await t.win.evaluate(() => document.body.innerText)
       t.check('the project of the second start opens in the window that is there', shown.includes(project.split('/').pop()))
@@ -131,13 +132,13 @@ export default async function secondStart() {
     })
 
     await t.step('while it ends', async () => {
-      const done = await t.app.evaluate(({ app }) => {
+      const done = await t.app.evaluate(({ app }, project) => {
         // Both in one go, so that it cannot have ended in between.
         app.emit('before-quit', { preventDefault: () => undefined })
-        for (let i = 0; i < 2; i++) app.emit('second-instance', {}, [], '', {})
+        for (let i = 0; i < 2; i++) app.emit('second-instance', {}, [], '', { project })
         return globalThis.shown.splice(0)
-      })
-      t.check('a start while the app is ending opens it once more after that', done.join() === 'open again', done.join())
+      }, project)
+      t.check('a start while the app is ending opens it once more after that, with its project', done.join() === `open again with ${project}`, done.join())
     })
   } finally {
     rmSync(project, { recursive: true, force: true })
@@ -151,5 +152,21 @@ export default async function secondStart() {
   after.check('a lock left by a crash does not keep the app from starting', (await after.app.windows()).length === 1)
   const last = await after.close()
   rmSync(profile, { recursive: true, force: true })
+
+  // Where no lock can be made there is no other copy either, so the app opens as it did before there was a lock.
+  const locked = mkdtempSync(join(tmpdir(), 'regatta-e2e-read-only-'))
+  writeFileSync(join(locked, 'regatta-settings.json'), JSON.stringify({ prefs: { welcomeSeen: true } }))
+  chmodSync(locked, 0o555)
+  try {
+    accessSync(locked, constants.W_OK)
+    console.log('  SKIP  an app data folder that is read only (this user can write everywhere)')
+  } catch {
+    const alone = await launch('second-start-read-only', { profile: locked, env: { REGATTA_CWD: '' } })
+    alone.check('the app opens when its app data folder is read only', (await alone.app.windows()).length === 1 && !readdirSync(locked).includes('SingletonLock'))
+    last.push(...(await alone.close()))
+  } finally {
+    chmodSync(locked, 0o755)
+    rmSync(locked, { recursive: true, force: true })
+  }
   return [...results, ...last]
 }

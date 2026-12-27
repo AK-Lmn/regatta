@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { FolderOpen, LayoutGrid } from 'lucide-react'
 import type { SessionState, SessionStatus } from '@shared/types'
+import { bridge } from '../lib/bridge'
 import { savePreference } from '../lib/savePreference'
 import { useSessions } from '../store/sessions'
 import { useUi } from '../store/ui'
@@ -11,6 +12,7 @@ import { useNow } from '../lib/useNow'
 import { AgentBadge, StatusChip } from '../components/marks'
 import { Modal } from '../components/overlay'
 import { Button } from '../components/ui'
+import { CopyButton } from './night/CopyButton'
 
 const SUBTITLES = [
   'Regatta runs the agent CLIs you already have.',
@@ -32,14 +34,30 @@ const STATUS_ROWS: { state: SessionState; sentence: string }[] = [
 
 function AgentsStep(): React.JSX.Element {
   const agents = useSessions((s) => s.agents)
+  const [scanning, setScanning] = useState(false)
   const installed = agents.filter((a) => a.installed && a.kind !== 'shell' && a.kind !== 'fake')
+
+  const rescan = (): void => {
+    setScanning(true)
+    void bridge
+      .invoke('agents:rescan')
+      .then((next) => useSessions.setState({ agents: next }))
+      .catch(() => undefined)
+      .finally(() => setScanning(false))
+  }
+
   return (
     <div data-testid="welcome-step-1">
-      {installed.length === 0 && (
-        <p className="mb-3 rounded-lg border border-line bg-panel px-3 py-2 text-[12.5px] leading-relaxed text-muted">
-          Regatta runs the agent CLIs you already have. Install one, then reopen this from Settings &gt; General.
+      <div className="mb-3 flex items-center gap-3">
+        <p className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-muted">
+          {installed.length === 0
+            ? 'Install one of these agents in your terminal, then look again.'
+            : 'Want another agent? Install it in your terminal, then look again.'}
         </p>
-      )}
+        <Button variant="subtle" size="sm" data-testid="welcome-rescan" onClick={rescan} disabled={scanning}>
+          {scanning ? 'Looking' : 'Look again'}
+        </Button>
+      </div>
       <div className="space-y-1.5">
         {agents.map((a) => (
           <div
@@ -48,10 +66,22 @@ function AgentsStep(): React.JSX.Element {
             className="flex items-center gap-3 rounded-lg border border-line bg-panel px-3 py-2"
           >
             <AgentBadge kind={a.kind} size={20} />
-            <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{a.name}</span>
-            <span className={a.installed ? 'shrink-0 text-[12px] text-st-idle' : 'shrink-0 text-[12px] text-faint'}>
-              {a.installed ? 'Found' : 'Not found on your PATH'}
-            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-3">
+                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{a.name}</span>
+                <span className={a.installed ? 'shrink-0 text-[12px] text-st-idle' : 'shrink-0 text-[12px] text-faint'}>
+                  {a.installed ? 'Found' : 'Not found on your PATH'}
+                </span>
+              </div>
+              {!a.installed && a.install && (
+                <div className="mt-0.5 flex items-center gap-1">
+                  <code data-testid={`welcome-install-${a.kind}`} className="min-w-0 font-mono text-[11px] break-words text-muted select-text">
+                    {a.install}
+                  </code>
+                  <CopyButton text={a.install} testId={`welcome-copy-${a.kind}`} title={`Copy the install command for ${a.name}`} />
+                </div>
+              )}
+            </div>
           </div>
         ))}
       </div>
