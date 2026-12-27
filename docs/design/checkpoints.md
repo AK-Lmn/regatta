@@ -118,7 +118,8 @@ came, the store is removed the next time a pane opens anywhere.
 **Quitting in the middle of a turn.** The panes close, so their turns end there. Quitting waits for their closing snapshots,
 as part of the 6 seconds it gives everything at most. Cut short, the turn would be a failed checkpoint after the restart.
 
-**A snapshot that takes too long.** The first prompt waits 30 seconds at most, then the agent starts without a
+**A snapshot that takes too long.** After a second the pane says what the prompt waits for. Escape or Cancel takes the prompt
+back: the agent keeps the text and gets no Enter. The first prompt waits 30 seconds at most, then the agent starts without a
 checkpoint, and so do the next prompts in that folder, at once, until the snapshot is through. When git reaches its time
 limit (120 seconds), the next prompt tries again if the folder was recorded in time before: then the computer was
 probably busy. The second time in a row, or in a folder that was never recorded, the panel says that Regatta could not

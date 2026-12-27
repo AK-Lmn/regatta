@@ -21,6 +21,8 @@ const STEP_LABEL = 200
 const BETWEEN = 'Between two prompts'
 /** Input waits this long at most for the opening checkpoint, so a stuck git cannot swallow a keypress. */
 const STEP_START_CEILING_MS = 30_000
+/** A prompt that waits longer than this says so in its pane. */
+const SAVING_SHOWN_MS = 1000
 /** The hook answer must come before the agent's own 30 second wait for it ends. */
 const HOOK_START_CEILING_MS = 25_000
 
@@ -80,6 +82,8 @@ interface Session {
   /** Input held back until the opening checkpoint exists, in order. */
   inputQueue: QueuedInput[]
   draining: boolean
+  /** The Enter that waits for its checkpoint right now. */
+  held: QueuedInput | null
   /** The opening checkpoint while it is still being made. */
   opening: Promise<void> | null
   /** A checkpoint an earlier prompt no longer waited for and that is still being made. The next prompt does not wait either. */
@@ -238,6 +242,7 @@ export class SessionManager {
       hookSeen: false,
       inputQueue: [],
       draining: false,
+      held: null,
       opening: null,
       late: null,
       epoch: 0,
@@ -397,6 +402,13 @@ export class SessionManager {
     this.deps.emit('session:draft', { id: s.info.id, draft })
   }
 
+  /** Tells the window whether a prompt has been waiting for its checkpoint for a moment. */
+  private noteSaving(s: Session, saving: boolean): void {
+    if (saving === (s.info.saving === true) || !this.sessions.has(s.info.id)) return
+    s.info.saving = saving
+    this.deps.emit('session:saving', { id: s.info.id, saving })
+  }
+
   private applyStatus(session: Session, status: SessionStatus | null): void {
     if (!status) return
     const { info, tracker, state: before, onlyAnswersKeys: answered } = session
@@ -474,10 +486,18 @@ export class SessionManager {
     const opens = !session.stepOpen
     const begun = this.beginStep(session, job?.submitted.slice(0, STEP_LABEL))
     if (opens && job?.submitted) session.stepFor = job
+    if (job) session.held = job
+    const epoch = session.epoch
+    const shown = setTimeout(() => {
+      if (session.epoch === epoch) this.noteSaving(session, true)
+    }, SAVING_SHOWN_MS)
     try {
       await Promise.race([begun, ceiling])
     } finally {
       if (timer) clearTimeout(timer)
+      clearTimeout(shown)
+      if (session.held === job) session.held = null
+      this.noteSaving(session, false)
     }
     if (timedOut) {
       session.stepLate = true
@@ -550,12 +570,14 @@ export class SessionManager {
     job.control?.delivered?.()
   }
 
-  /** Cancels input that is still waiting for its checkpoint (Ctrl-C, or the session going away). */
+  /** Cancels input that is still waiting for its checkpoint (Ctrl-C, Escape, or the session going away). */
   private cancelQueued(s: Session): void {
     // The step can stay open without its prompt, so the next one gives it a name.
     if (s.draining && s.stepOpen) s.stepUnnamed = true
     s.epoch++
     s.inputQueue.length = 0
+    s.held = null
+    this.noteSaving(s, false)
     s.typed = ''
     s.drafted = false
     s.heldKey.text = ''
@@ -601,6 +623,15 @@ export class SessionManager {
     // Once accepted this is the person's input, whether it can be delivered now or has to wait. A click into
     // the pane or a change of window is not: the terminal reports those by itself.
     if (fromUser && !isTerminalReport(data)) this.onUserInput?.(id)
+    // Escape takes back a prompt that still waits. The agent has its text, but not the Enter, so the text stays there to be
+    // sent later. The agent does not get the Escape either: it could clear that text.
+    if (s.held && data === '\x1b') {
+      const text = /^[\r\n]+$/.test(s.held.data) ? s.held.submitted : ''
+      this.cancelQueued(s)
+      s.typed = text
+      s.drafted = text !== ''
+      return
+    }
     // Ctrl-C passes straight through and cancels a submit that is still waiting for its checkpoint.
     const interruptAt = data.lastIndexOf('\x03')
     const interrupt = interruptAt !== -1

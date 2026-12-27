@@ -189,6 +189,32 @@ export default async function checkpoints() {
       t.check('the line is gone after the next save', (await notes.count()) === 0)
       t.check('both steps are saved', ['locked.txt', 'open.txt'].every((file) => readFileSync(list, 'utf8').includes(file)))
     })
+
+    await t.step('a prompt that waits for its undo point', async () => {
+      await win.keyboard.press('Escape')
+      await win.waitForSelector('[data-testid=checkpoints-panel]', { state: 'detached', timeout: 5000 })
+      // A git that takes long to store the files, as in a very big project.
+      const slow = join(t.world, 'slow')
+      const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+      writeFileSync(join(t.world, 'bin', 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = add ] && [ -e '${slow}' ] && sleep 6; done\nexec '${real}' "$@"\n`, { mode: 0o755 })
+      writeFileSync(slow, '')
+      const line = win.locator('[data-testid=pane-saving]')
+      await t.typeInto(0, 'a slow one')
+      await line.waitFor({ timeout: 8000 })
+      const text = await line.innerText()
+      t.check('the pane says what it waits for', text.replace(/\s+/g, ' ') === 'Making an undo point before Test Agent starts. Cancel', text)
+      // The line fades in.
+      await win.waitForTimeout(600)
+      await t.shot('08-waits')
+      await win.keyboard.press('Escape')
+      await line.waitFor({ state: 'detached', timeout: 2000 })
+      t.check('Escape takes the prompt back', (await t.stateOf(0)) !== 'working', String(await t.stateOf(0)))
+      rmSync(slow)
+      await win.keyboard.press('Enter')
+      await t.waitForState(0, 'working', 12000)
+      t.check('Enter sends it after all', (await line.count()) === 0)
+      await t.waitForState(0, 'idle', 12000)
+    })
   } finally {
     results = await t.close()
     rmSync(repo, { recursive: true, force: true })

@@ -186,6 +186,18 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
       </header>
       <div ref={body} className="relative min-h-0 flex-1" />
       {session.limit && <RelayCard session={session} />}
+      {session.saving && !ended && (
+        <div
+          data-testid="pane-saving"
+          role="status"
+          className="absolute inset-x-3 bottom-3 flex items-center gap-2 rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up"
+        >
+          <span className="text-muted">Making an undo point before {AGENTS[session.agent].name} starts.</span>
+          <button type="button" className="ml-auto text-muted hover:text-fg" onClick={() => bridge.send('session:write', id, '\x1b')}>
+            Cancel
+          </button>
+        </div>
+      )}
       {ended && (
         <div className="absolute inset-x-3 bottom-3 flex items-center gap-2 rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up">
           <span className="text-muted">

@@ -302,6 +302,41 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     expect(steps.relabel.mock.calls.at(-1)).toEqual([id, 'three'])
   })
 
+  it('is taken back by Escape: the text stays with the agent, and the next Enter sends it under its name', async () => {
+    const { manager, steps, id, gate, written } = await typed()
+    manager.write(id, '\r')
+    manager.write(id, '\x1b')
+    gate.resolve()
+    await flush()
+    // Neither the Enter nor the Escape reached the agent, which could have cleared the text.
+    expect(written()).toEqual(['two'])
+    expect(manager.get(id)!.draft).toBe(true)
+    manager.write(id, '\r')
+    await vi.waitUntil(() => written().length === 2)
+    expect(written()).toEqual(['two', '\r'])
+    expect(manager.lastPrompt(id)).toBe('two')
+    expect(steps.relabel.mock.calls.at(-1)).toEqual([id, 'two'])
+    // Nothing waits now, so an Escape is for the agent.
+    manager.write(id, '\x1b')
+    expect(written().at(-1)).toBe('\x1b')
+  })
+
+  it('says so in the pane after a second, until it is sent or taken back', async () => {
+    const { manager, id, gate } = await typed()
+    const saving = (): boolean => manager.get(id)!.saving === true
+    manager.write(id, '\r')
+    await flush()
+    expect(saving()).toBe(false)
+    await vi.waitUntil(saving, { timeout: 3000 })
+    manager.write(id, '\x1b')
+    expect(saving()).toBe(false)
+    manager.write(id, '\r')
+    await new Promise((r) => setTimeout(r, 1100))
+    gate.resolve()
+    await vi.waitUntil(() => manager.get(id)!.status.state === 'working')
+    expect(saving()).toBe(false)
+  })
+
   it('never comes: the step closes when the typing has stopped, and when the program ends', async () => {
     const { manager, steps, id, gate } = await typed(undefined, 1)
     gate.resolve()

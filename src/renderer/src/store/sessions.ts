@@ -62,7 +62,7 @@ export const useSessions = create<SessionsState>((set, get) => ({
           focusedId: info.id
         }))
       })
-      const update = ({ id, ...patch }: EventChannels['session:status' | 'session:draft' | 'session:exit' | 'session:limit']): void => {
+      const update = ({ id, ...patch }: EventChannels['session:status' | 'session:draft' | 'session:saving' | 'session:exit' | 'session:limit']): void => {
         const { sessions } = get()
         const info = sessions[id]
         if (info) set({ sessions: { ...sessions, [id]: { ...info, ...patch } } })
@@ -70,6 +70,7 @@ export const useSessions = create<SessionsState>((set, get) => ({
       }
       bridge.on('session:status', update)
       bridge.on('session:draft', update)
+      bridge.on('session:saving', update)
       bridge.on('session:exit', update)
       bridge.on('session:limit', update)
       bridge.on('session:removed', ({ id }) => {
