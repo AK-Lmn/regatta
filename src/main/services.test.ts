@@ -36,8 +36,8 @@ function box(services: Record<string, string>, extraEnv: Record<string, string> 
     writeFileSync(path, `#!/bin/sh\n${body}\n`, 'utf8')
     chmodSync(path, 0o755)
   }
-  // The fake bin comes first; system folders are appended so scripts can use /usr/bin/env.
-  return { env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, FAKELOG: log, ...extraEnv }, home, log }
+  // Only fake executables are on PATH; the fakes use absolute paths for system utilities.
+  return { env: { PATH: bin, HOME: home, FAKELOG: log, ...extraEnv }, home, log }
 }
 
 function deps(b: Box, overrides: Partial<ServicesDeps> = {}): ServicesDeps {
@@ -138,7 +138,7 @@ exit 1`
 const VERCEL_HANGS = `echo "vercel $*" >> "$FAKELOG"
 case "$*" in
   "--version") echo "Vercel CLI 54.3.0"; exit 0 ;;
-  "whoami --non-interactive") exec sleep 30 ;;
+  "whoami --non-interactive") exec /bin/sleep 30 ;;
 esac
 exit 1`
 
@@ -326,7 +326,7 @@ exit 1` })
   it('passes GH_PROMPT_DISABLED and NO_COLOR and keeps the environment from deps', async () => {
     const b = box({
       gh: `echo "gh $*" >> "$FAKELOG"
-env > "$FAKELOG.env"
+/usr/bin/env > "$FAKELOG.env"
 case "$*" in
   "--version") echo "gh version 2.62.0"; exit 0 ;;
   "auth status") exit 4 ;;
