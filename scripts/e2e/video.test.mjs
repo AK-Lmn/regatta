@@ -40,10 +40,12 @@ const rect = (win, selector) =>
 async function shot(t, name) {
   // The capture is the last frame the window painted; after a burst of typing that can be a few frames old.
   await t.win.waitForTimeout(150)
-  const png = await t.app.evaluate(async ({ BrowserWindow }) => {
-    const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage()
+  const png = await t.app.evaluate(async ({ BrowserWindow }, pageUrl) => {
+    const target = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL() === pageUrl)
+    if (!target) throw new Error('the app window is gone')
+    const image = await target.webContents.capturePage(undefined, { stayHidden: true })
     return image.toPNG().toString('base64')
-  })
+  }, t.win.url())
   writeFileSync(join(t.shots, `${name}.png`), Buffer.from(png, 'base64'))
 }
 
@@ -52,38 +54,56 @@ async function pictureOnScreen(t, area) {
   const viewport = await t.win.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight }))
   return t.app.evaluate(
     async ({ BrowserWindow }, args) => {
-      const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage()
-      const size = image.getSize()
-      const sx = size.width / args.viewport.w
-      const sy = size.height / args.viewport.h
+      const target = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL() === args.pageUrl)
+      if (!target) throw new Error('the app window is gone')
+      const image = await target.webContents.capturePage(undefined, { stayHidden: true })
+      const scale = image.getScaleFactors()[0] ?? 1
+      const dips = image.getSize()
+      const width = Math.round(dips.width * scale)
+      const height = Math.round(dips.height * scale)
+      const sx = width / args.viewport.w
+      const sy = height / args.viewport.h
       const bitmap = image.toBitmap()
-      const x0 = Math.max(0, Math.floor(args.area.x * sx))
-      const x1 = Math.min(size.width, Math.ceil((args.area.x + args.area.w) * sx))
-      const y0 = Math.max(0, Math.floor(args.area.y * sy))
-      const y1 = Math.min(size.height, Math.ceil((args.area.y + args.area.h) * sy))
-      let minX = x1
-      let maxX = -1
-      let minY = y1
-      let maxY = -1
+      const x0 = Math.max(0, Math.ceil(args.area.x * sx))
+      const x1 = Math.min(width, Math.floor((args.area.x + args.area.w) * sx))
+      const y0 = Math.max(0, Math.ceil(args.area.y * sy))
+      const y1 = Math.min(height, Math.floor((args.area.y + args.area.h) * sy))
+      const rows = new Uint32Array(y1 - y0)
+      const cols = new Uint32Array(x1 - x0)
       let bright = 0
       for (let y = y0; y < y1; y++) {
-        const row = y * size.width * 4
+        const row = y * width * 4
         for (let x = x0; x < x1; x++) {
           const i = row + x * 4
           const b = bitmap[i]
           const g = bitmap[i + 1]
           const r = bitmap[i + 2]
           const peak = r > g ? (r > b ? r : b) : g > b ? g : b
-          if (peak > 6) {
-            if (x < minX) minX = x
-            if (x > maxX) maxX = x
-            if (y < minY) minY = y
-            if (y > maxY) maxY = y
+          if (peak > 20) {
+            rows[y - y0]++
+            cols[x - x0]++
             if (peak > 170) bright++
           }
         }
       }
-      if (maxX < 0) return null
+      // One stray compositing pixel must not move the edge. A real edge of these scenes is a line of them.
+      const rowNeed = Math.max(4, Math.floor((x1 - x0) * 0.02))
+      const colNeed = Math.max(4, Math.floor((y1 - y0) * 0.02))
+      let minX = x1
+      let maxX = -1
+      let minY = y1
+      let maxY = -1
+      for (let x = 0; x < cols.length; x++) {
+        if (cols[x] < colNeed) continue
+        if (x0 + x < minX) minX = x0 + x
+        if (x0 + x > maxX) maxX = x0 + x
+      }
+      for (let y = 0; y < rows.length; y++) {
+        if (rows[y] < rowNeed) continue
+        if (y0 + y < minY) minY = y0 + y
+        if (y0 + y > maxY) maxY = y0 + y
+      }
+      if (maxX < 0 || maxY < 0) return null
       return {
         left: (minX - x0) / sx,
         top: (minY - y0) / sy,
@@ -94,7 +114,7 @@ async function pictureOnScreen(t, area) {
         bright
       }
     },
-    { area, viewport }
+    { area, viewport, pageUrl: t.win.url() }
   )
 }
 
@@ -142,6 +162,25 @@ async function settled(win) {
   }
 }
 
+/** Waits until the compositor's picture is the stage the guest page already reports. */
+async function paintedPicture(t, player, guest) {
+  let seen = null
+  for (let i = 0; i < 50; i++) {
+    seen = await pictureOnScreen(t, player)
+    if (
+      seen &&
+      near(seen.left, guest.x, 2) &&
+      near(seen.top, guest.y, 2) &&
+      near(seen.width, guest.w, 2.5) &&
+      near(seen.height, guest.h, 2.5)
+    ) {
+      return seen
+    }
+    await t.win.waitForTimeout(100)
+  }
+  return seen
+}
+
 /**
  * The stage on screen must keep its aspect ratio, sit in the middle of the player, use as much of the
  * player as it can, and be the same stage the page says it drew. Read from the page and from pixels.
@@ -153,7 +192,7 @@ async function checkLayout(t, label) {
   const player = await rect(win, '[data-testid=video-player]')
   const view = await rect(win, '[data-testid=video-webview]')
   const guest = await guestLayout(win)
-  const seen = await pictureOnScreen(t, player)
+  const seen = await paintedPicture(t, player, guest)
   const aspect = guest.sw / guest.sh
   t.check(`${label}: the webview fills the player area`, near(view.w, player.w, 1) && near(view.h, player.h, 1), `${view.w}x${view.h} in ${player.w}x${player.h}`)
   t.check(`${label}: the page sees that same size`, near(guest.iw, view.w, 1) && near(guest.ih, view.h, 1), `${guest.iw}x${guest.ih}`)
@@ -351,6 +390,14 @@ export default async function video() {
     t.check('the clock reads the start and the length', ((await win.locator('[data-testid=video-time]').textContent()) ?? '').trim() === '0:00.0 / 0:12.0')
     t.check('the header gives the length, the size and the frame rate', ((await win.locator('[data-testid=video-meta]').textContent()) ?? '').trim() === '12.0 s · 1280×720 · 30 fps')
     t.check('the first scene is the one marked as playing', (await win.getAttribute('[data-testid=video-scene-panes]', 'data-active')) === 'true')
+    await win.waitForFunction(
+      () => {
+        const imgs = [...document.querySelectorAll('[data-testid^=video-scene-] img')]
+        return imgs.length === 4 && imgs.every((img) => img.complete && img.naturalWidth > 0)
+      },
+      undefined,
+      { timeout: 10000 }
+    )
     t.check('every scene block has its thumbnail', (await win.locator('[data-testid^=video-scene-] img').count()) === 4)
     t.check('a wide video fills its blocks with the thumbnails', (await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].every((img) => getComputedStyle(img).objectFit === 'cover'))))
     const broken = await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].filter((img) => !img.complete || img.naturalWidth === 0).length)
@@ -739,6 +786,14 @@ export default async function video() {
     await win.waitForSelector('[data-testid=video-player][data-phase=ready]', { timeout: 30000 })
     const meta = ((await win.locator('[data-testid=video-meta]').textContent()) ?? '').trim()
     t.check('the header now reads the portrait size', meta === '4.0 s · 720×1280 · 30 fps', meta)
+    await win.waitForFunction(
+      () => {
+        const imgs = [...document.querySelectorAll('[data-testid^=video-scene-] img')]
+        return imgs.length === 2 && imgs.every((img) => img.complete && img.naturalWidth > 0)
+      },
+      undefined,
+      { timeout: 10000 }
+    )
     t.check('a tall video shows each thumbnail whole', await win.evaluate(() => [...document.querySelectorAll('[data-testid^=video-scene-] img')].length === 2 && [...document.querySelectorAll('[data-testid^=video-scene-] img')].every((img) => getComputedStyle(img).objectFit === 'contain')))
     t.check('a video without captions says so once its page has been read', ((await win.locator('[data-testid=video-captions]').textContent()) ?? '').includes('No captions'))
     await checkLayout(t, 'a 9:16 video in a tall player')

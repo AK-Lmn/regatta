@@ -69,6 +69,7 @@ async function pick(win, id, expectedBg) {
     expectedBg,
     { timeout: 8000 }
   )
+  await win.locator(`[data-testid=${id}][aria-pressed=true]`).waitFor({ timeout: 8000 })
 }
 
 export default async function themes() {

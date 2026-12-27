@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release-*']
   pull_request:
     branches: [main]
 
@@ -41,7 +41,7 @@ jobs:
   # Most of the time goes to tests that start real git processes, one after the other. test/shards.mts deals the
   # files out so that the machines finish at about the same time.
   unit:
-    name: unit tests ${{ matrix.part }}/4
+    name: unit tests ${{ matrix.part }}/3
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,12 +63,74 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Unit tests, part ${{ matrix.part }}
-        run: npm test -- --shard=${{ matrix.part }}/4
+        run: npm test -- --shard=${{ matrix.part }}/3
+
+  # The end-to-end files drive the real window. Two weighted parts fit beside the three unit-test parts in the
+  # five macOS machines a pull request can use at once.
+  e2e:
+    name: app tests ${{ matrix.part }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build app
+        run: npm run build
+      - name: End-to-end tests, part ${{ matrix.part }}
+        run: |
+          tests=$(node scripts/e2e/ci.mjs "${{ matrix.part }}")
+          echo "Running:$tests"
+          env -u ELECTRON_RUN_AS_NODE node scripts/e2e/run.mjs $tests
+
+  # The packaged smoke test builds a real Regatta.app. It stays off pull requests so they need no sixth macOS
+  # machine; main and release branches still check the bundle.
+  packaged:
+    name: app tests packaged
+    runs-on: macos-latest
+    timeout-minutes: 15
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release-'))
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build app
+        run: npm run build
+      - name: Build packaged app
+        run: env -u ELECTRON_RUN_AS_NODE npx electron-builder --mac --arm64 --publish never
+      - name: Packaged app test
+        env:
+          REGATTA_PACKAGED_APP: dist/mac-arm64/Regatta.app
+        run: env -u ELECTRON_RUN_AS_NODE node scripts/e2e/run.mjs packaged
 
   # One name to look at, and to require, however many jobs there are.
   test:
     name: test
-    needs: [build, unit]
+    needs: [build, unit, e2e, packaged]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -78,4 +140,13 @@ jobs:
         env:
           BUILD: ${{ needs.build.result }}
           UNIT: ${{ needs.unit.result }}
-        run: test "$BUILD $UNIT" = "success success"
+          E2E: ${{ needs.e2e.result }}
+          PACKAGED: ${{ needs.packaged.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          test "$BUILD $UNIT $E2E" = "success success success"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            test "$PACKAGED" = "skipped" || test "$PACKAGED" = "success"
+          else
+            test "$PACKAGED" = "success"
+          fi

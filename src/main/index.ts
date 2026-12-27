@@ -105,8 +105,9 @@ function otherCopyRuns(): boolean {
 // One app data folder belongs to one copy, or both would overwrite each other's settings and run the same schedules. A
 // second start hands over to the first and ends before it reads or writes the app data. Copies with other app data can run
 // beside it, and a render process has its own.
-// Electron also says no when the lock cannot be made, for example on a full disk. Then there is nobody to hand over to, so
-// Regatta opens without it. It asks a second time first, because the other copy can have ended just after the first answer.
+// Electron also says no when the lock cannot be made, for example on a full disk. So Regatta stays closed only when the lock
+// names a program that runs, and otherwise opens without one: two copies are possible then, a Regatta that never opens is
+// worse. It asks a second time first, because the other copy can have ended just after the first answer.
 const isFirst = Boolean(renderJobFile) || askForLock() || (!otherCopyRuns() && (askForLock() || !otherCopyRuns()))
 
 let win: BrowserWindow | null = null
@@ -212,6 +213,12 @@ else if (!isFirst) {
   handle('prefs:get', () => settings.prefs())
   let started = (): void => undefined
   answer(new Promise((resolve) => (started = resolve)), ['prefs:get'])
+
+  // The window's loaders are chosen when its page first commits, so the video address must already be there.
+  const videoResources = app.isPackaged ? join(process.resourcesPath, 'video') : join(app.getAppPath(), 'resources', 'video')
+  let videoFolderOf: (id: string) => string | null = () => null
+  handleVideoProtocol((id) => videoFolderOf(id), videoResources)
+
   buildMenu((command) => send('app:command', { command }))
   createWindow()
 
@@ -595,7 +602,6 @@ else if (!isFirst) {
     shell.showItemInFolder(path)
   })
   handle('about:licenses', () => licenseNotices(app.getAppPath()))
-  const videoResources = app.isPackaged ? join(process.resourcesPath, 'video') : join(app.getAppPath(), 'resources', 'video')
   const video = new VideoEngine({
     dataDir: app.getPath('userData'),
     resourcesDir: videoResources,
@@ -637,7 +643,7 @@ else if (!isFirst) {
     emit: (v) => send('video:changed', v),
     emitRemoved: (id) => send('video:removed', { id })
   })
-  handleVideoProtocol((id) => video.folderOf(id), videoResources)
+  videoFolderOf = (id) => video.folderOf(id)
   handle('video:list', () => video.list())
   handle('video:create', (opts) => video.create(opts))
   handle('video:remove', (id) => video.remove(id))

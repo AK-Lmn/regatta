@@ -205,7 +205,7 @@ async function captureWindow(app, url) {
       const wins = BrowserWindow.getAllWindows()
       const target = wins.find((w) => w.webContents.getURL() === pageUrl) ?? null
       if (!target) return null
-      const image = await target.webContents.capturePage()
+      const image = await target.webContents.capturePage(undefined, { stayHidden: true })
       if (image.isEmpty()) return null
       const data = image.toPNG()
       if (!data || data.length === 0) return null
