@@ -28,8 +28,16 @@ Regatta removes it at once. One that a crash left goes before a later snapshot, 
 open and no index lock is there.
 
 **What git cannot record.** One file that cannot be read, or a git repository without a commit in a subfolder, makes
-`git add -A` give up on everything. Both are left out of the snapshot like files over the size limit, and the step names
-them. Ignored files and these are never deleted by a roll back.
+`git add -A` give up on everything. Both are left out of the snapshot like files over the size limit (50 MB). Ignored files
+and these are never deleted or replaced by a roll back; the other files of the step are rolled back as usual.
+
+**What a step says about them.** `skipped` names what was left out, `changed` marks what the step made, changed or
+removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
+mode, size or time of the last change differ between the two snapshots; for a repository without a commit the same over its
+files. The panel names only those: a large video that is there at every turn says nothing. A turn that changed nothing else
+is recorded as not protected, since otherwise it would leave no step at all. Two cases are not noticed: what changes inside
+a nested repository that has a commit (git records the commit only), and a folder that cannot be opened. Top-level dependency
+and build folders (`node_modules`, `dist`, ...) are never recorded and never marked as changed.
 
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
 in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
@@ -65,6 +73,7 @@ For each file in the step:
 |---|---|
 | equals the content at `end` (or both absent) | write the content at `start` (delete if it did not exist): "rewound" |
 | differs from `end` | leave it: "kept: you edited it since" |
+| there, but left out of a snapshot of this step | leave it: "kept: not touched: checkpoints left it out (larger than 50 MB)" |
 
 A file that was on disk when the step began but not in `start` (ignored, so not recorded) is never
 deleted: at the start the step lists those names (`git ls-files -o -i --exclude-standard --directory`,
@@ -84,7 +93,9 @@ back to `end`) for the files that were rewound.
 ## UI
 
 Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time,
-files and +/- totals). "Roll back" opens a confirmation listing what will be rewound and what will
+files and +/- totals). A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than
+50 MB) and 2 more. A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the
+waiting colour otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation listing what will be rewound and what will
 be kept; the result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or
 "kept: you edited it since" badge, a note that HEAD, the index and branches were not touched, and a
 Redo button.

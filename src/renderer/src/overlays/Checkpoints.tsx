@@ -11,7 +11,7 @@ import { useUi } from '../store/ui'
 import { SlideOver } from '../components/overlay'
 import { AgentBadge } from '../components/marks'
 import { Button, cx } from '../components/ui'
-import { fileLabel, viewResult, viewStep } from './checkpoints/state'
+import { fileLabel, leftOutNote, viewResult, viewStep } from './checkpoints/state'
 
 /** "3 files +21 -25" for a step or a result's file list. */
 function totals(files: { added: number; removed: number }[]): string {
@@ -74,6 +74,7 @@ function StepRow({
   onRetry: () => void
 }): React.JSX.Element {
   const view = viewStep(step)
+  const leftOut = leftOutNote(step)
   return (
     <div data-testid="checkpoint-step" className="rounded-lg border border-line px-3 py-2.5">
       <div className="flex items-start gap-2">
@@ -101,6 +102,14 @@ function StepRow({
       {view.partialNote && (
         <p data-testid="checkpoint-partial" className="mt-2 text-[11.5px] leading-relaxed text-st-waiting">
           {view.partialNote}
+        </p>
+      )}
+      {leftOut && (
+        <p
+          data-testid="checkpoint-left-out"
+          className={cx('mt-2 text-[11.5px] leading-relaxed [overflow-wrap:anywhere]', leftOut.quiet ? 'text-muted' : 'text-st-waiting')}
+        >
+          {leftOut.text}
         </p>
       )}
 

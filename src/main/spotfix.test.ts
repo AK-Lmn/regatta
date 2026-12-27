@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -1318,5 +1318,37 @@ describe('SpotFixEngine round 3 review fixes', () => {
 
     engine.stop(first.id)
     await settle(engine, first.id)
+  }, 30_000)
+})
+
+describe('files a checkpoint leaves out', () => {
+  it('are named on the round, stay out of the way of Undo, and survive a restart', async () => {
+    const h = makeHarness({
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'a.txt'), 'fixed\n')
+        writeFileSync(join(cwd, 'film.mov'), '')
+        truncateSync(join(cwd, 'film.mov'), 51 * 1024 * 1024)
+      }
+    })
+    const done = await settle(h.engine, (await h.engine.start(request())).id)
+    expect(done.rounds[0]!.files.map((f) => f.path)).toEqual(['a.txt'])
+    expect(done.rounds[0]!.leftOut).toEqual({ text: 'film.mov (larger than 50 MB)', count: 1 })
+    expect((await h.engine.undo(done.id)).status).toBe('undone')
+    expect(readFileSync(join(h.project, 'a.txt'), 'utf8')).toBe('a original\n')
+    expect(existsSync(join(h.project, 'film.mov'))).toBe(true)
+    const saved = JSON.parse(readFileSync(join(h.dataDir, 'spotfix', 'index.json'), 'utf8')) as unknown
+    expect(JSON.stringify(saved)).toContain('film.mov (larger than 50 MB)')
+  }, 30_000)
+
+  it('a round that changed nothing else does not count as one that changed nothing', async () => {
+    const h = makeHarness({
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'film.mov'), '')
+        truncateSync(join(cwd, 'film.mov'), 51 * 1024 * 1024)
+      }
+    })
+    const done = await settle(h.engine, (await h.engine.start(request())).id)
+    expect(done.rounds[0]).toMatchObject({ files: [], stepId: null, leftOut: { text: 'film.mov (larger than 50 MB)', count: 1 } })
+    expect(done.rounds[0]!.error).toBeUndefined()
   }, 30_000)
 })

@@ -12,6 +12,9 @@ export interface StepFile {
 export interface SkippedItem {
   path: string
   reason: string
+  kind?: 'size' | 'unreadable' | 'repository' | 'folder'
+  /** It was made, changed or removed during the step. Never set for a dependency or build folder: Regatta does not look inside. */
+  changed?: boolean
 }
 
 export interface CheckpointStep {
@@ -42,6 +45,28 @@ export interface CheckpointStep {
   partialDirection?: 'rollback' | 'redo'
   /** Files and folders left out of the snapshots on purpose (too big, or a build folder). */
   skipped?: SkippedItem[]
+  /** How many left out files changed during the step. `skipped` names only the first hundred. */
+  skippedChanged?: number
+}
+
+/** The files a step changed without recording them: the first three with the reason, then how many more. */
+export interface LeftOutFiles {
+  text: string
+  count: number
+}
+
+export function leftOutFiles(step: Pick<CheckpointStep, 'skipped' | 'skippedChanged'>): LeftOutFiles | null {
+  const changed = (step.skipped ?? []).filter((s) => s.changed)
+  if (changed.length === 0) return null
+  const count = Math.max(step.skippedChanged ?? 0, changed.length)
+  const shown = changed.slice(0, 3)
+  const names = shown.map((s, i) => (shown[i + 1]?.reason === s.reason ? s.path : `${s.path} (${s.reason})`))
+  const last = count > shown.length ? `${count - shown.length} more` : names.length > 1 ? names.pop()! : null
+  return { text: last === null ? names[0]! : `${names.join(', ')} and ${last}`, count }
+}
+
+export function leftOutSentence(files: LeftOutFiles, undo: 'A roll back' | 'Undo'): string {
+  return `Not recorded: ${files.text}. ${undo} leaves ${files.count === 1 ? 'it as it is' : 'them as they are'}.`
 }
 
 export interface RollbackFile extends StepFile {

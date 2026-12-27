@@ -32,7 +32,7 @@ export function unfinishedRounds(fix: SpotFix): number[] {
  * in this case: it never relies on spotting which files define the checks (finding 2, round 2).
  */
 export function runsChangedCode(fix: SpotFix): boolean {
-  return changedFilesAcrossRounds(fix).length > 0
+  return changedFilesAcrossRounds(fix).length > 0 || fix.rounds.some((round) => round.leftOut)
 }
 
 /**

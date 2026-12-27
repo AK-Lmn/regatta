@@ -1,13 +1,19 @@
 // Checkpoints: roll back an agent step from the pane menu, then redo.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { launch } from './lib.mjs'
 
 function git(args, cwd) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 15000 })
+}
+
+/** A file over the size limit that takes no room on the disk. */
+function film(repo, name) {
+  writeFileSync(join(repo, name), '')
+  truncateSync(join(repo, name), 51 * 1024 * 1024)
 }
 
 /** A throwaway repository with notes.txt reading "one" and one commit. */
@@ -25,6 +31,7 @@ function makeRepo() {
 
 export default async function checkpoints() {
   const repo = makeRepo()
+  film(repo, 'old.mov')
   const t = await launch('checkpoints', { cwd: repo })
   const { win } = t
   let results = []
@@ -64,6 +71,7 @@ export default async function checkpoints() {
       t.check('it lists new.txt', text.includes('new.txt'))
       t.check('it says 2 files', /2 files/.test(text), text.replace(/\n/g, ' '))
       t.check('a protected step shows no blocked note', (await win.locator('[data-testid=checkpoint-blocked]').count()) === 0)
+      t.check('it is silent about a large file that did not change', (await win.locator('[data-testid=checkpoint-left-out]').count()) === 0)
       t.check('a complete step offers no retry', (await win.locator('[data-testid=checkpoint-retry]').count()) === 0)
     })
 
@@ -97,6 +105,36 @@ export default async function checkpoints() {
       t.check('notes.txt reads two again', notes === 'two', `${Date.now() - started} ms`)
       t.check('new.txt is back', existsSync(join(repo, 'new.txt')))
       await t.shot('04-redone')
+    })
+
+    await t.step('a step that could not record everything', async () => {
+      await win.keyboard.press('Escape')
+      await win.waitForSelector('[data-testid=checkpoints-panel]', { state: 'detached', timeout: 5000 })
+      await t.typeInto(0, 'make a film')
+      await t.waitForState(0, 'working', 6000)
+      await win.waitForTimeout(1200)
+      writeFileSync(join(repo, 'notes.txt'), 'three')
+      writeFileSync(join(repo, 'secret.txt'), 'hidden')
+      chmodSync(join(repo, 'secret.txt'), 0o000)
+      for (const name of ['a.mov', 'b.mov', 'c.mov']) film(repo, name)
+      await t.waitForState(0, 'idle', 12000)
+      await win.locator('[data-testid=pane] button[aria-label="Pane actions"]').first().click()
+      await win.locator('[data-testid=pane] button', { hasText: 'Checkpoints' }).first().click()
+      const note = win.locator('[data-testid=checkpoint-step]').first().locator('[data-testid=checkpoint-left-out]')
+      await note.waitFor({ timeout: 8000 })
+      const text = await note.innerText()
+      t.check(
+        'it names what is not recorded and why',
+        text === 'Not recorded: secret.txt (cannot be read), a.mov, b.mov (larger than 50 MB) and 1 more. A roll back leaves them as they are.',
+        text
+      )
+      t.check('only that step says so', (await win.locator('[data-testid=checkpoint-left-out]').count()) === 1)
+      await t.shot('05-left-out')
+      await win.locator('[data-testid=checkpoint-rollback]').first().click()
+      await win.locator('[data-testid=checkpoint-confirm]').first().click()
+      await win.waitForSelector('[data-testid=checkpoint-result]', { timeout: 8000 })
+      t.check('the rest is rolled back', readFileSync(join(repo, 'notes.txt'), 'utf8') === 'two')
+      t.check('what was left out is still there', ['secret.txt', 'a.mov', 'b.mov', 'c.mov', 'old.mov'].every((name) => existsSync(join(repo, name))))
     })
   } finally {
     results = await t.close()

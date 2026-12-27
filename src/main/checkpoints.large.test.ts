@@ -2,10 +2,11 @@
 // made before the first step needs it, and a snapshot that was cut short does not stop every later one.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
+import { leftOutFiles } from '../shared/checkpoints'
 import { Checkpoints, type CheckpointsDeps } from './checkpoints'
 
 vi.setConfig({ testTimeout: 60_000 })
@@ -401,8 +402,8 @@ describe('files git cannot record', () => {
     const step = c.list('s1')[0]!
     expect(step.unprotected).toBeUndefined()
     expect(step.skipped).toEqual([
-      { path: 'secret.txt', reason: 'cannot be read' },
-      { path: 'new repo/', reason: 'a git repository without a commit' }
+      { path: 'secret.txt', reason: 'cannot be read', kind: 'unreadable', changed: true },
+      { path: 'new repo/', reason: 'a git repository without a commit', kind: 'repository', changed: true }
     ])
     await c.rollback(step.id)
     expect(readFileSync(join(cwd, 'part0', 'f1.txt'), 'utf8')).toBe('file 1\r\n')
@@ -410,19 +411,145 @@ describe('files git cannot record', () => {
     expect(readFileSync(join(inner, 'inner.txt'), 'utf8')).toBe('agent\n')
   })
 
-  it('a file the agent makes unreadable is not deleted or replaced by a roll back', async () => {
+  it('a file the agent makes unreadable stays as it is, and the rest of the step is rolled back', async () => {
     if (process.getuid?.() === 0) return
     const cwd = project(3)
     const file = join(cwd, 'part0', 'f1.txt')
-    const { c } = make()
+    const { c, base } = make()
     await c.stepStart('s1', 'fake', cwd, 'edit')
     writeFileSync(file, 'agent\n')
     chmodSync(file, 0o000)
+    writeFileSync(join(cwd, 'part0', 'f2.txt'), 'agent\n')
     await c.stepEnd('s1')
     const step = c.list('s1')[0]!
-    expect(step.skipped).toEqual([{ path: 'part0/f1.txt', reason: 'cannot be read' }])
-    await c.rollback(step.id)
+    expect(step.skipped).toEqual([{ path: 'part0/f1.txt', reason: 'cannot be read', kind: 'unreadable', changed: true }])
+
+    const result = await c.rollback(step.id)
+
+    expect(result.refused).toBeUndefined()
+    expect(result.verified).toBe(true)
+    expect(result.files.map((f) => [f.path, f.action, f.note])).toEqual([
+      ['part0/f1.txt', 'kept', 'not touched: checkpoints left it out (cannot be read)'],
+      ['part0/f2.txt', 'rewound', '']
+    ])
+    expect(readFileSync(join(cwd, 'part0', 'f2.txt'), 'utf8')).toBe('file 2\r\n')
+    expect(lstatSync(file).mode & 0o777).toBe(0)
     chmodSync(file, 0o644)
     expect(readFileSync(file, 'utf8')).toBe('agent\n')
+
+    // The same after a restart, from the saved history.
+    await c.redo(step.id)
+    expect(readFileSync(join(cwd, 'part0', 'f2.txt'), 'utf8')).toBe('agent\n')
+    const again = make({}, base).c
+    expect((await again.rollback(step.id)).files.map((f) => f.action)).toEqual(['kept', 'rewound'])
+    expect(readFileSync(file, 'utf8')).toBe('agent\n')
+  })
+})
+
+describe('what a step says about files it left out', () => {
+  const small = { maxFileBytes: 1000 }
+  const large = (name: string, fill = 'x'): [string, string] => [name, fill.repeat(2000)]
+  const put = (cwd: string, [name, content]: [string, string]): void => writeFileSync(join(cwd, name), content)
+
+  /** One turn: `work` is what the agent does, next to an edit of f1.txt unless `edit` is false. */
+  async function turn(c: Checkpoints, cwd: string, work: () => void, edit = true) {
+    await c.stepStart('s1', 'fake', cwd, 'edit')
+    work()
+    if (edit) writeFileSync(join(cwd, 'part0', 'f1.txt'), `agent ${Math.random()}\n`)
+    await c.stepEnd('s1')
+    return c.list('s1')[0]
+  }
+
+  it('nothing about a large file that is there every turn, also when only its attributes changed', async () => {
+    const cwd = project(3)
+    put(cwd, large('old.mov'))
+    mkdirSync(join(cwd, 'node_modules'))
+    const { c } = make(small)
+    for (let i = 0; i < 2; i++) {
+      const step = await turn(c, cwd, () => {
+        // Moves only the time of the last status change, as an attribute from the Finder does.
+        chmodSync(join(cwd, 'old.mov'), statSync(join(cwd, 'old.mov')).mode)
+        writeFileSync(join(cwd, 'node_modules', `new${i}.js`), 'x')
+      })
+      expect(step!.skipped?.map((s) => s.path).sort()).toEqual(['node_modules/', 'old.mov'])
+      expect(leftOutFiles(step!)).toBeNull()
+    }
+  })
+
+  it.each([
+    ['made', (cwd: string) => put(cwd, large('b.mov'))],
+    ['rewritten', (cwd: string) => put(cwd, large('a.mov', 'yy'))],
+    ['grown over the limit', (cwd: string) => put(cwd, large('part0/f2.txt'))],
+    ['cut below the limit', (cwd: string) => put(cwd, ['a.mov', 'now small'])],
+    ['removed', (cwd: string) => rmSync(join(cwd, 'a.mov'))]
+  ])('names a large file that was %s', async (_what, work) => {
+    const cwd = project(3)
+    put(cwd, large('a.mov'))
+    const { c, base } = make(small)
+    const step = await turn(c, cwd, () => work(cwd))
+    const name = _what === 'made' ? 'b.mov' : _what.startsWith('grown') ? 'part0/f2.txt' : 'a.mov'
+    expect(leftOutFiles(step!)).toEqual({ text: `${name} (larger than 1000 bytes)`, count: 1 })
+    // Still there after a restart.
+    expect(leftOutFiles(make(small, base).c.list('s1')[0]!)).toEqual(leftOutFiles(step!))
+    const now = existsSync(join(cwd, name)) ? readFileSync(join(cwd, name), 'utf8') : null
+    const result = await c.rollback(step!.id)
+    expect(result.refused).toBeUndefined()
+    expect(readFileSync(join(cwd, 'part0', 'f1.txt'), 'utf8')).toBe('file 1\r\n')
+    expect(existsSync(join(cwd, name)) ? readFileSync(join(cwd, name), 'utf8') : null).toBe(now)
+    expect(JSON.stringify(result.files)).not.toContain('you edited it since')
+  })
+
+  it('brings back the version from before when the user removed the file that had grown too large', async () => {
+    const cwd = project(3)
+    const { c } = make(small)
+    const step = await turn(c, cwd, () => put(cwd, large('part0/f2.txt')))
+    rmSync(join(cwd, 'part0', 'f2.txt'))
+    await c.rollback(step!.id)
+    expect(readFileSync(join(cwd, 'part0', 'f2.txt'), 'utf8')).toBe('file 2\r\n')
+  })
+
+  it('a turn that changed nothing else is not protected, and one that changed nothing at all leaves no step', async () => {
+    const cwd = project(3)
+    put(cwd, large('a.mov'))
+    const { c } = make(small)
+    expect(await turn(c, cwd, () => {}, false)).toBeUndefined()
+    const step = await turn(c, cwd, () => put(cwd, large('b.mov')), false)
+    expect(step).toMatchObject({
+      files: [],
+      unprotected: 'it changed only files that checkpoints leave out, b.mov (larger than 1000 bytes)',
+      skippedChanged: 1
+    })
+    expect((await c.rollback(step!.id)).refused).toContain('This turn is not protected')
+    expect(existsSync(join(cwd, 'b.mov'))).toBe(true)
+  })
+
+  it('a repository without a commit counts only when a file in it changed', async () => {
+    const cwd = project(3)
+    const inner = join(cwd, 'inner')
+    mkdirSync(join(inner, 'src'), { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: inner })
+    writeFileSync(join(inner, 'src', 'a.txt'), 'one\n')
+    const { c } = make()
+    expect(leftOutFiles((await turn(c, cwd, () => {}))!)).toBeNull()
+    const step = await turn(c, cwd, () => writeFileSync(join(inner, 'src', 'a.txt'), 'agent\n'))
+    expect(leftOutFiles(step!)).toEqual({ text: 'inner/ (a git repository without a commit)', count: 1 })
+  })
+
+  it('counts all of them when there are more than it can name, those that cannot be read first', async () => {
+    const cwd = project(3)
+    for (let i = 0; i < 120; i++) put(cwd, large(`old${i}.mov`))
+    const { c, base } = make(small)
+    const step = await turn(c, cwd, () => {
+      for (let i = 0; i < 130; i++) put(cwd, large(`new${String(i).padStart(3, '0')}.mov`))
+      writeFileSync(join(cwd, 'zz.txt'), 'agent\n')
+      chmodSync(join(cwd, 'zz.txt'), 0o000)
+    })
+    expect(step!.skipped).toHaveLength(100)
+    const root = process.getuid?.() === 0
+    const expected = root
+      ? { text: 'new000.mov, new001.mov, new002.mov (larger than 1000 bytes) and 127 more', count: 130 }
+      : { text: 'zz.txt (cannot be read), new000.mov, new001.mov (larger than 1000 bytes) and 128 more', count: 131 }
+    expect(leftOutFiles(step!)).toEqual(expected)
+    expect(leftOutFiles(make(small, base).c.list('s1')[0]!)).toEqual(expected)
   })
 })
