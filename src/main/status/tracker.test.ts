@@ -136,6 +136,47 @@ describe('StatusTracker: agents with output only', () => {
     expect(s.get().state).toBe('idle')
   })
 
+  it('goes to work with the echo of a key as with any output, but does not say so until there is more', () => {
+    const c = clock()
+    const s = new StatusTracker('grok', 'output', { now: c.now, quietAfterMs: 8000 })
+    s.onInput('go\r')
+    expect([s.shown().state, s.onlyAnswersKeys()]).toEqual(['working', false])
+    s.onScreen('done\n> ')
+    for (const state of ['idle', 'quiet']) {
+      expect(s.shown().state).toBe(state)
+      s.onInput('n')
+      c.advance(300)
+      expect(s.onOutput('n')?.state).toBe('working')
+      expect([s.shown().state, s.shown().reason, s.onlyAnswersKeys()]).toEqual(['quiet', 'answers what you type', true])
+      // It goes on after the last key: that is the agent.
+      c.advance(900)
+      expect(s.onOutput('Reading files')?.state).toBe('working')
+      expect([s.shown().state, s.onlyAnswersKeys()]).toEqual(['working', false])
+      c.advance(8000)
+      s.tick()
+    }
+    // A click into the pane or another size may only make the program draw itself again.
+    s.onInput('')
+    s.onOutput('the same screen')
+    expect([s.get().state, s.shown().state]).toEqual(['working', 'quiet'])
+    // After an Enter whatever it prints is work, however soon.
+    expect(s.onInput('\r')?.state).toBe('working')
+    expect(s.shown().state).toBe('working')
+  })
+
+  it('says at once what the screen says while it answers keys', () => {
+    for (const [screen, state] of [['Allow command? (y/n)', 'waiting'], ['Working (3s, esc to interrupt)', 'working'], ['done\n> ', 'idle']] as const) {
+      const s = new StatusTracker('grok', 'output')
+      s.onInput('go\r')
+      s.onScreen('done\n> ')
+      s.onInput('y')
+      s.onOutput('y')
+      expect(s.shown().state).toBe('quiet')
+      s.onScreen(screen)
+      expect([s.get().state, s.shown().state, s.onlyAnswersKeys()]).toEqual([state, state, false])
+    }
+  })
+
   it('ignores escape-only chunks such as cursor blinks', () => {
     const c = clock()
     const s = new StatusTracker('grok', 'output', { now: c.now, quietAfterMs: 8000 })
