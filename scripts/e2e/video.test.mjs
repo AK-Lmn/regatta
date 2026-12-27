@@ -162,6 +162,25 @@ async function settled(win) {
   }
 }
 
+/** Waits until the compositor's picture is the stage the guest page already reports. */
+async function paintedPicture(t, player, guest) {
+  let seen = null
+  for (let i = 0; i < 50; i++) {
+    seen = await pictureOnScreen(t, player)
+    if (
+      seen &&
+      near(seen.left, guest.x, 2) &&
+      near(seen.top, guest.y, 2) &&
+      near(seen.width, guest.w, 2.5) &&
+      near(seen.height, guest.h, 2.5)
+    ) {
+      return seen
+    }
+    await t.win.waitForTimeout(100)
+  }
+  return seen
+}
+
 /**
  * The stage on screen must keep its aspect ratio, sit in the middle of the player, use as much of the
  * player as it can, and be the same stage the page says it drew. Read from the page and from pixels.
@@ -173,7 +192,7 @@ async function checkLayout(t, label) {
   const player = await rect(win, '[data-testid=video-player]')
   const view = await rect(win, '[data-testid=video-webview]')
   const guest = await guestLayout(win)
-  const seen = await pictureOnScreen(t, player)
+  const seen = await paintedPicture(t, player, guest)
   const aspect = guest.sw / guest.sh
   t.check(`${label}: the webview fills the player area`, near(view.w, player.w, 1) && near(view.h, player.h, 1), `${view.w}x${view.h} in ${player.w}x${player.h}`)
   t.check(`${label}: the page sees that same size`, near(guest.iw, view.w, 1) && near(guest.ih, view.h, 1), `${guest.iw}x${guest.ih}`)
