@@ -89,7 +89,7 @@ const PACK_FROM_FILES = 100
 const PACK_CFG = ['-c', 'core.bigFileThreshold=0']
 /**
  * The folder objects of a big snapshot are written out without a flush of the disk's own cache for each one. The commit
- * and the ref written right after flush it once for all of them, as git's own batch mode does on macOS.
+ * and the ref of the snapshot, written after them, flush it once for all, as git's own batch mode does on macOS.
  */
 const PACK_TREE_CFG = process.platform === 'darwin' ? ['-c', 'core.fsyncMethod=writeout-only'] : []
 /** Folders that hold dependencies or build output; they are never snapshotted. */
@@ -1240,7 +1240,6 @@ export class Checkpoints {
       .catch((err) => this.log('Could not release the snapshots of old failed records', err))
   }
 
-  /** A session started a step (the agent began working). Resolves once the start snapshot exists. */
   /**
    * Stores a folder's files before its first step needs them, so the first Enter in a pane does not wait for the whole
    * project. Only for a folder that was never recorded; the step still takes its own snapshot of what is there by then.
@@ -1261,6 +1260,7 @@ export class Checkpoints {
       .catch((err) => this.log(`Could not record ${cwd} ahead of its first step`, err))
   }
 
+  /** A session started a step (the agent began working). Resolves once the start snapshot exists. */
   async stepStart(sessionId: string, agent: AgentKind, cwd: string, label: string): Promise<void> {
     const reg = this.register(sessionId, agent, cwd, label)
     return this.sessionOp(sessionId, async () => {
