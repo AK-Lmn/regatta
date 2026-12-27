@@ -1814,11 +1814,15 @@ export class Checkpoints {
     if (root !== undefined && this.ahead?.root === root && ![...this.panes.values()].includes(root)) this.ahead.stop.abort()
   }
 
-  /** The app is quitting: nothing more is recorded ahead. Resolves once a git that was doing so has stopped. */
-  quit(): Promise<void> {
+  /**
+   * The app is quitting: nothing more is recorded ahead. Resolves once a git that was doing so has stopped, and once the
+   * turns that ended with their panes, or just before, are recorded. Cut short, they could never be rolled back.
+   */
+  async quit(): Promise<void> {
     this.panes.clear()
     this.ahead?.stop.abort()
-    return this.preparing.enqueue(async () => {})
+    await this.preparing.enqueue(async () => {})
+    while (this.sessionChains.size > 0) await Promise.all(this.sessionChains.values())
   }
 
   /** The app ends now: a snapshot that still runs is stopped, or it would hold the lock when Regatta starts again. */

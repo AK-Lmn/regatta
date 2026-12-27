@@ -48,6 +48,7 @@ export default async function earlierSteps() {
       await t.win.waitForTimeout(800)
       await turn('add a footer', { 'page.html': 'three' })
     })
+    // Right after the turn: quitting waits until it is recorded.
     results.push(...(await t.close()))
 
     t = await launch('earlier-steps', { cwd: repo, profile })
@@ -75,7 +76,6 @@ export default async function earlierSteps() {
       await win.keyboard.press('Enter')
       await step('build the header').waitFor({ timeout: 8000 })
       t.check('the whole project is chosen', (await win.locator('[data-testid=checkpoints-project]').getAttribute('aria-pressed')) === 'true')
-      await win.keyboard.press('Tab')
       await win.keyboard.press('Tab')
       t.check('Tab goes on in the panel', (await win.evaluate(() => document.activeElement?.getAttribute('data-testid'))) === 'checkpoints-pane')
       await win.keyboard.press('Enter')

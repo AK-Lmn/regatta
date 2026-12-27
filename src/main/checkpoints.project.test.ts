@@ -114,6 +114,21 @@ describe('an earlier step after a restart', () => {
     expect([read(cwd, 'page'), read(cwd, 'made'), read(cwd, 'old')]).toEqual(['2', 'y', null])
   })
 
+  it('is recorded to its end when the app quits in the middle of the turn', async () => {
+    const { cwd, base, c } = setup({ page: '1' })
+    await c.stepStart('pane', 'fake', cwd, 'one')
+    put(cwd, { page: '2' })
+    // The panes close first, and the app does not wait for the answer.
+    c.stepEnd('pane').catch(() => undefined)
+    await c.quit()
+    c.stop()
+    const { c: again } = start(base)
+    const [step] = again.project(cwd)
+    expect(step!.failed).toBeUndefined()
+    expect((await again.rollback(step!.id)).verified).toBe(true)
+    expect(read(cwd, 'page')).toBe('1')
+  })
+
   it('works on a list that has none of the newer fields, and leaves nothing an older version stumbles over', async () => {
     const { cwd, base, turn } = setup({ page: '1', notes: '1' })
     const one = await turn(cwd, 'one', { page: '2', notes: '2' })

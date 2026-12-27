@@ -76,6 +76,9 @@ is there when the user presses Enter, and only has to store what changed since. 
 quitting stops it. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
 came, the store is removed the next time a pane opens anywhere.
 
+**Quitting in the middle of a turn.** The panes close, so their turns end there. Quitting waits for their closing snapshots,
+as part of the 6 seconds it gives everything at most. Cut short, the turn would be a failed checkpoint after the restart.
+
 **A snapshot that takes too long.** The first prompt waits 30 seconds at most, then the agent starts without a
 checkpoint, and so do the next prompts in that folder, at once, until the snapshot is through. When git reaches its time
 limit (120 seconds), the next prompt tries again if the folder was recorded in time before: then the computer was
