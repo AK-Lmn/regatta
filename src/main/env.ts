@@ -97,10 +97,11 @@ export function parseEnv0(text: string): Record<string, string> {
   return out
 }
 
-/** Resolves the user's login shell environment, falling back to our own after 6 seconds. */
-export function loadShellEnv(): Promise<Record<string, string>> {
+/** Resolves the user's login shell environment, or `onFailure` (our own by default) after 6 seconds. */
+export function loadShellEnv(onFailure?: Record<string, string>): Promise<Record<string, string>> {
   const fallback = cleanEnv(process.env)
-  if (process.platform === 'win32' || process.env['REGATTA_SKIP_LOGIN_ENV']) return Promise.resolve(fallback)
+  const failed = onFailure ?? fallback
+  if (process.platform === 'win32' || process.env['REGATTA_SKIP_LOGIN_ENV']) return Promise.resolve(failed)
   const shell = process.env['SHELL'] || '/bin/zsh'
   const marker = '__REGATTA_ENV_MARK__'
   return new Promise((resolve) => {
@@ -114,7 +115,7 @@ export function loadShellEnv(): Promise<Record<string, string>> {
           const env = cleanEnv(parseEnv0(parts[1]))
           if (env['PATH']) return resolve({ ...fallback, ...env })
         }
-        resolve(fallback)
+        resolve(failed)
       }
     )
   })

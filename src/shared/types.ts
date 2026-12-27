@@ -31,6 +31,8 @@ export interface AgentDefinition {
   color: string
   /** Best signal this agent offers. "output" means Regatta reads the terminal only. */
   signals: SignalSource
+  /** The command from the agent's official page that installs it. Only shown and copied, never run. */
+  install?: string
   /** Hidden from menus unless running tests. */
   internal?: boolean
 }

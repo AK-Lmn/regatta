@@ -11,7 +11,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Cl',
     color: '#d9825b',
-    signals: 'hooks'
+    signals: 'hooks',
+    // https://code.claude.com/docs/en/setup
+    install: 'curl -fsSL https://claude.ai/install.sh | bash'
   },
   codex: {
     kind: 'codex',
@@ -21,7 +23,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Cx',
     color: '#e5e7eb',
-    signals: 'notify'
+    signals: 'notify',
+    // https://github.com/openai/codex
+    install: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'
   },
   gemini: {
     kind: 'gemini',
@@ -31,7 +35,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Ge',
     color: '#8b9cf7',
-    signals: 'output'
+    signals: 'output',
+    // https://github.com/google-gemini/gemini-cli
+    install: 'npm install -g @google/gemini-cli'
   },
   grok: {
     kind: 'grok',
@@ -41,7 +47,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Gk',
     color: '#cbd5e1',
-    signals: 'output'
+    signals: 'output',
+    // https://docs.grok.com/build/overview
+    install: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash'
   },
   cursor: {
     kind: 'cursor',
@@ -51,7 +59,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Cu',
     color: '#a3a3a3',
-    signals: 'output'
+    signals: 'output',
+    // https://cursor.com/cli (the same installer as Grok, it adds both commands)
+    install: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash'
   },
   aider: {
     kind: 'aider',
@@ -61,7 +71,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Ai',
     color: '#4ade80',
-    signals: 'output'
+    signals: 'output',
+    // https://aider.chat/docs/install.html
+    install: 'curl -LsSf https://aider.chat/install.sh | sh'
   },
   opencode: {
     kind: 'opencode',
@@ -71,7 +83,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Oc',
     color: '#f0abfc',
-    signals: 'output'
+    signals: 'output',
+    // https://opencode.ai/docs
+    install: 'curl -fsSL https://opencode.ai/v2/install | bash'
   },
   qwen: {
     kind: 'qwen',
@@ -81,7 +95,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Qw',
     color: '#a78bfa',
-    signals: 'output'
+    signals: 'output',
+    // https://github.com/QwenLM/qwen-code
+    install: 'npm install -g @qwen-code/qwen-code@latest'
   },
   amp: {
     kind: 'amp',
@@ -91,7 +107,9 @@ export const AGENTS: Record<AgentKind, AgentDefinition> = {
     args: [],
     monogram: 'Am',
     color: '#fb923c',
-    signals: 'output'
+    signals: 'output',
+    // https://ampcode.com/docs/cli
+    install: 'curl -fsSL https://ampcode.com/install.sh | bash'
   },
   shell: {
     kind: 'shell',
