@@ -49,6 +49,8 @@ export interface CheckpointStep {
   skipped?: SkippedItem[]
   /** How many left out files changed during the step. `skipped` names only the first hundred. */
   skippedChanged?: number
+  /** It could not be saved, for example on a full disk, so it is gone when Regatta closes. */
+  unsaved?: boolean
 }
 
 /** The files a step changed without recording them: the first three with the reason, then how many more. */

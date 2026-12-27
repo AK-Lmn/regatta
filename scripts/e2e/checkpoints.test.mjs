@@ -159,6 +159,36 @@ export default async function checkpoints() {
       await win.waitForSelector('[data-testid=checkpoint-result]', { timeout: 8000 })
       t.check('then the files are gone', !['one.txt', 'two.txt', 'three.txt'].some((name) => existsSync(join(repo, name))))
     })
+
+    await t.step('a step that could not be saved', async () => {
+      const base = join(t.profile, 'checkpoints')
+      const list = join(base, readdirSync(base)[0], 'steps.json')
+      const notes = win.locator('[data-testid=checkpoint-unsaved]')
+      const turn = async (file) => {
+        await win.keyboard.press('Escape')
+        await win.waitForSelector('[data-testid=checkpoints-panel]', { state: 'detached', timeout: 5000 })
+        await t.typeInto(0, 'go on')
+        await t.waitForState(0, 'working', 6000)
+        await win.waitForTimeout(1200)
+        writeFileSync(join(repo, file), file)
+        await t.waitForState(0, 'idle', 12000)
+        await win.locator('[data-testid=pane] button[aria-label="Pane actions"]').first().click()
+        await win.locator('[data-testid=pane] button', { hasText: 'Checkpoints' }).first().click()
+        await win.locator('[data-testid=checkpoint-step]', { hasText: file }).waitFor({ timeout: 8000 })
+      }
+      chmodSync(list, 0o000)
+      await turn('locked.txt')
+      const text = await win.locator('[data-testid=checkpoint-step]', { hasText: 'locked.txt' }).locator('[data-testid=checkpoint-unsaved]').innerText()
+      t.check('the step says that it is not saved', text === 'Not saved. Regatta keeps this step only until it closes.', text)
+      t.check('only that step says so', (await notes.count()) === 1)
+      // The panel fades in.
+      await win.waitForTimeout(600)
+      await t.shot('07-not-saved')
+      chmodSync(list, 0o644)
+      await turn('open.txt')
+      t.check('the line is gone after the next save', (await notes.count()) === 0)
+      t.check('both steps are saved', ['locked.txt', 'open.txt'].every((file) => readFileSync(list, 'utf8').includes(file)))
+    })
   } finally {
     results = await t.close()
     rmSync(repo, { recursive: true, force: true })

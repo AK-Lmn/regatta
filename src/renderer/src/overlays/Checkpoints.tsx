@@ -155,6 +155,11 @@ function StepRow({
           {leftOut.text}
         </p>
       )}
+      {step.unsaved && (
+        <p data-testid="checkpoint-unsaved" className="mt-2 text-[11.5px] leading-relaxed text-st-waiting">
+          Not saved. Regatta keeps this step only until it closes.
+        </p>
+      )}
 
       {step.files.length > 0 && (!whole || open) && (
         <div className="mt-2 border-t border-line pt-1.5">
