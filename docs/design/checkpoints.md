@@ -11,7 +11,8 @@ the app data folder when `REGATTA_USER_DATA` names one.
 The path is the one the folder has on disk (`realpathSync.native`), so a project opened with other capitals has the same
 store. Up to 0.1.6 it got one for each spelling. Those stay where they are, and their steps can still be rolled back.
 All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
-`GIT_INDEX_FILE=<shadow>/index`, so the project's `.git` is never read or written. The project's
+`GIT_INDEX_FILE=<shadow>/index`, so the project's `.git` is never written, and read only to copy content (see "A big first
+snapshot"). The project's
 `.gitignore` rules still apply. `snapshot(label)` is `git add -A` then
 `git commit --allow-empty --no-verify -m <label>` and returns the commit sha.
 
@@ -40,6 +41,36 @@ The folder objects of such a snapshot (`git write-tree`) are written with `core.
 is safe because git ends the commit object that follows with `F_FULLFSYNC`, which empties the whole cache of the drive and
 not only that file; git's own `batch` mode rests on the same step. The index keeps its own full flush: that `write-tree`
 works on a copy of it.
+
+**A big first snapshot.** One git needs 10 to 40 seconds to store 80,000 files. It reads and packs one after the other, looks
+through its folder of packs for each and compares each with all it has packed before. So from 1,000 new or changed files or
+32 MB on, `storeAhead` does most of the work before the `git add`, in several gits side by side. Half the cores work on it, 2 to
+4 gits for all folders together; what a prompt waits for goes first, and work ahead of a prompt has a lower priority than other
+programs. For a folder that has no index yet:
+
+1. **Read every file once.** On a Mac this is most of the time that is left, since files that are not in memory come from the
+   disk again at every pass. `git update-index` gets the files in parts of at most 2,000 files or 16 MB, each with an index of
+   its own. For a file that the project's own repository has in a pack it only works out the id. Others it also stores, each
+   part in a pack.
+2. **Copy** what that repository has, at the same time. Regatta reads the names and ids from the project's index.
+   `git pack-objects` writes the objects to a file, compressed as they are, and `git index-pack` takes that in and works out
+   every id from the content again: a damaged object of the project never gets in under a wrong name. The folder objects of the
+   last commit come along. Each of these gits runs with the store as its repository and has the project's object folder only as
+   a second place to look in. So nothing in the project is written, and its settings, hooks and filters are not used. Nothing is
+   fetched for a partial clone. The copy is complete, so the project may tidy up or be deleted later.
+3. **Store what is missing.** The id of a file says whether its content came with the copy. It did not when the file was edited,
+   or when git keeps it in another form (other line ends, large file storage). These files are stored from the disk.
+4. **The index** is made from those of the parts, entry by entry as git wrote them. An entry of another kind than expected is not
+   used. It gets the time of the start, so git reads a file again when it changed since, also one that looks the same.
+
+A big change later (another branch, for example) is stored in parts too, without the copy.
+
+The `git add -A` after that is the same as always and decides alone what is in the snapshot: it compares every file with the
+index, as at each later step. So when something fails before it, only time is lost, and it stores everything itself. A git
+before 2.37 would make a pack for every file in the parts, so there one git does it all.
+
+Why every file is read, although the project's index says which ones have not changed: that index holds what git made of them. With
+a filter, or a small file in large file storage, that can be something else of the same size, and a roll back would restore it.
 
 **A `git add` that fails or is stopped** leaves its unfinished pack (`objects/pack/tmp_*`), as big as what it had written.
 Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
@@ -81,7 +112,7 @@ and build folders (`node_modules`, `dist`, ...) are never recorded and never mar
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
 in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
 is there when the user presses Enter, and only has to store what changed since. Closing the last pane of the folder or
-quitting stops it. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
+quitting stops it. What it has stored by then stays, and the first step goes on from there. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
 came, the store is removed the next time a pane opens anywhere.
 
 **Quitting in the middle of a turn.** The panes close, so their turns end there. Quitting waits for their closing snapshots,
