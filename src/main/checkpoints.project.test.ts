@@ -382,16 +382,17 @@ describe('the order is that of the recording', () => {
 
   it('and a step of an old list counts as later when its times do not fit in', async () => {
     const { cwd, base, turn } = setup({ page: '1' })
+    await turn(cwd, 'first', { other: '1' })
     const one = await turn(cwd, 'one', { page: '2' })
     await turn(cwd, 'two', { page: '3' })
     await turn(cwd, 'three', { page: '2' })
-    // The clock was set back before the third one, and the list was sorted by it.
-    const times: Record<string, [number, number]> = { one: [1000, 2000], two: [3000, 4000], three: [500, 1500] }
+    // The clock was set back before the last one, and the list was sorted by it. Only the first one shows that.
+    const times: Record<string, [number, number]> = { first: [1000, 2000], one: [3000, 4000], two: [5000, 6000], three: [1500, 2500] }
     saveAsOld(cwd, base, (steps) =>
       steps.map((s) => ({ ...s, startedAt: times[s.label]![0], endedAt: times[s.label]![1] })).sort((a, b) => b.endedAt - a.endedAt)
     )
     const { c } = start(base)
-    expect(labels(c.project(cwd))).toEqual(['two', 'one', 'three'])
+    expect(labels(c.project(cwd))).toEqual(['two', 'one', 'three', 'first'])
     expect(said(await c.preview(one))).toEqual({ page: `${LATER}: three` })
   })
 
@@ -425,9 +426,12 @@ describe('the order is that of the recording', () => {
     chmodSync(file, 0o000)
     setClock(() => now() - 60_000)
     const { c, turn: next } = start(base)
-    await next(cwd, 'three', { page: '2' })
+    const three = await next(cwd, 'three', { page: '2', style: '2' })
+    await next(cwd, 'four', { style: '3' })
+    await next(cwd, 'five', { style: '2' })
+    expect(said(await c.preview(three))).toEqual({ page: 'rewound', style: `${LATER}: five` })
     chmodSync(file, 0o644)
-    await next(cwd, 'four', { other: '1' })
+    await next(cwd, 'six', { other: '1' })
     expect(said(await c.preview(one))).toEqual({ page: `${LATER}: three` })
     expect(said(await start(base).c.preview(one))).toEqual({ page: `${LATER}: three` })
   })
