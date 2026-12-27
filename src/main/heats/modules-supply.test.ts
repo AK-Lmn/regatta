@@ -209,7 +209,7 @@ describe('a heat with dependencies', () => {
     writeFileSync(join(gate, 'rm'), '')
     await harness.engine.quit()
     // The app may end now: the removals of both have begun, but it does not wait for them.
-    await waitFor('the copy to stop', () => calls('stop') === 1)
+    expect(calls('stop')).toBe(1)
     await waitFor('both removals', () => calls('remove') >= before + 2, 1500)
     expect(existsSync(join(harness.worktrees, '.regatta-tmp'))).toBe(true)
     rmSync(join(gate, 'rm'))
