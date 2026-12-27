@@ -211,7 +211,8 @@ else app.whenReady().then(async () => {
     quietAfterSec: () => settings.prefs().quietAfterSec,
     createWorktree: (name, project) => createWorktree(project, name),
     steps: {
-      prepare: (cwd) => void checkpoints.prepare(cwd),
+      prepare: (id, cwd) => void checkpoints.prepare(id, cwd),
+      release: (id) => checkpoints.release(id),
       // The step start is awaited by the session before it delivers submitted input, so it must settle
       // either way. Failures are logged and kept as failed steps in the history by the checkpoint store.
       start: (id, agent, cwd, label) =>
@@ -719,11 +720,12 @@ else app.whenReady().then(async () => {
     // First the engines stop starting new work (a check begun now would outlive the app). Then their
     // agents and checks, which run in their own process groups, are stopped (SIGTERM, then SIGKILL after
     // 2 seconds), and the app quits once they are gone, or after 6 seconds at most.
-    const closing = Promise.allSettled([heats, night, flows, spotfix, chat, video].map((engine) => quitEngine(engine)))
+    const closing = Promise.allSettled([heats, night, flows, spotfix, chat, video, checkpoints].map((engine) => quitEngine(engine)))
     const settled = Promise.all([closing, stopAllGroups(2000).catch(() => null)])
     const limit = new Promise((done) => setTimeout(done, 6000))
     void Promise.race([settled, limit]).finally(() => {
       shutdown = 'done'
+      checkpoints.stop()
       app.quit()
     })
   })

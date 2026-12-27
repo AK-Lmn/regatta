@@ -11,6 +11,8 @@ interface FakePty {
   kill: ReturnType<typeof vi.fn>
   onData: (cb: (d: string) => void) => void
   onExit: (cb: (e: { exitCode: number; signal: number }) => void) => void
+  /** Prints something, as the program in the pane would. */
+  data: (text: string) => void
 }
 
 const ptys: FakePty[] = []
@@ -22,8 +24,11 @@ vi.mock('@lydell/node-pty', () => ({
       write: vi.fn(),
       resize: vi.fn(),
       kill: vi.fn(),
-      onData: () => {},
-      onExit: () => {}
+      onData: (cb) => {
+        pty.data = cb
+      },
+      onExit: () => {},
+      data: () => {}
     }
     ptys.push(pty)
     return pty
@@ -64,6 +69,7 @@ function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | 
   const calls: string[] = []
   const steps = {
     prepare: vi.fn(),
+    release: vi.fn(),
     start: vi.fn((...args: unknown[]) => {
       calls.push('start')
       return start(...args)
@@ -135,13 +141,57 @@ describe('step names from terminal input', () => {
 describe('recording the folder when a pane opens', () => {
   it('asks for it with the folder of an agent pane, never for a terminal', async () => {
     const { manager, steps, calls } = setup(agent('gemini', 'output'), () => {})
-    await manager.create({ agent: 'gemini', cols: 80, rows: 24, cwd: '/tmp/project' })
-    expect(steps.prepare.mock.calls).toEqual([['/tmp/project']])
+    const info = await manager.create({ agent: 'gemini', cols: 80, rows: 24, cwd: '/tmp/project' })
+    expect(steps.prepare.mock.calls).toEqual([[info.id, '/tmp/project']])
     expect(calls).toEqual([])
+    expect(steps.release).not.toHaveBeenCalled()
+    manager.remove(info.id)
+    expect(steps.release.mock.calls).toEqual([[info.id]])
 
     const terminal = setup(agent('shell', 'output'), () => {})
     await terminal.manager.create({ agent: 'shell', cols: 80, rows: 24 })
     expect(terminal.steps.prepare).not.toHaveBeenCalled()
+  })
+})
+
+describe('a snapshot that takes too long', () => {
+  it('holds only the first prompt; the next ones wait again once it is through', async () => {
+    const gate = deferred()
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise, 300)
+    const info = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    const pty = ptys[0]!
+    const enters = (): number => pty.write.mock.calls.filter(([data]) => data === '\r').length
+    const endTurn = (): void => pty.data('\r\n> ')
+
+    manager.write(info.id, 'one')
+    manager.write(info.id, '\r')
+    await flush()
+    expect(enters()).toBe(0)
+    await vi.waitUntil(() => enters() === 1)
+    expect(steps.unprotected.mock.calls[0]?.[1]).toContain('still running after')
+    endTurn()
+    await vi.waitUntil(() => steps.end.mock.calls.length === 1)
+
+    const pressed = Date.now()
+    manager.write(info.id, 'two')
+    manager.write(info.id, '\r')
+    await vi.waitUntil(() => enters() === 2)
+    expect(Date.now() - pressed).toBeLessThan(250)
+    expect(steps.unprotected.mock.calls[1]?.[1]).toContain('earlier prompt')
+    endTurn()
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
+
+    gate.resolve()
+    await flush()
+    const slow = deferred()
+    steps.start.mockImplementation(() => slow.promise)
+    manager.write(info.id, 'three')
+    manager.write(info.id, '\r')
+    await flush()
+    expect(enters()).toBe(2)
+    slow.resolve()
+    await vi.waitUntil(() => enters() === 3)
+    expect(steps.unprotected).toHaveBeenCalledTimes(2)
   })
 })
 

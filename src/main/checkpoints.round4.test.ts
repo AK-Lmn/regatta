@@ -196,9 +196,9 @@ describe('P1-4: durability settings', () => {
     const { c, base } = make()
     await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
     const config = readFileSync(join(shadowDirOf(base), 'git', 'config'), 'utf8')
-    expect(config).toMatch(/fsync\s*=\s*objects,reference,index/)
+    expect(config).toMatch(/fsync\s*=\s*objects,pack-metadata,reference,index/)
     expect(config).toMatch(/fsyncMethod\s*=\s*fsync/i)
-    expect(shadowGit(base, ['config', '--get', 'core.fsync']).trim()).toBe('objects,reference,index')
+    expect(shadowGit(base, ['config', '--get', 'core.fsync']).trim()).toBe('objects,pack-metadata,reference,index')
   })
 })
 

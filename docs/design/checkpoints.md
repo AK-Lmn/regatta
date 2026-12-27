@@ -14,18 +14,31 @@ All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
 
 **Many files at once.** From 100 new or changed files on, `git add` runs with `core.bigFileThreshold=0`, so git writes
 their content into one pack and flushes it to the disk once. Without that it writes and flushes one file per object, about
-6 ms each on a Mac: 20 seconds for the first snapshot of 3,000 files, and a project of 20,000 files never got one. The
-folder objects of such a snapshot (`git write-tree`) are written with `core.fsyncMethod=writeout-only` on macOS; the commit
-and the ref that follow flush the disk's cache for all of them, as git's own `batch` mode does. A small step stays as it
-was, so there is no pack per step.
+6 ms each on a Mac: 20 seconds for the first snapshot of 3,000 files, and a project of 20,000 files never got one.
+`pack.compression=1` is the level git uses for single objects; the usual 6 for packs takes three times as long for large
+files. A small step stays as it was, so there is no pack per step.
+
+The folder objects of such a snapshot (`git write-tree`) are written with `core.fsyncMethod=writeout-only` on macOS. That
+is safe because git ends the commit object that follows with `F_FULLFSYNC`, which empties the whole cache of the drive and
+not only that file; git's own `batch` mode rests on the same step. The index keeps its own full flush: that `write-tree`
+works on a copy of it.
+
+**A `git add` that fails or is stopped** leaves its unfinished pack (`objects/pack/tmp_*`), as big as what it had written.
+Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
+open and no index lock is there.
 
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
 in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
-is there when the user presses Enter, and only has to store what changed since.
+is there when the user presses Enter, and only has to store what changed since. Closing the last pane of the folder or
+quitting stops it. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
+came, the store is removed the next time a pane opens anywhere.
 
-**A snapshot that takes too long.** Git is asked to stop (SIGTERM) and killed 5 seconds later, so it removes its own
-`index.lock`. A lock that is older than any running git can be and that no program has open is removed before the next
-snapshot. If `lsof` cannot say, it stays.
+**A snapshot that takes too long.** The first prompt waits 30 seconds at most, then the agent starts without a checkpoint,
+and so do the next prompts in that folder, at once, until the snapshot is through. When git reaches its time limit (120
+seconds), the panel says that the folder is too big, prompts no longer wait, and one more try runs in the background at a
+prompt 10 minutes or more later. Git is asked to stop (SIGTERM) and killed 5 seconds later, so it removes its own
+`index.lock`. A lock that is a minute old and that no program has open is removed before the next snapshot. If `lsof`
+cannot say, it stays.
 
 ## Steps
 
