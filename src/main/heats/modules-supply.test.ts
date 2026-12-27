@@ -2,7 +2,7 @@
 // A `cp` of ours stands first on the PATH, so this also runs where the disk cannot clone files, and can hold a copy up.
 
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { IDENTITY, SCENARIOS, decideHeat, heat, laneOf, makeHarness, options, sh, temp, waitFor } from './engine.harness'
@@ -144,8 +144,17 @@ describe('a heat with dependencies', () => {
     hold(3) // baseline, first lane, second lane
     const id = (await harness.engine.start(options(['claude', 'codex']))).id
     await waitFor('the first agent', () => harness.runs.length === 1)
-    expect(laneOf(heat(harness, id), 'codex').phase).toBe('preparing')
-    expect(existsSync(join(laneOf(heat(harness, id), 'claude').worktree!, 'node_modules', 'pkg1', 'lib', 'index.js'))).toBe(true)
+    // Either lane may be first: their worktrees are made side by side, and the earlier copy goes to the one that is ready.
+    // The other one has no agent as long as its copy is held.
+    const { lanes } = heat(harness, id)
+    const waiting = lanes.find((lane) => lane.phase === 'preparing')!
+    const first = lanes.find((lane) => lane !== waiting)!
+    expect(existsSync(join(first.worktree!, 'node_modules', 'pkg1', 'lib', 'index.js'))).toBe(true)
+    await waitFor('the held copy', () => calls() === 3)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(laneOf(heat(harness, id), waiting.agent).phase).toBe('preparing')
+    expect(harness.runs).toHaveLength(1)
+    expect(calls('end')).toBe(2)
     letGo(3)
     await waitFor('the decision', () => heat(harness, id).status === 'decided')
     // One for the baseline and two for each lane, as before.
@@ -221,14 +230,20 @@ describe('a heat with dependencies', () => {
 })
 
 describe('the folder copies are made in', () => {
-  it('is cleaned of copies whose Regatta is gone, not of others', () => {
+  it('is cleaned of copies whose Regatta is gone or that are older than a day, not of others', async () => {
     const base = join(temp('regatta-supply-base-'), '.regatta-tmp')
     const gone = Number(execFileSync('sh', ['-c', 'echo $$'], { encoding: 'utf8' }))
-    for (const name of [`copy-${gone}-abc123`, `copy-${process.pid}-abc123`, `copy-${process.ppid}-abc123`, 'copy-abc123', 'notes']) mkdirSync(join(base, name), { recursive: true })
+    // The parent stands for a program that got the id of a Regatta from before the computer was restarted.
+    const [dead, reused, young] = [`copy-${gone}-abc123`, `copy-${process.ppid}-old123`, `copy-${process.ppid}-abc123`]
+    const others = [`copy-${process.pid}-abc123`, 'copy-abc123', 'notes']
+    for (const name of [dead, reused, young, ...others]) mkdirSync(join(base, name), { recursive: true })
+    const hours = (n: number): Date => new Date(Date.now() - n * 3_600_000)
+    utimesSync(join(base, reused), hours(25), hours(25))
+    utimesSync(join(base, young), hours(23), hours(23))
+    for (const name of others) utimesSync(join(base, name), hours(99), hours(99))
     sweepStaging(base)
-    return waitFor('the old copy to go', () => !existsSync(join(base, `copy-${gone}-abc123`))).then(() => {
-      expect(readdirSync(base).sort()).toEqual([`copy-${process.pid}-abc123`, `copy-${process.ppid}-abc123`, 'copy-abc123', 'notes'].sort())
-    })
+    await waitFor('the old copies to go', () => !existsSync(join(base, dead)) && !existsSync(join(base, reused)))
+    expect(readdirSync(base).sort()).toEqual([young, ...others].sort())
   })
 
   it('does not hold a copy after close, taken ones excepted', async () => {

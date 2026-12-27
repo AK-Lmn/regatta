@@ -1439,7 +1439,13 @@ export function modulesStagingFolder(worktreesDir: string): string {
   return join(resolve(worktreesDir), '.regatta-tmp')
 }
 
-/** Removes copies left by a Regatta that is no longer running (the process id is in the name). */
+/** No copy takes this long to make or waits this long for its lane. */
+const COPY_MAX_AGE_MS = 24 * 60 * 60_000
+
+/**
+ * Removes copies left by a Regatta that is no longer running (the process id is in the name). After a restart of the
+ * computer another program can have that id, so an old copy goes in any case.
+ */
 export function sweepStaging(base: string): void {
   let names: string[]
   try {
@@ -1450,10 +1456,16 @@ export function sweepStaging(base: string): void {
   for (const name of names) {
     const pid = Number(/^copy-(\d+)-\w+$/.exec(name)?.[1] ?? NaN)
     if (!Number.isInteger(pid) || pid === process.pid) continue
+    const copy = join(base, name)
     try {
+      // A time far ahead counts as old too: the clock was set back since.
+      if (Math.abs(Date.now() - lstatSync(copy).mtimeMs) > COPY_MAX_AGE_MS) {
+        void removeStaging(copy)
+        continue
+      }
       process.kill(pid, 0)
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ESRCH') void removeStaging(join(base, name))
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') void removeStaging(copy)
     }
   }
 }
