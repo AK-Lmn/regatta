@@ -98,7 +98,8 @@ export interface SpotFixDeps {
     start(sessionId: string, agent: AgentKind, cwd: string, label: string): Promise<void>
     end(sessionId: string): Promise<void>
     list(sessionId: string): CheckpointStep[]
-    rollback(stepId: string): Promise<RollbackResult>
+    /** `deleteAll`: also when this deletes nearly every file of the folder. */
+    rollback(stepId: string, deleteAll: boolean): Promise<RollbackResult>
   }
   detectChecks: (cwd: string) => CheckSpec[]
   runChecks: (specs: CheckSpec[], cwd: string, env: Record<string, string>, opts?: { signal?: AbortSignal }) => Promise<CheckResult[]>
@@ -713,10 +714,11 @@ export class SpotFixEngine {
         results.push(prior)
         continue
       }
-      const res = await this.deps.checkpoints.rollback(round.stepId)
+      // The card has asked before Undo, and it has no second question for a round that made nearly every file.
+      const res = await this.deps.checkpoints.rollback(round.stepId, true)
       results.push(res)
       if (res.refused) {
-        stopped = `Stopped at round ${n}: ${res.refused}. Older rounds were left as they are.`
+        stopped = `Stopped at round ${n}: ${res.refused.replace(/\.$/, '')}. Older rounds were left as they are.`
         clean = false
         break
       }

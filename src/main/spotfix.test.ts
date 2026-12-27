@@ -150,7 +150,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
       await checkpoints.stepEnd(sessionId)
     },
     list: (sessionId) => checkpoints.list(sessionId),
-    rollback: (stepId) => checkpoints.rollback(stepId),
+    rollback: (stepId, deleteAll) => checkpoints.rollback(stepId, deleteAll),
     ...options.checkpoints
   }
 
@@ -577,6 +577,25 @@ describe('SpotFixEngine undo', () => {
     const b = rolled.files.find((f) => f.path === 'b.txt')
     expect(b?.action).toBe('rewound')
     expect(existsSync(join(project, 'b.txt'))).toBe(false)
+  }, 30_000)
+
+  it('undoes a round that made nearly every file of a small project', async () => {
+    const pages = Array.from({ length: 12 }, (_, i) => `page-${i}.html`)
+    const { engine, project } = makeHarness({
+      startFiles: { 'index.html': 'one page\n' },
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'index.html'), 'links to twelve pages\n')
+        for (const page of pages) writeFileSync(join(cwd, page), 'new\n')
+      }
+    })
+    const started = await engine.start(request())
+    await settle(engine, started.id)
+
+    const undone = await engine.undo(started.id)
+    expect(undone.undoNote).toBeNull()
+    expect(undone.status).toBe('undone')
+    expect(readFileSync(join(project, 'index.html'), 'utf8')).toBe('one page\n')
+    expect(pages.filter((page) => existsSync(join(project, page)))).toEqual([])
   }, 30_000)
 
   // Finding 2: a kept file pins older rounds. The walk stops before an older round could rewind it.
