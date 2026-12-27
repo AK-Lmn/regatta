@@ -57,7 +57,7 @@ function SceneThumb({ videoId, path, version, wide }: { videoId: string; path: s
     return () => {
       live = false
     }
-  }, [videoId, path, version]
+  }, [videoId, path, version])
   if (!src) return null
   return (
     <img
