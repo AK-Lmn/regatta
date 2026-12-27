@@ -198,6 +198,14 @@ describe('importable', () => {
     expect(imported[0]!.description).toBe('First line\nSecond "quoted" line')
   })
 
+  it('keeps an indented divider inside a block scalar in the front matter', async () => {
+    const { store, home } = setup()
+    writeSkillFile(home, 'blocked', '---\nname: Blocked\ndescription: |\n  first\n  ---\n  last\n---\nBody.\n')
+    const found = await store.importable()
+    expect(found).toHaveLength(1)
+    expect(found[0]!.description).toBe('first\n---\nlast')
+  })
+
   it('falls back to the folder name when there is no front matter', async () => {
     const { store, home } = setup()
     writeSkillFile(home, 'plain', 'Just a body, no front matter.\n')
