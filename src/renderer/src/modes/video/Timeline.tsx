@@ -76,7 +76,11 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
   // A wide frame fills its block like a film strip. A tall or square one is shown whole, or the strip would show
   // a band across its middle that no longer looks like anything.
   const wide = video.width / video.height >= 1.2
-  const busy = video.status === 'planning' || video.status === 'building' || video.status === 'checking'
+  const busy =
+    video.status === 'planning' ||
+    video.status === 'building' ||
+    video.status === 'checking' ||
+    video.renders.some((render) => render.status === 'rendering')
   const thumbVersion = busy ? 0 : video.updatedAt
 
   const ticks = useMemo(() => rulerTicks(total, rulerStep(total, width)), [total, width])
