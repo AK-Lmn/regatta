@@ -336,7 +336,7 @@ else app.whenReady().then(async () => {
       start: (id, agent, cwd, label) => checkpoints.stepStart(id, agent, cwd, label),
       end: (id) => checkpoints.stepEnd(id),
       list: (id) => checkpoints.list(id),
-      rollback: (stepId) => checkpoints.rollback(stepId)
+      rollback: (stepId, deleteAll) => checkpoints.rollback(stepId, deleteAll)
     },
     detectChecks: (cwd) => detectChecks(cwd),
     runChecks: (specs, cwd, env, opts) => runChecks(specs, cwd, env, opts),
