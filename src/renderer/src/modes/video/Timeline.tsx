@@ -4,7 +4,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { VideoProject } from '@shared/video'
 import { cx, Kbd } from '../../components/ui'
-import { bridge } from '../../lib/bridge'
 import { formatClock, formatSeconds, formatTick, rulerStep, rulerTicks, sceneAtTime } from './common'
 import type { RuntimeCaption } from './usePlayer'
 import { useSize } from './useSize'
@@ -45,7 +44,7 @@ function SceneThumb({ videoId, path, version, wide }: { videoId: string; path: s
   const [src, setSrc] = useState<string | null>(null)
   useEffect(() => {
     let live = true
-    bridge
+    window.regatta
       .invoke('video:thumbnail', videoId, path)
       .then((data) => {
         if (live) setSrc(`data:image/png;base64,${data}`)
