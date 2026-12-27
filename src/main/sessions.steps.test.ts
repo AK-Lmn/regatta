@@ -340,7 +340,7 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     manager.write(id, 'three\r')
     gate.resolve()
     await vi.waitUntil(() => pty.write.mock.calls.at(-1)?.[0] === 'three\r')
-    expect(steps.relabel.mock.calls.map((call) => call[1])).toEqual(['one', 'two', 'three'])
+    expect(steps.relabel.mock.calls.map((call) => call[1])).toEqual(['one', 'three'])
     expect(steps.start).toHaveBeenCalledTimes(2)
   })
 
@@ -359,6 +359,37 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     own.resolve()
     await flush()
     expect(written()).toEqual(['two', '\r'])
+    // The step that ended without the prompt never had its name.
+    expect(steps.relabel).not.toHaveBeenCalled()
+  })
+
+  it('gives the step the name of the prompt it waited for, not of one typed behind it', async () => {
+    const { manager, steps, id, pty, gate, written } = await typed()
+    manager.write(id, '\r')
+    manager.write(id, 'three\r')
+    expect(manager.lastPrompt(id)).toBe('one')
+    pty.data('\r\n> ')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
+    const own = deferred()
+    steps.start.mockImplementation(() => own.promise)
+    gate.resolve()
+    await flush()
+    expect(steps.start.mock.calls.slice(2).map((call) => call[3])).toEqual(['two'])
+    own.resolve()
+    await flush()
+    expect(written()).toEqual(['two', '\r', 'three\r'])
+    expect(manager.lastPrompt(id)).toBe('three')
+  })
+
+  it('names the step after the prompt before when the agent goes on by itself while the Enter waits', async () => {
+    const { manager, steps, id, pty, gate } = await typed()
+    manager.write(id, '\r')
+    await new Promise((r) => setTimeout(r, 1100))
+    pty.data('Reading files')
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one']])
+    gate.resolve()
+    await flush()
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one'], [id, 'two']])
   })
 
   it('is dropped by a Ctrl-C that comes in one piece with it', async () => {

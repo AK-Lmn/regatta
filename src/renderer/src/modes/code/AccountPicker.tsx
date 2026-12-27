@@ -19,8 +19,8 @@ export function AccountPicker({ session }: AccountPickerProps): React.JSX.Elemen
 
   const cliAccounts = accounts.filter((a) => a.cli === session.agent)
   const currentAccount = cliAccounts.find((a) => a.id === session.account) ?? cliAccounts.find((a) => a.isDefault)
-  // A restart would lose what the agent does, and what the user has written for it.
-  const asksFirst = session.status.state === 'working' || session.status.state === 'quiet' || session.draft === true
+  // A restart would lose what the agent does or asks, and what the user has written for it.
+  const asksFirst = ['working', 'quiet', 'waiting'].includes(session.status.state) || session.draft === true
 
   const handlePick = (accountId: string, close: () => void): void => {
     if (asksFirst && accountId !== session.account) {
