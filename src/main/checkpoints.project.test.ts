@@ -603,6 +603,19 @@ describe('a redo', () => {
     expect(read(cwd, 'page')).toBe(text)
   })
 
+  it('leaves the file of a later step also when an older one that is rolled back had the same text', async () => {
+    const { cwd, base, c, turn } = setup({ 'app/page': '1' })
+    const one = await turn(cwd, 'one', { 'app/page': '2' })
+    const two = await turn(cwd, 'two', { 'app/page': '3' })
+    await c.rollback(two)
+    await c.rollback(one)
+    // By an older version, in a store of its own, so these have no numbers.
+    await turn(join(cwd, 'app'), 'three', { page: '5' })
+    await turn(join(cwd, 'app'), 'four', { page: '1' })
+    saveAsOld(join(cwd, 'app'), base)
+    expect(said(await start(base).c.redo(two))).toEqual({ 'app/page': `${LATER}: four` })
+  })
+
   it('does not wait for a later step that never comes off', async () => {
     const { cwd, c, turn } = setup({ page: '1', style: '1' })
     const one = await turn(cwd, 'one', { page: '2', style: '2' })
