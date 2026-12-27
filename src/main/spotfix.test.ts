@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -548,6 +548,27 @@ describe('SpotFixEngine checkpoint closing (finding 4)', () => {
 })
 
 describe('SpotFixEngine undo', () => {
+  it.skipIf(process.getuid?.() === 0)('keeps a folder that cannot be opened until the round starts', async () => {
+    const { engine, project } = makeHarness({
+      startFiles: { 'data/db': 'only copy', page: 'before' },
+      apply: (cwd) => {
+        chmodSync(join(cwd, 'data'), 0o755)
+        writeFileSync(join(cwd, 'page'), 'after')
+      }
+    })
+    const data = join(project, 'data')
+    chmodSync(data, 0)
+    try {
+      const done = await settle(engine, (await engine.start(request())).id)
+      const undone = await engine.undo(done.id)
+      expect(readFileSync(join(data, 'db'), 'utf8')).toBe('only copy')
+      expect(readFileSync(join(project, 'page'), 'utf8')).toBe('before')
+      expect(undone.rounds[0]!.leftOut?.text).toContain('data/')
+    } finally {
+      chmodSync(data, 0o755)
+    }
+  }, 30_000)
+
   it('rewinds the agent files but keeps one the human edited after the round', async () => {
     const { engine, project } = makeHarness({
       startFiles: { 'a.txt': 'a original\n' },

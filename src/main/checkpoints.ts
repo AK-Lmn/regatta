@@ -202,6 +202,8 @@ interface RunOptions {
   outFd?: number
   /** Stops the command. */
   signal?: AbortSignal
+  /** Diagnostics from a successful command. Git can skip a whole folder and still report success. */
+  warnings?: string[]
 }
 
 class GitTimeoutError extends Error {
@@ -273,6 +275,10 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
     })
     child.on('close', (code) => {
       if (code === 0) {
+        if (opts.warnings && errBytes > 0) {
+          if (errBytes >= 64 * 1024) return finish(new Error(`git ${sub} printed too many warnings to check`))
+          opts.warnings.push(...Buffer.concat(errChunks).toString('utf8').split('\n'))
+        }
         finish(null, Buffer.concat(out))
         return
       }
@@ -859,7 +865,7 @@ export class Checkpoints {
   private git(
     ctx: Ctx,
     args: string[],
-    extra: { cfg?: string[]; env?: NodeJS.ProcessEnv; input?: Buffer | string; outFd?: number; timeoutMs?: number; signal?: AbortSignal } = {}
+    extra: { cfg?: string[]; env?: NodeJS.ProcessEnv; input?: Buffer | string; outFd?: number; timeoutMs?: number; signal?: AbortSignal; warnings?: string[] } = {}
   ): Promise<Buffer> {
     return runGit([...ctx.cfg, ...(extra.cfg ?? []), ...args], args[0] ?? 'command', {
       cwd: ctx.root,
@@ -867,7 +873,8 @@ export class Checkpoints {
       timeoutMs: extra.timeoutMs ?? this.gitTimeoutMs,
       input: extra.input,
       outFd: extra.outFd,
-      signal: extra.signal
+      signal: extra.signal,
+      warnings: extra.warnings
     })
   }
 
@@ -990,11 +997,19 @@ export class Checkpoints {
   }
 
   /** `git add -A`. What a failed or stopped run wrote goes again at once, or every prompt would leave another copy. */
-  private async addAll(ctx: Ctx, cfg: string[], stop?: AbortSignal): Promise<void> {
+  private async addAll(ctx: Ctx, cfg: string[], skipped: LeftOut[], stop?: AbortSignal): Promise<void> {
     const before = new Set(this.unfinishedPacks(ctx))
     const signal = stop ? AbortSignal.any([this.quitting.signal, stop]) : this.quitting.signal
     try {
-      await this.git(ctx, ['add', '-A'], { cfg, signal })
+      const warnings: string[] = []
+      await this.git(ctx, ['add', '-A'], { cfg, signal, env: { LC_ALL: 'C' }, warnings })
+      for (const line of warnings) {
+        if (!line.startsWith('warning: could not open directory')) continue
+        const path = /^warning: could not open directory '(.+\/)': /.exec(line)?.[1]
+        // A name split across lines cannot safely be used to decide which files a roll back may delete.
+        if (!path || !isSafeRelativePath(path.slice(0, -1))) throw new Error(line)
+        skipped.push({ path, kind: 'unreadable', reason: 'folder cannot be opened', state: 'unreadable' })
+      }
     } catch (err) {
       // With a lock there, the unfinished packs can belong to another Regatta that is adding right now.
       if (!existsSync(join(ctx.shadowDir, 'index.lock'))) {
@@ -1182,7 +1197,7 @@ export class Checkpoints {
         writeFileSync(rules, `${userIgnores(ctx.env)}\n${excludes.join('\n')}\n`, 'utf8')
         cfg.push('-c', `core.excludesFile=${rules}`)
       }
-      await this.addAll(ctx, cfg, stop)
+      await this.addAll(ctx, cfg, skipped, stop)
     } finally {
       if (rules) rmSync(rules, { force: true })
     }
@@ -1818,6 +1833,10 @@ export class Checkpoints {
       close()
       await this.addGarbage(ctx, replaced)
       const all = await this.leftOutBy(ctx, open.skipped, after)
+      // Git can omit a folder entirely or leave its old index entries in place. Neither side of
+      // such a diff proves a change. Keep these paths out of the step, including for older readers.
+      const unreadable = new Set(all.skipped.filter((s) => s.kind === 'unreadable' && s.path.endsWith('/')).map((s) => s.path))
+      if (unreadable.size) files = files.filter((f) => !wasUnrecorded(unreadable, f.path) && !unreadable.has(`${f.path}/`))
       const leftOut: Pick<StoredStep, 'skipped' | 'skippedChanged'> = {
         ...(all.skipped.length > 0 ? { skipped: all.skipped.slice(0, MAX_SKIPPED_RECORDED) } : {}),
         ...(all.changed > 0 ? { skippedChanged: all.changed } : {})

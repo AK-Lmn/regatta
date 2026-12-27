@@ -728,3 +728,35 @@ describe('what a step says about files it left out', () => {
     expect(leftOutFiles(make(small, base).c.list('s1')[0]!)).toEqual(expected)
   })
 })
+
+describe.runIf(process.getuid?.() !== 0)('a folder that cannot be opened', () => {
+  it.each(['start', 'end'])('protects its files when it is unreadable at the %s, also after a restart', async (when) => {
+    const cwd = project(2)
+    const folder = join(cwd, 'part0', 'data')
+    mkdirSync(folder)
+    const db = join(folder, 'db')
+    writeFileSync(db, 'only copy')
+    const other = join(cwd, 'part0', 'f1.txt')
+    const { c, base } = make()
+    try {
+      if (when === 'start') chmodSync(folder, 0)
+      await c.stepStart('s1', 'fake', cwd, 'edit')
+      chmodSync(folder, when === 'start' ? 0o755 : 0)
+      writeFileSync(other, 'agent')
+      await c.stepEnd('s1')
+    } finally {
+      chmodSync(folder, 0o755)
+    }
+
+    const again = make({}, base).c
+    const step = again.list('s1')[0]!
+    const result = await again.rollback(step.id)
+    expect(readFileSync(db, 'utf8')).toBe('only copy')
+    expect(readFileSync(other, 'utf8')).toBe('file 1\r\n')
+    expect(step.skipped).toContainEqual(expect.objectContaining({ path: 'part0/data/', kind: 'unreadable', changed: true }))
+    expect(result.files.find((f) => f.path.endsWith('/db'))?.action).not.toBe('rewound')
+    expect((await again.redo(step.id)).verified).toBe(true)
+    expect(readFileSync(db, 'utf8')).toBe('only copy')
+    expect(readFileSync(other, 'utf8')).toBe('agent')
+  })
+})

@@ -49,8 +49,9 @@ and these are never deleted or replaced by a roll back; the other files of the s
 removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
 mode, size or time of the last change differ between the two snapshots; for a repository without a commit the same over its
 files. The panel names only those: a large video that is there at every turn says nothing. A turn that changed nothing else
-is recorded as not protected, since otherwise it would leave no step at all. Two cases are not noticed: what changes inside
-a nested repository that has a commit (git records the commit only), and a folder that cannot be opened. Top-level dependency
+is recorded as not protected, since otherwise it would leave no step at all. If git says it could not open a folder at
+either end of the step, its contents stay out of the file list. A change in access is reported under the folder's name.
+Changes inside a nested repository that has a commit go unnoticed (git records the commit only). Top-level dependency
 and build folders (`node_modules`, `dist`, ...) are never recorded and never marked as changed.
 
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
