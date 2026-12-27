@@ -211,6 +211,7 @@ else app.whenReady().then(async () => {
     quietAfterSec: () => settings.prefs().quietAfterSec,
     createWorktree: (name, project) => createWorktree(project, name),
     steps: {
+      prepare: (cwd) => void checkpoints.prepare(cwd),
       // The step start is awaited by the session before it delivers submitted input, so it must settle
       // either way. Failures are logged and kept as failed steps in the history by the checkpoint store.
       start: (id, agent, cwd, label) =>

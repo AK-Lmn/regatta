@@ -78,6 +78,20 @@ const DEFAULT_RETRY_DELAY_MS = 300
 const DEFAULT_GC_AFTER_DROPS = 100
 const MAX_GIT_OUTPUT = 128 * 1024 * 1024
 const LS_TREE_CHUNK = 200
+/** How long a git that ran too long gets to remove its own lock files before it is killed. */
+const KILL_GRACE_MS = 5000
+/**
+ * From this many new or changed files on, `git add` writes one pack. Otherwise it writes one file per object and flushes
+ * each to the disk (about 6 ms a file): the first record of a project with 3,000 files took 20 seconds that way.
+ */
+const PACK_FROM_FILES = 100
+/** Files above this size are streamed into one pack, so 0 sends every file there. Only for `git add`. */
+const PACK_CFG = ['-c', 'core.bigFileThreshold=0']
+/**
+ * The folder objects of a big snapshot are written out without a flush of the disk's own cache for each one. The commit
+ * and the ref written right after flush it once for all of them, as git's own batch mode does on macOS.
+ */
+const PACK_TREE_CFG = process.platform === 'darwin' ? ['-c', 'core.fsyncMethod=writeout-only'] : []
 /** Folders that hold dependencies or build output; they are never snapshotted. */
 const SKIP_FOLDERS = ['node_modules', 'dist', 'build', '.next', 'target']
 const MAX_SKIPPED_RECORDED = 100
@@ -184,8 +198,17 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
       else done(value ?? Buffer.alloc(0))
     }
     const timer = setTimeout(() => {
-      child.kill('SIGKILL')
-      finish(new GitTimeoutError(`git ${sub} timed out after ${opts.timeoutMs} ms`))
+      // Asked to stop first: git then removes its index lock. A lock left behind fails every later snapshot.
+      const stopped = (): void => {
+        clearTimeout(hard)
+        finish(new GitTimeoutError(`git ${sub} timed out after ${opts.timeoutMs} ms`))
+      }
+      const hard = setTimeout(() => {
+        child.kill('SIGKILL')
+        stopped()
+      }, KILL_GRACE_MS)
+      child.once('exit', stopped)
+      child.kill('SIGTERM')
     }, opts.timeoutMs)
     child.on('error', (err) => finish(err))
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -616,6 +639,8 @@ export class Checkpoints {
   /** Per session: why the latest turn could not be checkpointed at all (shown as "not protected"). */
   private readonly notices = new Map<string, { reason: string; at: number; agent: AgentKind; label: string }>()
   private readonly allSteps = new Map<string, StoredStep>()
+  /** First records of folders, one at a time, so opening several panes does not start several at once. */
+  private readonly preparing = new ShadowQueue()
   private loaded = false
 
   private readonly maxSteps: number
@@ -703,7 +728,8 @@ export class Checkpoints {
       '-c', `core.hooksPath=${join(shadowDir, 'nohooks')}`,
       '-c', 'commit.gpgsign=false',
       '-c', 'tag.gpgsign=false',
-      '-c', 'core.fsync=objects,reference,index',
+      // pack-metadata is the index of a pack: without it the objects in the pack cannot be found.
+      '-c', 'core.fsync=objects,pack-metadata,reference,index',
       '-c', 'core.fsyncMethod=fsync',
       '-c', 'gc.auto=0',
       '-c', 'advice.addEmbeddedRepo=false',
@@ -714,8 +740,8 @@ export class Checkpoints {
     return { root, shadowDir, gitDir, env, cfg, base }
   }
 
-  private git(ctx: Ctx, args: string[], extra: { input?: Buffer | string; outFd?: number; timeoutMs?: number } = {}): Promise<Buffer> {
-    return runGit([...ctx.cfg, ...args], args[0] ?? 'command', {
+  private git(ctx: Ctx, args: string[], extra: { cfg?: string[]; input?: Buffer | string; outFd?: number; timeoutMs?: number } = {}): Promise<Buffer> {
+    return runGit([...ctx.cfg, ...(extra.cfg ?? []), ...args], args[0] ?? 'command', {
       cwd: ctx.root,
       env: ctx.env,
       timeoutMs: extra.timeoutMs ?? this.gitTimeoutMs,
@@ -724,7 +750,7 @@ export class Checkpoints {
     })
   }
 
-  private async gitText(ctx: Ctx, args: string[], extra: { input?: Buffer | string } = {}): Promise<string> {
+  private async gitText(ctx: Ctx, args: string[], extra: { cfg?: string[]; input?: Buffer | string } = {}): Promise<string> {
     return (await this.git(ctx, args, extra)).toString('utf8')
   }
 
@@ -769,8 +795,28 @@ export class Checkpoints {
     }
   }
 
-  /** Files over the size limit leave the index and the snapshot; returns what was skipped. */
-  private async skipOversize(ctx: Ctx): Promise<{ skipped: SkippedItem[]; excludes: string[] }> {
+  /**
+   * Removes an index lock that no git holds any more. Regatta 0.1.4 and older left one when a snapshot ran too long, and
+   * a crash still can; every later snapshot of the folder failed on it. A lock that is young, open in any program, or
+   * cannot be looked at stays.
+   */
+  private async clearStaleLock(ctx: Ctx): Promise<void> {
+    const lock = join(ctx.shadowDir, 'index.lock')
+    try {
+      const before = lstatSync(lock)
+      // The clock can have been set back since, so a time far ahead counts as old too: whether it is open decides.
+      if (!before.isFile() || Math.abs(Date.now() - before.mtimeMs) < this.gitTimeoutMs + 60_000) return
+      if ((await runLsof([lock])) !== '') return
+      if (sigOf(lstatSync(lock)) !== sigOf(before)) return
+      unlinkSync(lock)
+      this.log(`Removed a lock an interrupted snapshot left at ${lock}`)
+    } catch (err) {
+      if (errCode(err) !== 'ENOENT') this.log(`Could not check the lock at ${lock}`, err)
+    }
+  }
+
+  /** Files over the size limit leave the index and the snapshot; returns what was skipped and how many files are new or changed. */
+  private async skipOversize(ctx: Ctx): Promise<{ skipped: SkippedItem[]; excludes: string[]; changed: number }> {
     const listing = await this.gitText(ctx, ['ls-files', '-z', '-m', '-o', '--exclude-standard'])
     const seen = new Set<string>()
     const big: string[] = []
@@ -786,22 +832,25 @@ export class Checkpoints {
       // A path with a newline cannot be written into an ignore file, so it is snapshotted as usual.
       if (st.isFile() && st.size > this.maxFileBytes && !p.includes('\n')) big.push(p)
     }
-    if (big.length === 0) return { skipped: [], excludes: [] }
+    const changed = seen.size - big.length
+    if (big.length === 0) return { skipped: [], excludes: [], changed }
     for (let i = 0; i < big.length; i += LS_TREE_CHUNK) {
       await this.git(ctx, ['rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', ...big.slice(i, i + LS_TREE_CHUNK)])
     }
     const mb = Math.max(1, Math.round(this.maxFileBytes / (1024 * 1024)))
     return {
       skipped: big.map((path) => ({ path, reason: this.maxFileBytes >= 1024 * 1024 ? `larger than ${mb} MB` : `larger than ${this.maxFileBytes} bytes` })),
-      excludes: big.map(excludePattern)
+      excludes: big.map(excludePattern),
+      changed
     }
   }
 
-  /** Records the folder as it is now: a parentless commit kept alive by `ref`. */
-  private async snapshot(ctx: Ctx, label: string, ref: string): Promise<{ sha: string; skipped: SkippedItem[] }> {
+  /** Stores the folder as it is now and returns its tree. */
+  private async writeFolder(ctx: Ctx): Promise<{ tree: string; skipped: SkippedItem[] }> {
     await this.ensureInit(ctx)
+    await this.clearStaleLock(ctx)
     this.writeExclude(ctx, [])
-    const { skipped, excludes } = await this.skipOversize(ctx)
+    const { skipped, excludes, changed } = await this.skipOversize(ctx)
     this.writeExclude(ctx, excludes)
     for (const name of SKIP_FOLDERS) {
       try {
@@ -810,8 +859,15 @@ export class Checkpoints {
         // not there
       }
     }
-    await this.git(ctx, ['add', '-A'])
-    const tree = (await this.gitText(ctx, ['write-tree'])).trim()
+    const many = changed >= PACK_FROM_FILES
+    await this.git(ctx, ['add', '-A'], many ? { cfg: PACK_CFG } : {})
+    const tree = (await this.gitText(ctx, ['write-tree'], many ? { cfg: PACK_TREE_CFG } : {})).trim()
+    return { tree, skipped }
+  }
+
+  /** Records the folder as it is now: a parentless commit kept alive by `ref`. */
+  private async snapshot(ctx: Ctx, label: string, ref: string): Promise<{ sha: string; skipped: SkippedItem[] }> {
+    const { tree, skipped } = await this.writeFolder(ctx)
     const sha = (await this.gitText(ctx, ['commit-tree', tree, '-m', label])).trim()
     if (!HEX.test(sha)) throw new Error('git did not return a commit id')
     await this.git(ctx, ['update-ref', ref, sha])
@@ -1185,6 +1241,26 @@ export class Checkpoints {
   }
 
   /** A session started a step (the agent began working). Resolves once the start snapshot exists. */
+  /**
+   * Stores a folder's files before its first step needs them, so the first Enter in a pane does not wait for the whole
+   * project. Only for a folder that was never recorded; the step still takes its own snapshot of what is there by then.
+   * Never rejects: when this fails the first step does the work and reports the problem.
+   */
+  prepare(cwd: string): Promise<void> {
+    return this.preparing
+      .enqueue(async () => {
+        const root = realpathSync(resolve(cwd))
+        const base = this.realBase()
+        if (related(root, base)) return
+        const shadowDir = this.shadowDirFor(base, root)
+        await this.queueFor(shadowDir).enqueue(async () => {
+          if (existsSync(join(shadowDir, 'index'))) return
+          await this.writeFolder(this.ctxFor(root, shadowDir, base))
+        })
+      })
+      .catch((err) => this.log(`Could not record ${cwd} ahead of its first step`, err))
+  }
+
   async stepStart(sessionId: string, agent: AgentKind, cwd: string, label: string): Promise<void> {
     const reg = this.register(sessionId, agent, cwd, label)
     return this.sessionOp(sessionId, async () => {

@@ -12,6 +12,21 @@ All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
 `.gitignore` rules still apply. `snapshot(label)` is `git add -A` then
 `git commit --allow-empty --no-verify -m <label>` and returns the commit sha.
 
+**Many files at once.** From 100 new or changed files on, `git add` runs with `core.bigFileThreshold=0`, so git writes
+their content into one pack and flushes it to the disk once. Without that it writes and flushes one file per object, about
+6 ms each on a Mac: 20 seconds for the first snapshot of 3,000 files, and a project of 20,000 files never got one. The
+folder objects of such a snapshot (`git write-tree`) are written with `core.fsyncMethod=writeout-only` on macOS; the commit
+and the ref that follow flush the disk's cache for all of them, as git's own `batch` mode does. A small step stays as it
+was, so there is no pack per step.
+
+**Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
+in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
+is there when the user presses Enter, and only has to store what changed since.
+
+**A snapshot that takes too long.** Git is asked to stop (SIGTERM) and killed 5 seconds later, so it removes its own
+`index.lock`. A lock that is older than any running git can be and that no program has open is removed before the next
+snapshot. If `lsof` cannot say, it stays.
+
 ## Steps
 
 A step is one turn of one session.

@@ -121,6 +121,8 @@ export interface SessionDeps {
    * snapshot exists; submitted input is held back until then.
    */
   steps?: {
+    /** A pane with an agent opened in `cwd`: its first step is coming. */
+    prepare?: (cwd: string) => void
     start: (sessionId: string, agent: AgentKind, cwd: string, label: string) => Promise<void> | void
     end: (sessionId: string) => Promise<void> | void
     /** The agent was let run before the opening snapshot finished: record the step as unprotected. */
@@ -226,6 +228,7 @@ export class SessionManager {
     }
     this.sessions.set(id, session)
     this.deps.emit('session:created', info)
+    if (info.agent !== 'shell') this.deps.steps?.prepare?.(info.cwd)
     return info
   }
 

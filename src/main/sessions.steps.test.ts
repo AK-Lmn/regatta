@@ -63,6 +63,7 @@ const managers: InstanceType<typeof SessionManager>[] = []
 function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | void, stepCeilingMs?: number) {
   const calls: string[] = []
   const steps = {
+    prepare: vi.fn(),
     start: vi.fn((...args: unknown[]) => {
       calls.push('start')
       return start(...args)
@@ -128,6 +129,19 @@ describe('step names from terminal input', () => {
     expect(steps.start.mock.calls[0]?.[3]).toBe(name)
     expect(manager.lastPrompt(info.id)).toBe(name)
     expect(ptys[0]!.write.mock.calls).toEqual(chunks.map((chunk) => [chunk]))
+  })
+})
+
+describe('recording the folder when a pane opens', () => {
+  it('asks for it with the folder of an agent pane, never for a terminal', async () => {
+    const { manager, steps, calls } = setup(agent('gemini', 'output'), () => {})
+    await manager.create({ agent: 'gemini', cols: 80, rows: 24, cwd: '/tmp/project' })
+    expect(steps.prepare.mock.calls).toEqual([['/tmp/project']])
+    expect(calls).toEqual([])
+
+    const terminal = setup(agent('shell', 'output'), () => {})
+    await terminal.manager.create({ agent: 'shell', cols: 80, rows: 24 })
+    expect(terminal.steps.prepare).not.toHaveBeenCalled()
   })
 })
 
