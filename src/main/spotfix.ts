@@ -9,7 +9,8 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { CheckpointStep, RollbackResult, StepFile } from '../shared/checkpoints'
+import { leftOutFiles } from '../shared/checkpoints'
+import type { CheckpointStep, LeftOutFiles, RollbackResult, StepFile } from '../shared/checkpoints'
 import type { CheckResult, CheckSpec } from '../shared/heats'
 import { isLocalUrl, SPOTFIX_AGENTS } from '../shared/spotfix'
 import type { SpotFix, SpotFixCheck, SpotFixRequest, SpotFixRound, SpotFixStatus } from '../shared/spotfix'
@@ -97,7 +98,8 @@ export interface SpotFixDeps {
     start(sessionId: string, agent: AgentKind, cwd: string, label: string): Promise<void>
     end(sessionId: string): Promise<void>
     list(sessionId: string): CheckpointStep[]
-    rollback(stepId: string): Promise<RollbackResult>
+    /** `deleteAll`: also when this deletes nearly every file of the folder. */
+    rollback(stepId: string, deleteAll: boolean): Promise<RollbackResult>
   }
   detectChecks: (cwd: string) => CheckSpec[]
   runChecks: (specs: CheckSpec[], cwd: string, env: Record<string, string>, opts?: { signal?: AbortSignal }) => Promise<CheckResult[]>
@@ -418,6 +420,7 @@ export class SpotFixEngine {
     runtime.stopping = false
     this.touch(fix)
 
+    const earlier = this.stepIds(sessionId)
     let result: RunResult | null = null
     try {
       // A start that throws (a refusal, a snapshot error) still runs the finally below, so the folder
@@ -461,6 +464,8 @@ export class SpotFixEngine {
         const step = this.newestStep(sessionId, fix.rounds.map((r) => r.stepId))
         round.stepId = step?.id ?? null
         round.files = step ? step.files.map((f) => ({ ...f })) : []
+        const leftOut = this.leftOutSince(sessionId, earlier)
+        if (leftOut) round.leftOut = leftOut
       }
     }
 
@@ -476,7 +481,7 @@ export class SpotFixEngine {
     } else if (result && result.exitCode !== 0) {
       round.error = `${nameOf(fix.agent)} exited with code ${result.exitCode}.`
     }
-    if (round.files.length === 0 && !round.error) {
+    if (round.files.length === 0 && !round.leftOut && !round.error) {
       round.error = 'The agent changed nothing.'
     }
 
@@ -491,6 +496,16 @@ export class SpotFixEngine {
       .filter((s) => !s.unprotected && !s.failed && !s.id.startsWith('notice-'))
       .sort((a, b) => b.endedAt - a.endedAt)
     return steps.find((s) => !taken.has(s.id)) ?? null
+  }
+
+  private stepIds(sessionId: string): Set<string> {
+    return new Set(this.deps.checkpoints.list(sessionId).map((s) => s.id))
+  }
+
+  /** What the round changed that is not in its step, or in no step at all when it changed nothing else. */
+  private leftOutSince(sessionId: string, earlier: Set<string>): LeftOutFiles | null {
+    const step = this.deps.checkpoints.list(sessionId).find((s) => !earlier.has(s.id))
+    return step ? leftOutFiles(step) : null
   }
 
   private finish(fix: SpotFix, status: SpotFixStatus): void {
@@ -622,6 +637,8 @@ export class SpotFixEngine {
             const step = this.newestStep(sessionId, fix.rounds.map((r) => r.stepId))
             checkRound.stepId = step?.id ?? null
             checkRound.files = step ? step.files.map((f) => ({ ...f })) : []
+            const leftOut = this.leftOutSince(sessionId, new Set())
+            if (leftOut) checkRound.leftOut = leftOut
           }
         }
       } catch (err: unknown) {
@@ -697,10 +714,11 @@ export class SpotFixEngine {
         results.push(prior)
         continue
       }
-      const res = await this.deps.checkpoints.rollback(round.stepId)
+      // The card has asked before Undo, and it has no second question for a round that made nearly every file.
+      const res = await this.deps.checkpoints.rollback(round.stepId, true)
       results.push(res)
       if (res.refused) {
-        stopped = `Stopped at round ${n}: ${res.refused}. Older rounds were left as they are.`
+        stopped = `Stopped at round ${n}: ${res.refused.replace(/\.$/, '')}. Older rounds were left as they are.`
         clean = false
         break
       }
@@ -909,6 +927,7 @@ function sanitizeRound(raw: unknown): SpotFixRound | null {
   const files = Array.isArray(r['files']) ? r['files'].map(readFile).filter((x): x is StepFile => Boolean(x)) : []
   const checks = Array.isArray(r['checks']) ? r['checks'].map(readCheck).filter((x): x is SpotFixCheck => Boolean(x)) : []
   const kind = r['kind'] === 'checks' ? 'checks' : 'round'
+  const leftOut = r['leftOut'] as Partial<LeftOutFiles> | null | undefined
   return {
     kind,
     note: typeof r['note'] === 'string' ? r['note'] : '',
@@ -919,6 +938,7 @@ function sanitizeRound(raw: unknown): SpotFixRound | null {
     startedAt: numberOr(r['startedAt'], 0),
     endedAt: typeof r['endedAt'] === 'number' ? r['endedAt'] : null,
     files,
+    ...(typeof leftOut?.text === 'string' && typeof leftOut.count === 'number' ? { leftOut: { text: leftOut.text, count: leftOut.count } } : {}),
     checks,
     ...(typeof r['error'] === 'string' ? { error: r['error'] } : {})
   }

@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -150,7 +150,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
       await checkpoints.stepEnd(sessionId)
     },
     list: (sessionId) => checkpoints.list(sessionId),
-    rollback: (stepId) => checkpoints.rollback(stepId),
+    rollback: (stepId, deleteAll) => checkpoints.rollback(stepId, deleteAll),
     ...options.checkpoints
   }
 
@@ -577,6 +577,25 @@ describe('SpotFixEngine undo', () => {
     const b = rolled.files.find((f) => f.path === 'b.txt')
     expect(b?.action).toBe('rewound')
     expect(existsSync(join(project, 'b.txt'))).toBe(false)
+  }, 30_000)
+
+  it('undoes a round that made nearly every file of a small project', async () => {
+    const pages = Array.from({ length: 12 }, (_, i) => `page-${i}.html`)
+    const { engine, project } = makeHarness({
+      startFiles: { 'index.html': 'one page\n' },
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'index.html'), 'links to twelve pages\n')
+        for (const page of pages) writeFileSync(join(cwd, page), 'new\n')
+      }
+    })
+    const started = await engine.start(request())
+    await settle(engine, started.id)
+
+    const undone = await engine.undo(started.id)
+    expect(undone.undoNote).toBeNull()
+    expect(undone.status).toBe('undone')
+    expect(readFileSync(join(project, 'index.html'), 'utf8')).toBe('one page\n')
+    expect(pages.filter((page) => existsSync(join(project, page)))).toEqual([])
   }, 30_000)
 
   // Finding 2: a kept file pins older rounds. The walk stops before an older round could rewind it.
@@ -1318,5 +1337,37 @@ describe('SpotFixEngine round 3 review fixes', () => {
 
     engine.stop(first.id)
     await settle(engine, first.id)
+  }, 30_000)
+})
+
+describe('files a checkpoint leaves out', () => {
+  it('are named on the round, stay out of the way of Undo, and survive a restart', async () => {
+    const h = makeHarness({
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'a.txt'), 'fixed\n')
+        writeFileSync(join(cwd, 'film.mov'), '')
+        truncateSync(join(cwd, 'film.mov'), 51 * 1024 * 1024)
+      }
+    })
+    const done = await settle(h.engine, (await h.engine.start(request())).id)
+    expect(done.rounds[0]!.files.map((f) => f.path)).toEqual(['a.txt'])
+    expect(done.rounds[0]!.leftOut).toEqual({ text: 'film.mov (larger than 50 MB)', count: 1 })
+    expect((await h.engine.undo(done.id)).status).toBe('undone')
+    expect(readFileSync(join(h.project, 'a.txt'), 'utf8')).toBe('a original\n')
+    expect(existsSync(join(h.project, 'film.mov'))).toBe(true)
+    const saved = JSON.parse(readFileSync(join(h.dataDir, 'spotfix', 'index.json'), 'utf8')) as unknown
+    expect(JSON.stringify(saved)).toContain('film.mov (larger than 50 MB)')
+  }, 30_000)
+
+  it('a round that changed nothing else does not count as one that changed nothing', async () => {
+    const h = makeHarness({
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'film.mov'), '')
+        truncateSync(join(cwd, 'film.mov'), 51 * 1024 * 1024)
+      }
+    })
+    const done = await settle(h.engine, (await h.engine.start(request())).id)
+    expect(done.rounds[0]).toMatchObject({ files: [], stepId: null, leftOut: { text: 'film.mov (larger than 50 MB)', count: 1 } })
+    expect(done.rounds[0]!.error).toBeUndefined()
   }, 30_000)
 })

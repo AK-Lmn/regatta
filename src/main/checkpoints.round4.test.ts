@@ -196,9 +196,9 @@ describe('P1-4: durability settings', () => {
     const { c, base } = make()
     await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
     const config = readFileSync(join(shadowDirOf(base), 'git', 'config'), 'utf8')
-    expect(config).toMatch(/fsync\s*=\s*objects,reference,index/)
+    expect(config).toMatch(/fsync\s*=\s*objects,pack-metadata,reference,index/)
     expect(config).toMatch(/fsyncMethod\s*=\s*fsync/i)
-    expect(shadowGit(base, ['config', '--get', 'core.fsync']).trim()).toBe('objects,reference,index')
+    expect(shadowGit(base, ['config', '--get', 'core.fsync']).trim()).toBe('objects,pack-metadata,reference,index')
   })
 })
 
@@ -234,7 +234,7 @@ describe('P2-6: retry continues the unfinished direction', () => {
       writeFileSync(edited, 'agent\n')
       rmSync(deleted)
     })
-    const blocked = join(shadowDirOf(base), 'steps.json.tmp')
+    const blocked = join(shadowDirOf(base), `steps.json.${process.pid}.tmp`)
     mkdirSync(blocked)
     // The writer holds a.txt until Retry. Only c.txt is restored on the first attempt.
     await withFakeCommand('lsof', "#!/bin/sh\nprintf 'p123\\nf3\\naw\\n'\n", async () => {
@@ -261,7 +261,7 @@ describe('P2-6: retry continues the unfinished direction', () => {
       rmSync(manual)
     })
     const dir = shadowDirOf(base)
-    const blocked = join(dir, 'steps.json.tmp')
+    const blocked = join(dir, `steps.json.${process.pid}.tmp`)
     mkdirSync(blocked)
     // Restore c.txt by hand during the final writer check on a.txt, after the plan was saved.
     await withFakeCommand('lsof', `#!/bin/sh
@@ -288,7 +288,7 @@ exit 1
     const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'agent\n'))
     const dir = shadowDirOf(base)
     writeFileSync(join(dir, 'op.applied'), '["old","c.txt"]')
-    const blocked = join(dir, 'steps.json.tmp')
+    const blocked = join(dir, `steps.json.${process.pid}.tmp`)
     mkdirSync(blocked)
     await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
       expect((await c.rollback(step.id)).summary).toContain('history could not be saved')
@@ -342,8 +342,8 @@ exit 1
     const { c, base } = make()
     const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'agent\n'))
     const dir = shadowDirOf(base)
-    const blockedHistory = join(dir, 'steps.json.tmp')
-    const blockedRecord = join(dir, 'op.json.tmp')
+    const blockedHistory = join(dir, `steps.json.${process.pid}.tmp`)
+    const blockedRecord = join(dir, `op.json.${process.pid}.tmp`)
     mkdirSync(blockedHistory)
     await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
       expect((await c.rollback(step.id)).summary).toContain('history could not be saved')

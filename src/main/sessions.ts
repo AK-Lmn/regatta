@@ -69,6 +69,8 @@ interface Session {
   draining: boolean
   /** The opening checkpoint while it is still being made. */
   opening: Promise<void> | null
+  /** A checkpoint an earlier prompt no longer waited for and that is still being made. The next prompt does not wait either. */
+  late: Promise<void> | null
   /** Bumped when pending input is cancelled (Ctrl-C) or the session goes away. */
   epoch: number
   /** The limit message the user acted on, so it must not come back while it stays on screen. */
@@ -121,6 +123,10 @@ export interface SessionDeps {
    * snapshot exists; submitted input is held back until then.
    */
   steps?: {
+    /** A pane with an agent opened in `cwd`: its first step is coming. */
+    prepare?: (sessionId: string, cwd: string) => void
+    /** That pane was closed. */
+    release?: (sessionId: string) => void
     start: (sessionId: string, agent: AgentKind, cwd: string, label: string) => Promise<void> | void
     end: (sessionId: string) => Promise<void> | void
     /** The agent was let run before the opening snapshot finished: record the step as unprotected. */
@@ -214,6 +220,7 @@ export class SessionManager {
       inputQueue: [],
       draining: false,
       opening: null,
+      late: null,
       epoch: 0,
       limitHandled: null
     }
@@ -226,6 +233,7 @@ export class SessionManager {
     }
     this.sessions.set(id, session)
     this.deps.emit('session:created', info)
+    if (info.agent !== 'shell') this.deps.steps?.prepare?.(info.id, info.cwd)
     return info
   }
 
@@ -405,6 +413,8 @@ export class SessionManager {
   private async startWithCeiling(session: Session, ceilingMs: number): Promise<void> {
     let timer: NodeJS.Timeout | undefined
     let timedOut = false
+    const behind = session.late !== null
+    if (behind) ceilingMs = 0
     const ceiling = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
         timedOut = true
@@ -417,9 +427,16 @@ export class SessionManager {
       if (timer) clearTimeout(timer)
     }
     if (timedOut) {
+      const late = session.late ?? session.opening
+      session.late = late
+      void late?.then(() => {
+        if (session.late === late) session.late = null
+      })
       this.deps.steps?.unprotected?.(
         session.info.id,
-        `the opening snapshot was still running after ${Math.round(ceilingMs / 1000)} seconds, so the agent was let start without it`
+        behind
+          ? 'the snapshot for an earlier prompt was still running, so the agent was let start without one'
+          : `the opening snapshot was still running after ${Math.round(ceilingMs / 1000)} seconds, so the agent was let start without it`
       )
     }
   }
@@ -563,6 +580,7 @@ export class SessionManager {
     s.pty?.kill()
     this.cancelQueued(s)
     void this.endStep(s)
+    this.deps.steps?.release?.(id)
     if (s.flushTimer) clearTimeout(s.flushTimer)
     if (s.screenTimer) clearTimeout(s.screenTimer)
     s.screen.dispose()

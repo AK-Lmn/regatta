@@ -12,6 +12,61 @@ All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
 `.gitignore` rules still apply. `snapshot(label)` is `git add -A` then
 `git commit --allow-empty --no-verify -m <label>` and returns the commit sha.
 
+**Many files at once.** From 100 new or changed files on, `git add` runs with `core.bigFileThreshold=0`, so git writes
+their content into one pack and flushes it to the disk once. Without that it writes and flushes one file per object, about
+6 ms each on a Mac: 20 seconds for the first snapshot of 3,000 files, and a project of 20,000 files never got one.
+`pack.compression=1` is the level git uses for single objects; the usual 6 for packs takes three times as long for large
+files. A small step stays as it was, so there is no pack per step.
+
+The folder objects of such a snapshot (`git write-tree`) are written with `core.fsyncMethod=writeout-only` on macOS. That
+is safe because git ends the commit object that follows with `F_FULLFSYNC`, which empties the whole cache of the drive and
+not only that file; git's own `batch` mode rests on the same step. The index keeps its own full flush: that `write-tree`
+works on a copy of it.
+
+**A `git add` that fails or is stopped** leaves its unfinished pack (`objects/pack/tmp_*`), as big as what it had written.
+Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
+open and no index lock is there.
+
+**Two windows.** Nothing keeps a second Regatta from opening the same folder, and the queue only orders the work of one.
+So no file of the store that a call needs for itself has a fixed name: the copy of the index, the ignore rules of one
+snapshot and the files of a roll back are called `<what>.<pid>-<random>.tmp`, and a snapshot removes those whose process no
+longer runs. Files both windows read (`info/attributes`, `info/exclude`, the history) are replaced as a whole and only when
+they change. `git gc` keeps what is younger than an hour, since a snapshot has no ref until it is finished. The index has
+git's own lock: when both windows add at the same moment, one of the turns is recorded as not protected.
+
+**A tree that lost its files.** git takes a missing index for an empty one and writes an empty tree without an error, and
+rolling back to that would delete the project. So every tree is counted (from the header of the index it was written from,
+read before and after; the empty tree counts as none) and compared with what the folder holds at the least: the files git
+listed as new or changed, or those in the index that it found unchanged. Less than half of that is an error, and the turn is
+not protected. A roll back that would leave less than a tenth of the files in the folder asks a second time, whatever the
+record says.
+
+**What git cannot record.** One file that cannot be read, or a git repository without a commit in a subfolder, makes
+`git add -A` give up on everything. Both are left out of the snapshot like files over the size limit (50 MB). Ignored files
+and these are never deleted or replaced by a roll back; the other files of the step are rolled back as usual.
+
+**What a step says about them.** `skipped` names what was left out, `changed` marks what the step made, changed or
+removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
+mode, size or time of the last change differ between the two snapshots; for a repository without a commit the same over its
+files. The panel names only those: a large video that is there at every turn says nothing. A turn that changed nothing else
+is recorded as not protected, since otherwise it would leave no step at all. Two cases are not noticed: what changes inside
+a nested repository that has a commit (git records the commit only), and a folder that cannot be opened. Top-level dependency
+and build folders (`node_modules`, `dist`, ...) are never recorded and never marked as changed.
+
+**Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
+in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
+is there when the user presses Enter, and only has to store what changed since. Closing the last pane of the folder or
+quitting stops it. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
+came, the store is removed the next time a pane opens anywhere.
+
+**A snapshot that takes too long.** The first prompt waits 30 seconds at most, then the agent starts without a
+checkpoint, and so do the next prompts in that folder, at once, until the snapshot is through. When git reaches its time
+limit (120 seconds), the next prompt tries again if the folder was recorded in time before: then the computer was
+probably busy. The second time in a row, or in a folder that was never recorded, the panel says that Regatta could not
+record it in time, prompts no longer wait, and one more try runs in the background at a prompt 10 minutes or more later.
+Git is asked to stop (SIGTERM) and killed 5 seconds later, so it removes its own `index.lock`. A lock that is a minute
+old and that no program has open is removed before the next snapshot. If `lsof` cannot say, it stays.
+
 ## Steps
 
 A step is one turn of one session.
@@ -33,6 +88,7 @@ For each file in the step:
 |---|---|
 | equals the content at `end` (or both absent) | write the content at `start` (delete if it did not exist): "rewound" |
 | differs from `end` | leave it: "kept: you edited it since" |
+| there, but left out of a snapshot of this step | leave it: "kept: not touched: checkpoints left it out (larger than 50 MB)" |
 
 A file that was on disk when the step began but not in `start` (ignored, so not recorded) is never
 deleted: at the start the step lists those names (`git ls-files -o -i --exclude-standard --directory`,
@@ -51,8 +107,10 @@ back to `end`) for the files that were rewound.
 
 ## UI
 
-Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time,
-files and +/- totals). "Roll back" opens a confirmation listing what will be rewound and what will
-be kept; the result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or
-"kept: you edited it since" badge, a note that HEAD, the index and branches were not touched, and a
-Redo button.
+Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time, files and +/- totals).
+A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than 50 MB) and 2 more.
+A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the waiting colour
+otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation listing what will be rewound and
+what will be kept. When it would delete nearly every file, the panel says how many and has a "Delete 120 files" button
+for it. The result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or "kept: you edited it since"
+badge, a note that HEAD, the index and branches were not touched, and a Redo button.

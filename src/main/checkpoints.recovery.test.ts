@@ -112,7 +112,7 @@ describe('finding 3: operations are journaled and recoverable', () => {
     const cwd = workspace()
     const { c, base } = make()
     const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
-    mkdirSync(join(shadowDirOf(base), 'op.json.tmp'))
+    mkdirSync(join(shadowDirOf(base), `op.json.${process.pid}.tmp`))
 
     const res = await c.rollback(step.id)
 
@@ -201,7 +201,7 @@ describe('finding 3: operations are journaled and recoverable', () => {
     const { c, base } = make()
     const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
     const dir = shadowDirOf(base)
-    mkdirSync(join(dir, 'steps.json.tmp'))
+    mkdirSync(join(dir, `steps.json.${process.pid}.tmp`))
 
     const res = await c.rollback(step.id)
 
@@ -210,7 +210,7 @@ describe('finding 3: operations are journaled and recoverable', () => {
     expect(res.summary).toMatch(/history could not be saved/)
     expect(existsSync(join(dir, 'op.json'))).toBe(true)
 
-    rmSync(join(dir, 'steps.json.tmp'), { recursive: true })
+    rmSync(join(dir, `steps.json.${process.pid}.tmp`), { recursive: true })
     const { c: after } = make({}, base)
     expect(after.list('s1')[0]?.rolledBack).toBe(true)
     await after.redo(step.id)
@@ -225,9 +225,9 @@ describe('a journal that could not be cleared blocks other steps until recovery'
     const one = await turn(c, 's1', cwd, 'one', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
     const two = await turn(c, 's1', cwd, 'two', () => writeFileSync(join(cwd, 'c.txt'), 'c agent\n'))
     const dir = shadowDirOf(base)
-    mkdirSync(join(dir, 'steps.json.tmp'))
+    mkdirSync(join(dir, `steps.json.${process.pid}.tmp`))
     await c.rollback(one.id) // history save fails: the journal stays
-    rmSync(join(dir, 'steps.json.tmp'), { recursive: true })
+    rmSync(join(dir, `steps.json.${process.pid}.tmp`), { recursive: true })
     expect(existsSync(join(dir, 'op.json'))).toBe(true)
 
     const res = await c.rollback(two.id)
