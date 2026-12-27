@@ -186,6 +186,8 @@ export class FlowEngine {
   private flowList: Flow[] = []
   private flowsUnreadable = false
   private runList: FlowRun[] = []
+  /** Shown until the next successful write, never part of the saved history. */
+  private readonly saveErrors = new WeakMap<FlowRun, string>()
   private readonly runtimes = new Map<string, Runtime>()
   /** What isolated runs created and have not released yet, by run id. Saved inside each run's file. */
   private readonly owned = new Map<string, Owned>()
@@ -271,7 +273,7 @@ export class FlowEngine {
   }
 
   runs(): FlowRun[] {
-    return this.runList.map((run) => clone(run))
+    return this.runList.map((run) => this.forWindow(run))
   }
 
   /**
@@ -1254,7 +1256,14 @@ export class FlowEngine {
       }
     }
     // A run the app quit on is saved as the stopped run it loaded as.
-    for (const run of settled) this.writeRun(run)
+    for (const run of settled) {
+      // A read-only disk must not prevent the app from reopening the interrupted run.
+      try {
+        this.writeRun(run)
+      } catch (err) {
+        this.saveErrors.set(run, messageOf(err))
+      }
+    }
     runs.sort((a, b) => b.startedAt - a.startedAt)
     return this.prune(runs)
   }
@@ -1331,6 +1340,7 @@ export class FlowEngine {
     const temp = `${file}.tmp`
     writeFileSync(temp, JSON.stringify({ ...run, ...extra }, null, 2))
     renameSync(temp, file)
+    this.saveErrors.delete(run)
   }
 
   private saveRun(run: FlowRun): void {
@@ -1341,8 +1351,15 @@ export class FlowEngine {
     this.prune(this.runList)
   }
 
+  private forWindow(run: FlowRun): FlowRun {
+    const copy = clone(run)
+    const error = this.saveErrors.get(run)
+    if (error !== undefined) copy.notes = [...(copy.notes ?? []), `Run history could not be saved. ${error}`]
+    return copy
+  }
+
   private emitRun(run: FlowRun): void {
-    this.deps.emitRun(clone(run))
+    this.deps.emitRun(this.forWindow(run))
   }
 
   /** Saves a run and tells the window, for changes that do not come from a live pipeline. */
@@ -1385,7 +1402,13 @@ export class FlowEngine {
     // Once the app is quitting what is saved stays as it is: the next start loads an interrupted run as stopped.
     if (this.quitting) return
     runtime.lastEmit = performance.now()
-    this.saveRun(runtime.run)
+    // A progress update can run on a timer or in an agent callback. Keep the live controls
+    // usable even when the disk fills up. The initial ownership save still has to succeed.
+    try {
+      this.saveRun(runtime.run)
+    } catch (err) {
+      this.saveErrors.set(runtime.run, messageOf(err))
+    }
     this.emitRun(runtime.run)
   }
 }

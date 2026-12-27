@@ -231,6 +231,46 @@ describe('a run', () => {
     expect(() => engine.remove(flow.id)).not.toThrow()
   }, 30000)
 
+  it.each([true, false])('still shows approval and completion when a later history write fails (disk recovers %s)', async (recovers) => {
+    const h = writerHarness()
+    const flow = h.engine.save(makeFlow({ steps: [approvalStep] }))
+    vi.useFakeTimers()
+    try {
+      const { id } = await h.engine.run(flow.id)
+      const file = join(h.dataDir, 'flow-runs', id + '.json')
+      // The first save worked, but the next temporary file cannot be written.
+      mkdirSync(file + '.tmp')
+      await vi.advanceTimersByTimeAsync(300)
+      expect(h.emitted.at(-1)?.status).toBe('waiting')
+      expect(h.emitted.at(-1)?.notes?.join(' ')).toContain('could not be saved')
+      expect(runOf(h, id).notes).toEqual(h.emitted.at(-1)?.notes)
+      if (recovers) rmSync(file + '.tmp', { recursive: true })
+      h.engine.approve(id)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(h.emitted.at(-1)?.status).toBe('done')
+      if (recovers) expect(h.emitted.at(-1)?.notes).toBeUndefined()
+      else expect(h.emitted.at(-1)?.notes?.join(' ')).toContain('could not be saved')
+      expect(JSON.parse(readFileSync(file, 'utf8')).status).toBe(recovers ? 'done' : 'running')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('opens interrupted history as stopped even if the recovery write fails', async () => {
+    const h = writerHarness()
+    const flow = h.engine.save(makeFlow({ steps: [approvalStep] }))
+    const { id } = await h.engine.run(flow.id)
+    h.engine.quit()
+    const file = join(h.dataDir, 'flow-runs', id + '.json')
+    mkdirSync(file + '.tmp')
+    const reopened = makeHarness([], {}, h.dataDir)
+    expect(runOf(reopened, id).status).toBe('stopped')
+    expect(runOf(reopened, id).notes?.join(' ')).toContain('could not be saved')
+    rmSync(file + '.tmp', { recursive: true })
+    makeHarness([], {}, h.dataDir)
+    expect(JSON.parse(readFileSync(file, 'utf8')).status).toBe('stopped')
+  })
+
   it('waits at the approval step and finishes once approved', async () => {
     const harness = writerHarness()
     const flow = harness.engine.save(makeFlow())
