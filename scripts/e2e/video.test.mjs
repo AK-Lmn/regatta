@@ -40,10 +40,12 @@ const rect = (win, selector) =>
 async function shot(t, name) {
   // The capture is the last frame the window painted; after a burst of typing that can be a few frames old.
   await t.win.waitForTimeout(150)
-  const png = await t.app.evaluate(async ({ BrowserWindow }) => {
-    const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage()
+  const png = await t.app.evaluate(async ({ BrowserWindow }, pageUrl) => {
+    const target = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL() === pageUrl)
+    if (!target) throw new Error('the app window is gone')
+    const image = await target.webContents.capturePage(undefined, { stayHidden: true })
     return image.toPNG().toString('base64')
-  })
+  }, t.win.url())
   writeFileSync(join(t.shots, `${name}.png`), Buffer.from(png, 'base64'))
 }
 
@@ -52,7 +54,9 @@ async function pictureOnScreen(t, area) {
   const viewport = await t.win.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight }))
   return t.app.evaluate(
     async ({ BrowserWindow }, args) => {
-      const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage()
+      const target = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL() === args.pageUrl)
+      if (!target) throw new Error('the app window is gone')
+      const image = await target.webContents.capturePage(undefined, { stayHidden: true })
       const scale = image.getScaleFactors()[0] ?? 1
       const dips = image.getSize()
       const width = Math.round(dips.width * scale)
@@ -97,7 +101,7 @@ async function pictureOnScreen(t, area) {
         bright
       }
     },
-    { area, viewport }
+    { area, viewport, pageUrl: t.win.url() }
   )
 }
 
