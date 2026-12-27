@@ -60,6 +60,8 @@ interface Session {
   lastPrompt: string
   /** A checkpoint step is open (or its start is in flight) for this session. */
   stepOpen: boolean
+  /** The step opened while the user was still typing (the echo looks like work), so it has the name of the prompt before. */
+  stepUnnamed: boolean
   /** Claude Code can report turn boundaries through hooks (UserPromptSubmit and Stop). */
   hookCapable: boolean
   /** A hook event has arrived, so the hooks are known to work and now mark the step boundaries. */
@@ -215,6 +217,7 @@ export class SessionManager {
       heldKey: { text: '', at: 0 },
       lastPrompt: '',
       stepOpen: false,
+      stepUnnamed: false,
       hookCapable: agent.kind === 'claude' && agent.signals === 'hooks',
       hookSeen: false,
       inputQueue: [],
@@ -382,7 +385,10 @@ export class SessionManager {
       return
     }
     // Other agents (and Claude until its first hook arrives): a step is one stretch of working.
-    if (before !== 'working' && status.state === 'working') void this.beginStep(session)
+    if (before !== 'working' && status.state === 'working') {
+      if (!session.stepOpen) session.stepUnnamed = session.typed.trim() !== ''
+      void this.beginStep(session)
+    }
     else if (before === 'working' && status.state !== 'working') void this.endStep(session)
   }
 
@@ -526,6 +532,10 @@ export class SessionManager {
         s.typed = ''
       } else if (ch === '\x7f' || ch === '\b') s.typed = s.typed.slice(0, -1)
       else if (ch >= ' ') s.typed += ch
+    }
+    if (submitted && s.stepOpen && s.stepUnnamed) {
+      s.stepUnnamed = false
+      this.deps.steps?.relabel?.(id, submitted.slice(0, STEP_LABEL))
     }
     const job: QueuedInput = { data, fromUser, submit: /[\r\n]/.test(data), submitted, control }
     // Pressing Enter on an idle agent starts its work. The opening checkpoint must exist before the
