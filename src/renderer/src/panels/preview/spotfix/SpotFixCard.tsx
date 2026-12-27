@@ -292,7 +292,7 @@ export function SpotFixCard({ fix, error, onKeep, onUndo, onRefine, onStop, onRe
           </div>
         )}
 
-        {undoResults.length > 0 && (
+        {(undoResults.length > 0 || fix.undoNote) && (
           <>
             <SectionLabel>Undo</SectionLabel>
             {fix.undoNote && (
@@ -408,7 +408,7 @@ export function SpotFixCard({ fix, error, onKeep, onUndo, onRefine, onStop, onRe
         ) : fix.status === 'kept' ? (
           <span className="text-[12px] text-muted">Kept as it is.</span>
         ) : fix.status === 'undone' ? (
-          <span className="text-[12px] text-muted">{fix.undoNote ? 'Undo stopped part way.' : 'Undone.'}</span>
+          <span className="text-[12px] text-muted">Undone.</span>
         ) : (
           <>
             <Button variant="subtle" size="sm" onClick={() => setConfirmUndo(true)} data-testid="spotfix-undo">

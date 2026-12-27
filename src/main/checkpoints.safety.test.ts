@@ -907,7 +907,7 @@ describe('a folder exchanged with a file or link', () => {
     expect(readFileSync(path, 'utf8')).toBe('flat')
   })
 
-  it('refuses Redo when a file under the folder has been edited since Roll back', async () => {
+  it('keeps the folder on Redo when a file under it has been edited since Roll back', async () => {
     const cwd = workspace({ 'data/db': 'before', 'data/other': 'other', keep: 'unchanged' })
     const { c } = make()
     const path = join(cwd, 'data')
@@ -918,7 +918,9 @@ describe('a folder exchanged with a file or link', () => {
     expect((await c.rollback(step.id)).verified).toBe(true)
     writeFileSync(join(path, 'db'), 'mine')
     const result = await c.redo(step.id)
-    expect(result.refused).toContain('data/db')
+    expect(result.verified).toBe(false)
+    expect(result.summary).toContain('data/db')
+    expect(result.files.every((f) => f.action === 'kept')).toBe(true)
     expect(readFileSync(join(path, 'db'), 'utf8')).toBe('mine')
     expect(readFileSync(join(path, 'other'), 'utf8')).toBe('other')
     expect(c.list('s1')[0]!.rolledBack).toBe(true)
@@ -969,11 +971,165 @@ describe('a replacement folder with no recorded files', () => {
     const blocked = await c.rollback(step.id)
     expect(blocked.verified).toBe(false)
     expect(blocked.summary).toContain('data')
-    expect(c.list('s1')[0]!.rolledBack).toBe(false)
+    expect(blocked.files.find((f) => f.path === 'data')).toMatchObject({ action: 'kept', note: 'not touched: a folder is in the way' })
     expect(readFileSync(join(path, 'mine.local'), 'utf8')).toBe('mine')
+    expect(readFileSync(join(cwd, 'page'), 'utf8')).toBe('before')
     renameSync(path, join(cwd, 'kept'))
     expect((await c.rollback(step.id)).verified).toBe(true)
     expect(readFileSync(path, 'utf8')).toBe('original')
     expect(readFileSync(join(cwd, 'page'), 'utf8')).toBe('before')
+  })
+})
+
+describe('a folder exchanged with a file, when the user did something before Roll back', () => {
+  const FOLDER = { 'data/a': 'A', 'data/sub/b': 'B', page: 'before', keep: '1' }
+  const FILE = { data: 'flat', page: 'before', keep: '1' }
+  const put = (cwd: string, files: Record<string, string>): void => {
+    for (const [name, content] of Object.entries(files)) {
+      mkdirSync(join(cwd, name, '..'), { recursive: true })
+      writeFileSync(join(cwd, name), content)
+    }
+  }
+  const drop = (cwd: string): void => rmSync(join(cwd, 'data'), { recursive: true })
+  /** Every file with its content. */
+  const tree = (dir: string, rel = ''): Record<string, string> =>
+    Object.assign({}, ...readdirSync(join(dir, rel)).map((name) => {
+      const path = rel ? `${rel}/${name}` : name
+      return lstatSync(join(dir, path)).isDirectory() ? tree(dir, path) : { [path]: readFileSync(join(dir, path), 'utf8') }
+    })) as Record<string, string>
+  async function swapped(start: Record<string, string>) {
+    const cwd = workspace(start)
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'swap data', () => {
+      drop(cwd)
+      put(cwd, start === FOLDER ? { data: 'agent', page: 'after' } : { 'data/a': 'A2', 'data/sub/b': 'B2', page: 'after' })
+    })
+    return { cwd, c, base, id: step.id, end: tree(cwd) }
+  }
+
+  it.each([
+    ['the file is deleted', FOLDER],
+    ['the folder is deleted', FILE]
+  ])('brings everything back when %s, and redoes it', async (_, start) => {
+    const { cwd, c, base, id, end } = await swapped(start)
+    drop(cwd)
+    const back = await c.rollback(id)
+    expect(tree(cwd)).toEqual(start)
+    expect(back.verified).toBe(true)
+    const again = make({}, base).c
+    expect((await again.redo(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual(end)
+  })
+
+  it('restores the file when only a part of the new folder is deleted', async () => {
+    const { cwd, c, id, end } = await swapped(FILE)
+    rmSync(join(cwd, 'data/sub'), { recursive: true })
+    expect((await c.rollback(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual(FILE)
+    expect((await c.redo(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual(end)
+  })
+
+  it.each([
+    ['folder', FOLDER],
+    ['file', FILE]
+  ])('rolls back the rest when the original %s is back already, and does not call that rewound', async (_, start) => {
+    const { cwd, c, id } = await swapped(start)
+    drop(cwd)
+    put(cwd, Object.fromEntries(Object.entries(start).filter(([name]) => name.startsWith('data'))))
+    const back = await c.rollback(id)
+    expect(tree(cwd)).toEqual(start)
+    expect(back.verified).toBe(true)
+    expect(back.files.filter((f) => f.action === 'rewound').map((f) => f.path)).toEqual(['page'])
+    expect(back.files.find((f) => f.path === 'data')!.note).toContain('back as it was')
+  })
+
+  it('restores what is missing in a folder the user made again, and keeps what they changed there', async () => {
+    const { cwd, c, id } = await swapped(FOLDER)
+    drop(cwd)
+    put(cwd, { 'data/a': 'mine' })
+    const back = await c.rollback(id)
+    expect(tree(cwd)).toEqual({ ...FOLDER, 'data/a': 'mine' })
+    expect(back.verified).toBe(true)
+    expect(back.files.find((f) => f.path === 'data/a')).toMatchObject({ action: 'kept', note: 'you edited it since' })
+  })
+
+  it.each([
+    ['the new file is edited', FOLDER, { data: 'mine' }, 'data was kept: you edited it since'],
+    ['one file of the new folder is edited', FILE, { 'data/a': 'mine' }, 'data was kept because of data/a: you edited it since'],
+    ['a file is added to the new folder', FILE, { 'data/.DS_Store': 'x' }, 'data was kept: data/.DS_Store is in it']
+  ])('keeps only the swap when %s, says so, and Retry finishes it once that is moved away', async (_, start, edit, why) => {
+    const { cwd, c, base, id, end } = await swapped(start)
+    put(cwd, edit)
+    const back = await c.rollback(id)
+    expect(tree(cwd)).toEqual({ ...end, ...edit, page: 'before' })
+    expect(back.refused).toBeUndefined()
+    expect(back.verified).toBe(false)
+    expect(back.files.filter((f) => f.action === 'rewound').map((f) => f.path)).toEqual(['page'])
+    expect(back.summary).toContain(`Rewound 1 of 4 files +1 -1 (${why}`)
+    expect(back.summary).toContain('Move data away, then use Retry')
+    expect(c.list('s1')[0]).toMatchObject({ rolledBack: true, partial: true, partialDirection: 'rollback' })
+
+    const elsewhere = temp('regatta-moved-')
+    renameSync(join(cwd, 'data'), join(elsewhere, 'data'))
+    const again = make({}, base).c
+    const rest = await again.rollback(id)
+    expect(tree(cwd)).toEqual(start)
+    expect(rest).toMatchObject({ verified: true, summary: 'Rewound 4 of 4 files +' + rest.files.reduce((n, f) => n + f.added, 0) + ' -' + rest.files.reduce((n, f) => n + f.removed, 0) })
+    expect(again.list('s1')[0]!.partial).toBeUndefined()
+    expect((await again.redo(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual(end)
+  })
+
+  it('puts the rest back on Redo after a swap was kept', async () => {
+    const { cwd, c, id, end } = await swapped(FILE)
+    put(cwd, { 'data/a': 'mine' })
+    await c.rollback(id)
+    expect((await c.redo(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual({ ...end, 'data/a': 'mine' })
+  })
+
+  it('keeps one swap and makes the other', async () => {
+    const cwd = workspace({ ...FILE, other: 'flat' })
+    const { c } = make()
+    const step = await turn(c, 's1', cwd, 'two swaps', () => {
+      drop(cwd)
+      unlinkSync(join(cwd, 'other'))
+      put(cwd, { 'data/a': 'A2', 'other/a': 'O2' })
+    })
+    put(cwd, { 'data/mine': 'mine' })
+    const back = await c.rollback(step.id)
+    expect(tree(cwd)).toEqual({ 'data/a': 'A2', 'data/mine': 'mine', other: 'flat', page: 'before', keep: '1' })
+    expect(back.files.filter((f) => f.action === 'rewound').map((f) => f.path).sort()).toEqual(['other', 'other/a'])
+  })
+
+  it('does not look through a link the user put in place of the new folder', async () => {
+    const { cwd, c, id } = await swapped(FILE)
+    const outside = workspace({ a: 'A2', 'sub/b': 'B2' })
+    drop(cwd)
+    symlinkSync(outside, join(cwd, 'data'))
+    const back = await c.rollback(id)
+    expect(back.verified).toBe(false)
+    expect(readlinkSync(join(cwd, 'data'))).toBe(outside)
+    expect(tree(outside)).toEqual({ a: 'A2', 'sub/b': 'B2' })
+    expect(readFileSync(join(cwd, 'page'), 'utf8')).toBe('before')
+  })
+
+  it('restores the folder that Regatta 0.1.4 lost, by way of Redo', async () => {
+    const { cwd, c, base, id, end } = await swapped(FOLDER)
+    // What 0.1.4 left: the file gone, the folder not restored, the step called rolled back.
+    drop(cwd)
+    put(cwd, { page: 'before' })
+    const file = join(shadowDirOf(base), 'steps.json')
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as { steps?: Record<string, unknown>[] } | Record<string, unknown>[]
+    const list = Array.isArray(saved) ? saved : saved.steps!
+    Object.assign(list[0]!, { rolledBack: true, rewoundPaths: ['data', 'page'] })
+    writeFileSync(file, JSON.stringify(saved))
+    void c
+    const again = make({}, base).c
+    expect((await again.redo(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual(end)
+    expect((await again.rollback(id)).verified).toBe(true)
+    expect(tree(cwd)).toEqual(FOLDER)
   })
 })

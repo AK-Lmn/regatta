@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -1391,11 +1391,35 @@ describe('files a checkpoint leaves out', () => {
     expect(done.rounds[0]).toMatchObject({ files: [], stepId: null, leftOut: { text: 'film.mov (larger than 50 MB)', count: 1 } })
     expect(done.rounds[0]!.error).toBeUndefined()
     const undone = await h.engine.undo(done.id)
-    expect(undone.status).toBe('review')
-    expect(undone.undoNote).toContain('film.mov')
+    expect(undone.status).toBe('undone')
+    expect(undone.undoNote).toBe('Round 1 changed only what Regatta could not record: film.mov (larger than 50 MB). It stays as it is.')
+    expect(existsSync(join(h.project, 'film.mov'))).toBe(true)
   }, 30_000)
 
-  it.skipIf(process.getuid?.() === 0)('stops Undo before an older round when a folder became unreadable', async () => {
+  it('Undo goes past a round that changed only such a file, and an older round never overwrites it', async () => {
+    let first = true
+    const h = makeHarness({
+      startFiles: { page: 'original', 'dev.db': 'original' },
+      apply: (cwd) => {
+        if (first) {
+          writeFileSync(join(cwd, 'page'), 'first round')
+          writeFileSync(join(cwd, 'dev.db'), 'first round')
+        } else truncateSync(join(cwd, 'dev.db'), 51 * 1024 * 1024)
+        first = false
+      }
+    })
+    const done = await settle(h.engine, (await h.engine.start(request())).id)
+    await h.engine.refine(done.id, 'grow the database')
+    await settle(h.engine, done.id)
+    const undone = await h.engine.undo(done.id)
+    expect(undone.status).toBe('undone')
+    expect(undone.undoNote).toContain('Round 2 changed only what Regatta could not record: dev.db')
+    expect(readFileSync(join(h.project, 'page'), 'utf8')).toBe('original')
+    expect(statSync(join(h.project, 'dev.db')).size).toBe(51 * 1024 * 1024)
+    expect(undone.undo![0]!.files.find((f) => f.path === 'dev.db')!.action).toBe('kept')
+  }, 30_000)
+
+  it.skipIf(process.getuid?.() === 0)('Undo goes past a round that made a folder unreadable, and leaves the folder alone', async () => {
     let first = true
     const h = makeHarness({
       startFiles: { page: 'original', 'data/db': 'original' },
@@ -1415,10 +1439,10 @@ describe('files a checkpoint leaves out', () => {
     } finally {
       chmodSync(join(h.project, 'data'), 0o755)
     }
-    const stopped = await h.engine.undo(done.id)
-    expect(stopped.status).toBe('review')
-    expect(stopped.undoNote).toContain('data/')
-    expect(readFileSync(join(h.project, 'page'), 'utf8')).toBe('first round')
+    const undone = await h.engine.undo(done.id)
+    expect(undone.status).toBe('undone')
+    expect(undone.undoNote).toContain('data/')
+    expect(readFileSync(join(h.project, 'page'), 'utf8')).toBe('original')
     expect(readFileSync(join(h.project, 'data/db'), 'utf8')).toBe('second round')
   }, 30_000)
 })
@@ -1444,4 +1468,37 @@ describe('a folder exchanged with a file in Spot fix', () => {
     expect(readFileSync(join(data, 'a'), 'utf8')).toBe('first')
     expect(readFileSync(join(data, 'b'), 'utf8')).toBe('second')
   }, 30_000)
+
+  it('undoes older rounds although a newer one keeps a swap, and finishes that one later', async () => {
+    let first = true
+    const { engine, project } = makeHarness({
+      startFiles: { 'data/a': 'first', page: 'original', other: 'original' },
+      apply: (cwd) => {
+        writeFileSync(join(cwd, 'page'), first ? 'one' : 'two')
+        if (first) writeFileSync(join(cwd, 'other'), 'one')
+        else {
+          rmSync(join(cwd, 'data'), { recursive: true })
+          writeFileSync(join(cwd, 'data'), 'agent')
+        }
+        first = false
+      }
+    })
+    const done = await settle(engine, (await engine.start(request())).id)
+    await engine.refine(done.id, 'make data a file')
+    await settle(engine, done.id)
+    writeFileSync(join(project, 'data'), 'mine')
+
+    const part = await engine.undo(done.id)
+    expect(part.status).toBe('review')
+    expect(part.undoNote).toBe('Round 2: data was kept: you edited it since. Move data away, then undo again.')
+    expect(readFileSync(join(project, 'data'), 'utf8')).toBe('mine')
+    for (const name of ['page', 'other']) expect(readFileSync(join(project, name), 'utf8')).toBe('original')
+
+    renameSync(join(project, 'data'), join(project, 'data-mine'))
+    const undone = await engine.undo(done.id)
+    expect(undone).toMatchObject({ status: 'undone', undoNote: null })
+    expect(undone.undo!.flatMap((r) => r.files).filter((f) => f.action === 'kept')).toEqual([])
+    expect(readFileSync(join(project, 'data/a'), 'utf8')).toBe('first')
+    expect(readFileSync(join(project, 'page'), 'utf8')).toBe('original')
+  }, 60_000)
 })

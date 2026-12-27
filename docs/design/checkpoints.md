@@ -96,10 +96,18 @@ deleted: at the start the step lists those names (`git ls-files -o -i --exclude-
 a wholly ignored folder as one `dir/` entry, nothing read) and keeps, as `existedPaths`, the step's
 files among them.
 
-When a file or link takes the place of a folder, Roll back checks the replacement and all the recorded children
-together. It removes a blocking file or link before restoring the children. In the other direction it removes only
-empty folders, after checking and removing each recorded file. A later edit or an extra file, even an ignored one,
-stops the replacement and the result names the path. Redo and Spot fix Undo use the same checks.
+When a file or link takes the place of a folder, or the other way round, the name and everything recorded under it is one
+group. Roll back removes a blocking file or link before restoring the children. In the other direction it removes only
+empty folders, after checking and removing each recorded file. Redo and Spot fix Undo use the same checks.
+
+- What had to go and is gone already is no conflict: the group is restored. What the user has put back by hand counts as
+  kept, not as rewound, and in a folder made again only the missing files are added.
+- An edit, a link or an extra file, even an ignored one, keeps the whole group and only that. The other files of the step
+  roll back. The result names the path in the way, `heldBack` is set, and the step stays `partial`: when the user has
+  moved it away, Retry finishes the group. The same goes for a folder of the user where a deleted file belongs.
+
+A restore writes a copy beside the file (`.regatta-<12 hex>.tmp`) and then puts it in place. After a crash the next start
+removes such copies from the folders of the unfinished operation, before anything takes them for a file of the user.
 
 Before writing, take `pre = snapshot("before roll back")` so nothing is ever lost. After writing,
 read every rewound file back and compare bytes; any mismatch is reported. The result lists each file

@@ -683,6 +683,8 @@ export class SpotFixEngine {
     // A retry rebuilds the list: an old refused entry or a duplicated attempt never carries over.
     const results: RollbackResult[] = []
     const pinned = new Set<string>()
+    /** What stays although Undo went on. */
+    const notes: string[] = []
     let stopped = ''
     let clean = true
 
@@ -705,15 +707,15 @@ export class SpotFixEngine {
         break
       }
       if (stopped) break
-      // A round with only unrecorded changes has no step either. It cannot be undone,
-      // and an older round could overwrite one of those changes.
-      if (!round.stepId && round.leftOut) {
-        stopped = `Stopped at round ${n}. Regatta could not record ${round.leftOut.text}. Older rounds were left as they are.`
-        clean = false
-        break
+      // Without a step there is nothing to roll back. Going on is safe also when the round changed something
+      // that could not be recorded: a roll back keeps every file that is not as its own round left it.
+      if (!round.stepId) {
+        if (round.leftOut) {
+          const stays = round.leftOut.count === 1 ? 'It stays as it is' : 'They stay as they are'
+          notes.push(`Round ${n} changed only what Regatta could not record: ${round.leftOut.text}. ${stays}.`)
+        }
+        continue
       }
-      // A completed round with no changes needs no roll back.
-      if (!round.stepId) continue
       const prior = done.get(round.stepId)
       if (prior && !prior.refused && prior.verified) {
         // Already rolled back by an earlier attempt; its kept files still pin older rounds.
@@ -729,7 +731,11 @@ export class SpotFixEngine {
         clean = false
         break
       }
-      if (!res.verified) {
+      if (res.heldBack) {
+        // Its files are pinned below, so older rounds are safe. The card stays in review: Undo again finishes it.
+        notes.push(`Round ${n}: ${res.heldBack}, then undo again.`)
+        clean = false
+      } else if (!res.verified) {
         stopped = `Stopped at round ${n}: the roll back was not verified. Older rounds were left as they are.`
         clean = false
         break
@@ -738,7 +744,7 @@ export class SpotFixEngine {
     }
 
     fix.undo = results
-    fix.undoNote = stopped || null
+    fix.undoNote = [...notes, stopped].filter(Boolean).join(' ') || null
     if (clean) fix.status = 'undone'
     this.refreshDetectedChecks(fix)
     this.flush(fix)

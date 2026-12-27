@@ -123,6 +123,10 @@ const EXEC_BITS_SUPPORTED = process.platform !== 'win32'
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null'
 
 const OPEN_WRITER = 'a program has this file open'
+const ALREADY_BACK = 'it is back as it was already'
+/** The copy a restore makes beside the file before it puts it in place. */
+const RESTORE_TMP = /^\.regatta-[0-9a-f]{12}\.tmp$/
+const restoreTmp = (): string => `.regatta-${randomBytes(6).toString('hex')}.tmp`
 const NO_HARD_LINKS = 'this file system has no hard links, so Regatta cannot recreate the file safely'
 const ACTIVE_REASON = 'An agent is still working in this folder. Wait for it to finish, then try again.'
 const SHARED_REASON =
@@ -2117,7 +2121,7 @@ export class Checkpoints {
       if (problem) throw new Error(`${dir}: ${problem}`)
       for (const name of readdirSync(g.abs)) {
         const child = `${dir}/${name}`
-        if (!expected.has(child) && !deleting.has(child)) throw new Error(`${child} must be kept`)
+        if (!expected.has(child) && !deleting.has(child)) throw new Error(`${child} is in it and does not belong to this step`)
       }
       folders.set(dir, g.st)
     }
@@ -2204,7 +2208,7 @@ export class Checkpoints {
         })
         return why ? { kept: why } : 'applied'
       }
-      const tmp = join(dirname(g.abs), `.regatta-${randomBytes(6).toString('hex')}.tmp`)
+      const tmp = join(dirname(g.abs), restoreTmp())
       symlinkSync(target as unknown as string, tmp)
       try {
         if (cur.kind === 'file' && (await this.openForWriting(g.abs))) return { kept: OPEN_WRITER }
@@ -2222,7 +2226,7 @@ export class Checkpoints {
       mode = cur.mode
       mode = to.exec ? mode | ((mode & 0o444) >> 2) : mode & ~0o111
     }
-    const tmp = join(dirname(g.abs), `.regatta-${randomBytes(6).toString('hex')}.tmp`)
+    const tmp = join(dirname(g.abs), restoreTmp())
     copyFileSync(item.extracted, tmp, fsConstants.COPYFILE_EXCL)
     try {
       if (EXEC_BITS_SUPPORTED) chmodSync(tmp, mode)
@@ -2299,6 +2303,28 @@ export class Checkpoints {
     }
   }
 
+  /** The copy a crash left beside a file it was about to restore. It would count as the user's and block a later redo. */
+  private removeCrashLeftovers(step: StoredStep, paths: string[]): void {
+    try {
+      const root = realpathSync(step.cwd)
+      const base = this.realBase()
+      if (!step.rootId || root !== step.cwd || rootIdOf(root) !== step.rootId) return
+      for (const dir of new Set(paths.map((path) => path.slice(0, path.lastIndexOf('/') + 1)))) {
+        if (dir) {
+          const folder = this.gate(root, base, dir.slice(0, -1))
+          if (!folder.ok || !folder.st?.isDirectory()) continue
+        }
+        for (const name of readdirSync(join(root, dir))) {
+          if (!RESTORE_TMP.test(name)) continue
+          const g = this.gate(root, base, `${dir}${name}`)
+          if (g.ok && (g.st?.isFile() || g.st?.isSymbolicLink())) unlinkSync(g.abs)
+        }
+      }
+    } catch (err) {
+      this.log('Could not remove what an unfinished restore left', err)
+    }
+  }
+
   /** After a crash (or a failed history save) an unfinished roll back or redo is made redoable from its journal. */
   private reconcileJournal(shadowDir: string): void {
     const file = this.journalPath(shadowDir)
@@ -2349,6 +2375,7 @@ export class Checkpoints {
         // The new journal carries the actual rewind set at the start of that retry.
         step.rewoundPaths = [...new Set([...journal.rewoundBefore, ...applied])]
       } else step.rewoundPaths = journal.rewoundBefore
+      this.removeCrashLeftovers(step, journal.paths)
       // A crash before the first recorded write leaves only a retry, not a redo.
       step.rolledBack = journal.kind === 'redo' || step.rewoundPaths.length > 0
       if (!this.saveSteps(shadowDir)) return
@@ -2467,8 +2494,10 @@ export class Checkpoints {
       for (const { path } of candidates) {
         for (let i = path.length; i > 0; i = path.lastIndexOf('/', i - 1)) {
           const p = path.slice(0, i)
-          if (fromTree.get(p)?.kind === 'dir' || toTree.get(p)?.kind === 'dir') {
-            replacements.set(path, p)
+          const kinds = [fromTree.get(p)?.kind, toTree.get(p)?.kind]
+          if (kinds.includes('dir')) {
+            // A nested repository that came or went is left alone, as everywhere.
+            if (!kinds.includes('gitlink')) replacements.set(path, p)
             break
           }
         }
@@ -2476,6 +2505,12 @@ export class Checkpoints {
       const parentFirst = (f: StepFile): number => Number(replacements.get(f.path) !== f.path)
       if (replacements.size) candidates.sort((a, b) => parentFirst(a) - parentFirst(b))
       const leaves = new Set<string>()
+      // Names where the folder or file that belongs there is back already: its files are looked at one by one.
+      const settled = new Set<string>()
+      // Kept because of something the user can move away: Retry finishes these.
+      const held = new Set<string>()
+      const heldBack = new Map<string, string>()
+      const holdBack = (path: string, why: string): void => void heldBack.set(path, `${path} ${why.replace('not touched: ', '')}`)
       mkdirSync(tmpDir, { recursive: true })
       let n = 0
       for (const f of candidates) {
@@ -2515,28 +2550,47 @@ export class Checkpoints {
           return refuse(`Nothing was changed: Regatta could not check ${f.path} (${errText(err)}).`)
         }
         if (parent === f.path && (cur.kind === 'file' || cur.kind === 'symlink')) leaves.add(parent)
+        if (parent && settled.has(parent) && to.kind === 'absent' && cur.kind === 'absent' && !rewound.has(f.path)) {
+          note(f, 'kept', ALREADY_BACK)
+          continue
+        }
         // A user can restore the original file themselves. Only count a previous write
         // on retry if it was recorded, or a later redo could delete their file.
         // A crash just after unlinking the parent can leave the new folder still to be made.
         const unlinked = to.kind === 'dir' && cur.kind === 'absent'
         if (step.partial && rewound.has(f.path) && (entryMatches(cur, to) || unlinked) && !entryMatches(cur, from)) {
+          if (parent === f.path) settled.add(parent)
           note(f, verb, '')
           continue
         }
+        // Rewound by the first try, and changed since (by the user, or by the roll back of an older step).
+        if (dir === 'rollback' && step.partialDirection === 'rollback' && parent !== f.path && rewound.has(f.path) && !entryMatches(cur, from)) {
+          note(f, verb, '')
+          continue
+        }
+        // The user has put back by hand what belongs here.
+        if (parent && cur.kind !== 'absent' && entryMatches(cur, to) && !entryMatches(cur, from)) {
+          if (parent === f.path) settled.add(parent)
+          note(f, 'kept', ALREADY_BACK)
+          continue
+        }
         if (cur.kind === 'dir' && from.kind !== 'dir') {
+          note(f, 'kept', 'not touched: a folder is in the way')
           // An empty or wholly ignored folder has no tree. We cannot remove it or
           // call the file underneath it restored. Let the user move it and try again.
           if (from.kind === 'absent' && (to.kind === 'file' || to.kind === 'symlink')) {
-            return refuse(`Nothing was changed. A folder blocks restoring ${f.path}. Move the folder and try again.`)
+            held.add(f.path)
+            holdBack(f.path, 'was not restored: a folder is in the way')
           }
-          note(f, 'kept', 'not touched: a folder is in the way')
           continue
         }
         if (cur.kind === 'other') {
           note(f, 'kept', 'not touched: this is not a regular file')
           continue
         }
-        if (!entryMatches(cur, from) && !(step.partial && from.kind === 'dir' && cur.kind === 'absent')) {
+        // In a replacement, what had to go may be gone already: that is in nobody's way.
+        const gone = parent !== undefined && cur.kind === 'absent'
+        if (!entryMatches(cur, from) && !gone) {
           note(f, 'kept', 'you edited it since')
           continue
         }
@@ -2549,11 +2603,11 @@ export class Checkpoints {
         }
         // Missing from the start snapshot does not prove a file is the step's: one an ignore rule kept out
         // of it (a rule the step then removed) was already here, so it is never deleted.
-        if (dir === 'rollback' && (to.kind === 'absent' || to.kind === 'dir') && existed.has(f.path)) {
+        if (dir === 'rollback' && (to.kind === 'absent' || to.kind === 'dir') && cur.kind !== 'absent' && existed.has(f.path)) {
           note(f, 'kept', 'not touched: it was here before this step began')
           continue
         }
-        const item: PlanItem = { file: f, from, to, cur }
+        const item: PlanItem = { file: f, from: gone && from.kind !== 'dir' ? cur : from, to, cur }
         if (to.kind === 'file' || to.kind === 'symlink') {
           item.extracted = join(tmpDir, String(n++))
           try {
@@ -2586,17 +2640,47 @@ export class Checkpoints {
       }
 
       if (replacements.size) {
-        for (const [path, parent] of replacements) {
-          const conflict = outcome.get(path)
-          if (conflict?.action === 'kept') return refuse(`Nothing was changed. Cannot replace ${parent} because ${path} must be kept (${conflict.note}).`)
+        // A folder and the file that took its place change together or not at all. What stands in the way of one of
+        // them keeps the whole group, and only that group.
+        const groups = new Map<string, StepFile[]>()
+        for (const f of candidates) {
+          const parent = replacements.get(f.path)
+          if (!parent) continue
+          if (settled.has(parent)) replacements.delete(f.path)
+          else if (groups.has(parent)) groups.get(parent)!.push(f)
+          else groups.set(parent, [f])
+        }
+        const keep = (parent: string, cause: string): void => {
+          for (const f of groups.get(parent)!) {
+            if (outcome.get(f.path)?.action === verb) continue
+            if (!outcome.has(f.path)) note(f, 'kept', `not touched: it goes together with ${cause}`)
+            held.add(f.path)
+          }
+          eligible = eligible.filter((i) => replacements.get(i.file.path) !== parent)
+        }
+        for (const [parent, files] of groups) {
+          const kept = files.filter((f) => outcome.get(f.path)?.action === 'kept')
+          // A program that has a file open is named by its own message.
+          const cause = kept.find((f) => !busy.has(f.path)) ?? kept[0]
+          if (!cause) continue
+          if (!busy.has(cause.path)) {
+            const why = outcome.get(cause.path)!.note
+            holdBack(parent, cause.path === parent ? `was kept: ${why}` : `was kept because of ${cause.path}: ${why}`)
+          }
+          keep(parent, cause.path)
         }
         const deleting = new Set(eligible.filter((i) => i.to.kind === 'absent').map((i) => i.file.path))
-        for (const item of eligible) {
+        for (const item of [...eligible]) {
           if (item.from.kind !== 'dir') continue
+          const parent = item.file.path
           try {
-            item.folders = this.replacementFolders(ctx, item.file.path, step.files, deleting)
+            item.folders = this.replacementFolders(ctx, parent, step.files, deleting)
           } catch (err) {
-            return refuse(`Nothing was changed. Cannot replace ${item.file.path} because ${errText(err)}.`)
+            const why = errText(err)
+            note(item.file, 'kept', `not touched: ${why}`)
+            holdBack(parent, `was kept: ${why}`)
+            keep(parent, parent)
+            continue
           }
           item.from = { kind: 'absent' }
           item.cur = { kind: 'absent' }
@@ -2616,7 +2700,7 @@ export class Checkpoints {
         }
         if (this.anyActive(root)) return refuse(ACTIVE_REASON)
         const deletes = eligible.filter((i) => (i.to.kind === 'absent' || i.to.kind === 'dir') && i.cur.kind !== 'absent').length
-        const creates = eligible.filter((i) => i.to.kind !== 'absent' && i.cur.kind === 'absent').length
+        const creates = eligible.filter((i) => i.to.kind !== 'absent' && i.to.kind !== 'dir' && i.cur.kind === 'absent').length
         // Right for an agent that began in an empty folder, but the worst that can happen if the record were wrong.
         if (dir === 'rollback' && !deleteAll && deletes > 0 && (files - deletes + creates) * 10 < files) {
           return { ...refuse(`This would delete ${deletes} of the ${files} files in this folder: when the step began, they were not there.`), deletes }
@@ -2670,7 +2754,7 @@ export class Checkpoints {
           if (res === 'applied') {
             applied.push(item)
             note(item.file, verb, '')
-          } else if (parent) {
+          } else if (parent && res.kept !== OPEN_WRITER) {
             throw new Error(res.kept)
           } else {
             note(item.file, 'kept', res.kept)
@@ -2703,7 +2787,8 @@ export class Checkpoints {
       }
 
       // ---- bookkeeping ----
-      const partialNow = failed > 0 || unverified.size > 0 || busy.size > 0
+      const onlyHeld = held.size > 0 && failed === 0 && unverified.size === 0 && busy.size === 0
+      const partialNow = failed > 0 || unverified.size > 0 || busy.size > 0 || held.size > 0
       const doneNow = step.files.filter((f) => outcome.get(f.path)?.action === verb).map((f) => f.path)
       if (dir === 'redo' && partialNow) step.restoredPaths = doneNow.filter((path) => !unverified.has(path))
       else delete step.restoredPaths
@@ -2734,7 +2819,7 @@ export class Checkpoints {
         step.rolledBack = true
         step.partial = true
         step.partialDirection = 'redo'
-        step.rewoundPaths = [...new Set([...failedPaths, ...unverified, ...busy])]
+        step.rewoundPaths = [...new Set([...failedPaths, ...unverified, ...busy, ...held])]
       } else {
         step.rolledBack = false
         delete step.partial
@@ -2754,8 +2839,14 @@ export class Checkpoints {
       if (failed > 0) summary += ` (${failed} could not be written; use Retry)`
       if (unverified.size > 0) summary += ` (${unverified.size} could not be confirmed; use Retry)`
       if (busy.size > 0) summary += ` (${busy.size} open in a program; close it, then use Retry)`
+      const texts = [...heldBack.values()]
+      if (texts.length > 3) texts.splice(3, texts.length, `${texts.length - 3} more like this`)
+      const stays = texts.length > 0 ? `${texts.join('; ')}. Move ${heldBack.size === 1 ? [...heldBack.keys()][0] : 'them'} away` : ''
+      if (stays) summary += ` (${stays}, then use Retry)`
       if (!saved) summary += ' (the history could not be saved; Regatta will recover it on the next start)'
-      return { stepId: step.id, files: results, verified: !partialNow && saved, summary, direction: dir }
+      const result: RollbackResult = { stepId: step.id, files: results, verified: !partialNow && saved, summary, direction: dir }
+      if (onlyHeld && saved) result.heldBack = stays
+      return result
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }

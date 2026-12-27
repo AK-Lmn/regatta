@@ -81,7 +81,7 @@ export interface SpotFix {
   hasAfter: boolean
   /** What Undo rewound, once the user undid it. */
   undo: RollbackResult[] | null
-  /** Why Undo stopped part way (a kept file, a refused roll back, a round with no step), or null. */
+  /** What Undo left as it is, and why it stopped if it did, or null. */
   undoNote: string | null
   createdAt: number
   updatedAt: number
