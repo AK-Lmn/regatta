@@ -1431,11 +1431,12 @@ describe('one folder under two names', () => {
     ['an accent stored another way round', 'cafe\u0301', 'caf\u00e9']
   ]
 
-  it('keeps the history when the storage is reached through a link', async () => {
+  it.each(['through a link', 'with other capitals'])('keeps the history when the storage is opened %s', async (how) => {
     const cwd = workspace({ page: 'one' })
-    const link = join(temp('regatta-link-'), 'store')
-    const base = temp('regatta-base-')
-    symlinkSync(base, link)
+    const parent = temp('regatta-base-')
+    let link = otherName(parent, 'Store', 'store')
+    if (how === 'through a link') symlinkSync(join(parent, 'Store'), (link = join(parent, 'link')))
+    if (!link) return
     const first = await turn(make({}, link).c, 's1', cwd, 'first', () => put(cwd, { page: 'two' }))
     const { c } = make({}, link)
     const second = await turn(c, 's1', cwd, 'second', () => put(cwd, { page: 'three' }))
@@ -1455,6 +1456,7 @@ describe('one folder under two names', () => {
     const { c, base } = make()
     const done = await turn(c, 's1', cwd, 'before', () => put(cwd, { notes: 'two' }))
     await c.stepStart('s1', 'fake', cwd, 'one')
+    await c.prepare('s2', second)
     await c.stepStart('s2', 'fake', second, 'two')
     put(cwd, { page: 'of the second agent' })
     // The second agent is still working in the folder.
@@ -1489,10 +1491,35 @@ describe('one folder under two names', () => {
     await again.stepStart('s2', 'fake', cwd, 'working')
     expect((await again.rollback(old.id)).refused).toContain('An agent is still working in this folder')
     await again.stepEnd('s2')
-    expect((await again.rollback(old.id)).verified).toBe(true)
+    // It waits for its turn in the store the folder has now.
+    let go = (): void => undefined
+    const queues = again as unknown as { queueFor(store: string): { enqueue(task: () => Promise<void>): Promise<void> } }
+    void queues.queueFor(join(realpathSync(base), key(cwd))).enqueue(() => new Promise((done) => (go = done)))
+    const rolledBack = again.rollback(old.id)
+    expect(await Promise.race([rolledBack, new Promise((done) => setTimeout(done, 1000, 'waiting'))])).toBe('waiting')
+    expect(tree(cwd)).toEqual({ page: 'two', notes: 'two' })
+    go()
+    expect((await rolledBack).verified).toBe(true)
     expect(tree(cwd)).toEqual({ page: 'one', notes: 'two' })
     expect((await again.redo(old.id)).verified).toBe(true)
     // An older version finds all of it again, too.
     expect(make({}, base).c.list('s1').map((s) => s.id)).toEqual([fresh.id, old.id])
+  })
+
+  it('never rolls back inside the checkpoint storage, also when the step has its other name', async () => {
+    const parent = realpathSync(temp('regatta-base-'))
+    const second = otherName(parent, 'Store', 'store')
+    if (!second) return
+    const base = join(parent, 'Store')
+    const cwd = workspace({ page: 'one' })
+    const step = await turn(make({}, base).c, 's1', cwd, 'old', () => put(cwd, { page: 'two' }))
+    const steps = join(shadowDirOf(base), 'steps.json')
+    const saved = JSON.parse(readFileSync(steps, 'utf8')) as object[]
+    mkdirSync(join(base, 'inside'))
+    put(join(base, 'inside'), { page: 'two' })
+    const { dev, ino } = statSync(join(base, 'inside'))
+    writeFileSync(steps, JSON.stringify(saved.map((s) => ({ ...s, cwd: join(second, 'inside'), rootId: `${dev}:${ino}` }))))
+    expect((await make({}, base).c.rollback(step.id)).refused).toContain("inside Regatta's checkpoint storage")
+    expect(readFileSync(join(base, 'inside', 'page'), 'utf8')).toBe('two')
   })
 })
