@@ -46,7 +46,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { withoutRepoRouting } from './env'
 import { leftOutFiles } from '../shared/checkpoints'
-import type { CheckpointStep, RollbackFile, RollbackResult, SkippedItem, StepFile } from '../shared/checkpoints'
+import type { CheckpointStep, HeldFiles, RollbackFile, RollbackResult, SkippedItem, StepFile } from '../shared/checkpoints'
 import type { AgentKind } from '../shared/types'
 
 export interface CheckpointsDeps {
@@ -192,7 +192,7 @@ interface StoredStep extends CheckpointStep {
    * comes from the place in a list without numbers. None as long as the list of the store could not be read.
    */
   order?: number
-  /** Its times do not fit those of its neighbours in an old list, so its place there says nothing. */
+  /** Its times do not fit those of its neighbours in an old list, or its number was damaged, so its place says nothing. */
   unsure?: boolean
   /**
    * When it was rolled back, the first time if it took several, and the `order` a step saved right then would have got. A redo
@@ -842,11 +842,10 @@ function isUndone(step: StoredStep, path: string): boolean {
  * that is overwritten is not.
  */
 function isLater(other: StoredStep, step: StoredStep): boolean {
-  if (other.order === undefined || step.order === undefined) return true
-  if (other.shadowDir !== step.shadowDir) return step.unsure === true || isLaterElsewhere(other, step.order, step.startedAt)
-  if (other.order > 0 || step.order > 0) return other.order >= step.order
-  // Both from an old list, which was sorted by the clock.
-  return other.order >= step.order || other.unsure === true || step.unsure === true || other.endedAt >= step.startedAt
+  if (other.order === undefined || step.order === undefined || other.unsure || step.unsure) return true
+  if (other.shadowDir !== step.shadowDir) return isLaterElsewhere(other, step.order, step.startedAt)
+  // A place in an old list, which was sorted by the clock, proves nothing alone: the times have to agree.
+  return other.order >= step.order || (!(other.order > 0 && step.order > 0) && other.endedAt >= step.startedAt)
 }
 
 /** Two stores have no common order that is certain. Only when neither the clock nor the numbers object, `other` came before. */
@@ -858,8 +857,12 @@ function isLaterElsewhere(other: StoredStep, order: number, at: number): boolean
 function isAfterRollback(other: StoredStep, step: StoredStep): boolean {
   if (step.rolledBackAt === undefined || step.rolledBackOrder === undefined) return isLater(other, step)
   if (other.order === undefined) return true
-  return other.shadowDir === step.shadowDir ? other.order >= step.rolledBackOrder : isLaterElsewhere(other, step.rolledBackOrder, step.rolledBackAt)
+  if (other.shadowDir !== step.shadowDir) return isLaterElsewhere(other, step.rolledBackOrder, step.rolledBackAt)
+  return other.order > 0 ? other.order >= step.rolledBackOrder : other.endedAt >= step.rolledBackAt
 }
+
+/** Anything else in the saved list is damage and counts as missing. More steps than this nobody records. */
+const isOrder = (n: unknown): n is number => Number.isInteger(n) && Math.abs(n as number) < 1e9
 
 /** A step without a place yet is the newest. */
 const newestFirst = (a: StoredStep, b: StoredStep): number => (b.order ?? Infinity) - (a.order ?? Infinity) || b.endedAt - a.endedAt
@@ -1516,10 +1519,10 @@ export class Checkpoints {
     }
     if (rewoundPaths) step.rewoundPaths = rewoundPaths
     if (Array.isArray(r['restoredPaths'])) step.restoredPaths = r['restoredPaths'].filter(isSafeRelativePath)
-    if (Number.isSafeInteger(r['order'])) step.order = r['order'] as number
+    if (isOrder(r['order'])) step.order = r['order']
     if (r['unsure'] === true) step.unsure = true
     if (Number.isFinite(r['rolledBackAt'])) step.rolledBackAt = r['rolledBackAt'] as number
-    if (Number.isSafeInteger(r['rolledBackOrder'])) step.rolledBackOrder = r['rolledBackOrder'] as number
+    if (isOrder(r['rolledBackOrder'])) step.rolledBackOrder = r['rolledBackOrder']
     if (Array.isArray(r['laterPaths'])) step.laterPaths = r['laterPaths'].filter(isSafeRelativePath)
     if (existedPaths.length > 0) step.existedPaths = existedPaths
     if (r['shared'] === true) step.shared = true
@@ -1642,7 +1645,11 @@ export class Checkpoints {
     }
     // Versions up to 0.1.7 save the newest first and no numbers. Beside steps that have one, theirs were added since.
     if ([...this.allSteps.values()].some((s) => s.shadowDir === shadowDir && s.order !== undefined)) {
-      for (const step of unnumbered.reverse()) step.order = this.nextOrder()
+      for (const step of unnumbered.reverse()) {
+        step.order = this.nextOrder()
+        // Right after the start nobody can have added it: its number was damaged.
+        if (first) step.unsure = true
+      }
     } else {
       unnumbered.forEach((step, i) => {
         step.order = -i
@@ -2223,7 +2230,8 @@ export class Checkpoints {
     const later = [...this.allSteps.values()].filter((other) => other.id !== step.id && isLater(other, step)).sort(newestFirst)
     let waiting = 0
     let gone = 0
-    const holders = new Set<StoredStep>()
+    // One step for each file.
+    const holders: StoredStep[] = []
     const stuck: StoredStep[] = []
     for (const path of step.laterPaths ?? []) {
       const changed = later.filter((other) => other.files.some((f) => nameIn(names(step.cwd), names(other.cwd), f.path) === path))
@@ -2234,12 +2242,16 @@ export class Checkpoints {
       else if (changed.length === 0) gone++
       else {
         waiting++
-        if (holding[0]) holders.add(holding[0])
+        if (holding[0]) holders.push(holding[0])
       }
     }
-    const first = later.find((other) => holders.has(other))
-    const staying = [...(stuck.length > 0 ? [{ files: stuck.length, label: later.find((other) => stuck.includes(other))!.label }] : []), ...(gone > 0 ? [{ files: gone }] : [])]
-    return { ...(waiting > 0 ? { waiting } : {}), ...(first ? { waitsFor: first.label } : {}), ...(staying.length > 0 ? { staying } : {}) }
+    const heldBy = (steps: StoredStep[]): HeldFiles[] => {
+      const newest = later.find((other) => steps.includes(other))
+      return newest ? [{ files: steps.length, label: newest.label, ...(new Set(steps).size > 1 ? { several: true } : {}) }] : []
+    }
+    const [waitsFor] = heldBy(holders)
+    const staying = [...heldBy(stuck), ...(gone > 0 ? [{ files: gone }] : [])]
+    return { ...(waiting > 0 ? { waiting } : {}), ...(waitsFor ? { waitsFor } : {}), ...(staying.length > 0 ? { staying } : {}) }
   }
 
   /**
@@ -2843,7 +2855,7 @@ export class Checkpoints {
         rewoundBefore: Array.isArray(raw.rewoundBefore) ? raw.rewoundBefore.filter(isSafeRelativePath) : [],
         pre: String(raw.pre ?? ''),
         startedAt: Number(raw.startedAt) || 0,
-        ...(Number.isFinite(raw.since?.at) && Number.isSafeInteger(raw.since?.order) ? { since: raw.since } : {})
+        ...(Number.isFinite(raw.since?.at) && isOrder(raw.since?.order) ? { since: raw.since } : {})
       }
     } catch (err) {
       this.log(`The operation record ${file} is unreadable`, err)

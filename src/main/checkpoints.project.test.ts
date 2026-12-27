@@ -74,12 +74,10 @@ function saveAsOld(cwd: string, base: string, change: (steps: Saved[]) => Saved[
 }
 
 /** Two agents at work in the folder at once. The files change under both, and neither step can be rolled back. */
-async function together(c: Checkpoints, cwd: string, files: Files): Promise<void> {
-  await c.stepStart('pane-A', 'fake', cwd, 'agent A')
-  await c.stepStart('pane-B', 'fake', cwd, 'agent B')
+async function together(c: Checkpoints, cwd: string, files: Files, agents = ['agent A', 'agent B']): Promise<void> {
+  for (const name of agents) await c.stepStart(`pane-${name}`, 'fake', cwd, name)
   put(cwd, files)
-  await c.stepEnd('pane-A')
-  await c.stepEnd('pane-B')
+  for (const name of agents) await c.stepEnd(`pane-${name}`)
 }
 
 /** A turn whose end cannot be recorded, since another git holds the index. */
@@ -204,7 +202,7 @@ describe('steps come off in order', () => {
     expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['3', '1'])
     expect(c.project(cwd)[1]).toMatchObject({ rolledBack: true, waiting: 1 })
     // Once the later step is rolled back, the rest can follow, also after a restart.
-    expect(c.project(cwd)[1]!.waitsFor).toBe('two')
+    expect(c.project(cwd)[1]!.waitsFor).toEqual({ files: 1, label: 'two' })
     await c.rollback(two)
     expect(c.project(cwd)[1]).toMatchObject({ waiting: 1 })
     expect(c.project(cwd)[1]!.waitsFor).toBeUndefined()
@@ -304,7 +302,7 @@ describe('steps come off in order', () => {
     expect(said(await c.preview(one))).toEqual({ page: `${LATER}: two`, style: 'rewound' })
     rmSync(blocked, { recursive: true })
     await c.rollback(one)
-    expect(c.project(cwd).map((s) => [s.label, s.unsaved, s.waitsFor])).toEqual([['two', undefined, undefined], ['one', undefined, 'two']])
+    expect(c.project(cwd).map((s) => [s.label, s.unsaved, s.waitsFor?.label])).toEqual([['two', undefined, undefined], ['one', undefined, 'two']])
     const { c: again } = start(base)
     await again.rollback(two)
     expect((await again.rollback(one)).verified).toBe(true)
@@ -321,7 +319,7 @@ describe('steps come off in order', () => {
     mkdirSync(join(base, key(cwd), `steps.json.${process.pid}.tmp`))
     await next(cwd, 'two', { page: '3' })
     await c.rollback(one)
-    expect(c.project(cwd).map((s) => [s.label, s.unsaved, s.waitsFor])).toEqual([['two', true, undefined], ['one', undefined, 'two']])
+    expect(c.project(cwd).map((s) => [s.label, s.unsaved, s.waitsFor?.label])).toEqual([['two', true, undefined], ['one', undefined, 'two']])
     const { c: again } = start(base)
     const [step] = again.project(cwd)
     expect(step).toMatchObject({ label: 'one', rolledBack: true, staying: [{ files: 1 }] })
@@ -363,10 +361,26 @@ describe('a file that never goes back', () => {
     await c.redo(one)
     const three = await turn(cwd, 'three', { style: '3' })
     await c.rollback(one)
-    expect(state(c, cwd)).toEqual({ waiting: 1, waitsFor: 'three', staying: [{ files: 1, label: 'agent B' }] })
+    expect(state(c, cwd)).toEqual({ waiting: 1, waitsFor: { files: 1, label: 'three' }, staying: [{ files: 1, label: 'agent B' }] })
     await c.rollback(three)
     expect(state(c, cwd)).toEqual({ waiting: 1, waitsFor: undefined, staying: [{ files: 1, label: 'agent B' }] })
   })
+})
+
+it('several later steps that changed different files are not mixed up', async () => {
+  const { cwd, c, turn } = setup({ a: '1', b: '1', c: '1', d: '1', e: '1' })
+  const one = await turn(cwd, 'one', { a: '2', b: '2', c: '2', d: '2', e: '2' })
+  await turn(cwd, 'L', { a: '3' })
+  const m = await turn(cwd, 'M', { b: '3' })
+  await together(c, cwd, { c: '3' })
+  await together(c, cwd, { d: '3' }, ['agent C', 'agent D'])
+  await c.rollback(one)
+  const state = (): CheckpointStep => c.project(cwd).find((s) => s.label === 'one')!
+  const staying = [{ files: 2, label: 'agent D', several: true }]
+  expect(state()).toMatchObject({ waiting: 2, waitsFor: { files: 2, label: 'M', several: true }, staying })
+  await c.rollback(m)
+  expect(state()).toMatchObject({ waiting: 2, staying })
+  expect(state().waitsFor).toEqual({ files: 1, label: 'L' })
 })
 
 describe('the order is that of the recording', () => {
@@ -380,7 +394,7 @@ describe('the order is that of the recording', () => {
     expect(said(await c.preview(one))).toEqual({ page: `${LATER}: three`, style: 'rewound' })
     await c.rollback(one)
     expect([read(cwd, 'page'), read(cwd, 'style')]).toEqual(['2', '1'])
-    expect(c.project(cwd).find((s) => s.label === 'one')!.waitsFor).toBe('three')
+    expect(c.project(cwd).find((s) => s.label === 'one')!.waitsFor?.label).toBe('three')
   })
 
   it('also when the clock is set back after a roll back', async () => {
@@ -439,6 +453,45 @@ describe('the order is that of the recording', () => {
     setClock(() => now() - 60_000)
     await next(cwd, 'three', { page: '2' })
     expect(said(await start(base).c.preview(one))).toEqual({ page: `${LATER}: three` })
+  })
+
+  it('and a step of an old list is not later than those recorded since, also after a restart', async () => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    saveAsOld(cwd, base)
+    const { turn: next } = start(base)
+    await next(cwd, 'two', { page: '3' })
+    const three = await next(cwd, 'three', { page: '2' })
+    const { c } = start(base)
+    expect(said(await c.preview(three))).toEqual({ page: 'rewound' })
+    expect(said(await c.preview(one))).toEqual({ page: `${LATER}: three` })
+  })
+
+  it.each([-Number.MAX_SAFE_INTEGER, -5, 1.5, 1e15, '1'])('and a number that was damaged (%s) makes no step an earlier one', async (order) => {
+    const { cwd, base, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    await turn(cwd, 'two', { page: '3' })
+    await turn(cwd, 'three', { page: '2' })
+    const file = join(base, key(cwd), 'steps.json')
+    const saved = readFileSync(file, 'utf8')
+    for (const label of ['three', 'one']) {
+      writeFileSync(file, JSON.stringify((JSON.parse(saved) as Saved[]).map((s) => (s.label === label ? { ...s, order } : s))))
+      expect(said(await start(base).c.preview(one)), label).toEqual({ page: `${LATER}: three` })
+    }
+  })
+
+  it.each([-5, 1e15])('and neither does it after a roll back (%s)', async (order) => {
+    const { cwd, base, c, turn } = setup({ page: '1' })
+    const one = await turn(cwd, 'one', { page: '2' })
+    await c.rollback(one)
+    await turn(cwd, 'two', { page: '3' })
+    await turn(cwd, 'three', { page: '1' })
+    const file = join(base, key(cwd), 'steps.json')
+    const saved = readFileSync(file, 'utf8')
+    for (const change of [{ label: 'three', order }, { label: 'one', rolledBackOrder: order }]) {
+      writeFileSync(file, JSON.stringify((JSON.parse(saved) as Saved[]).map((s) => (s.label === change.label ? { ...s, ...change } : s))))
+      expect(said(await start(base).c.redo(one)), change.label).toEqual({ page: `${LATER}: three` })
+    }
   })
 
   it('and decides which step the limit drops', async () => {

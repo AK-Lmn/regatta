@@ -189,8 +189,10 @@ it is refused. A file that was edited in between stays, and the result says so.
 `order`, `rolledBackAt`, `rolledBackOrder`, `unsure` and `laterPaths` are new in `steps.json`. Versions up to 0.1.7 do not know
 them, and drop them when they save the list. Such a list was sorted by the time the steps ended, so their place in it gives
 the order (`order` of 0 and less). A step whose times overlap those of its neighbours there is `unsure`: it counts as later
-than any other step of such a list. When the time of a roll back is missing, a redo counts every step as later that is not
-surely older than the step itself: of the same store, before it in the list, and over before it began.
+than any other step. `order` of 0 and less alone never makes a step an earlier one, the times have to agree: it could be
+damage. A number that is not whole or far too large counts as missing. When the time of a roll back is missing, a redo counts
+every step as later that is not surely older than the step itself: of the same store, before it in the list, and over before
+it began.
 
 Before writing, take `pre = snapshot("before roll back")` so nothing is ever lost. After writing,
 read every rewound file back and compare bytes; any mismatch is reported. The result lists each file

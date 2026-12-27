@@ -17,6 +17,13 @@ export interface SkippedItem {
   changed?: boolean
 }
 
+export interface HeldFiles {
+  files: number
+  /** The prompt of the step that holds them, the newest one if there are several. */
+  label?: string
+  several?: boolean
+}
+
 export interface CheckpointStep {
   id: string
   sessionId: string
@@ -45,10 +52,10 @@ export interface CheckpointStep {
   partialDirection?: 'rollback' | 'redo'
   /** Rolled back except for this many files, which later steps had changed too. They can follow once those are rolled back. */
   waiting?: number
-  /** The prompt of the newest step that still holds those files. Not set when none does any more. */
-  waitsFor?: string
-  /** Files that stay for good: because of this later step, which cannot be rolled back, or of one that is not kept any more. */
-  staying?: { files: number; label?: string }[]
+  /** Those of them that later steps still hold. Not set when none does any more. */
+  waitsFor?: HeldFiles
+  /** Files that stay for good: because of later steps that cannot be rolled back or, without a label, are not kept any more. */
+  staying?: HeldFiles[]
   /** In the list of a project: where the step worked, when that is a folder inside or around it. */
   folder?: string
   /** Files and folders left out of the snapshots on purpose (too big, or a build folder). */

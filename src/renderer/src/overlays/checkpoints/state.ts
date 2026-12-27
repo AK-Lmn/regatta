@@ -1,7 +1,7 @@
 // What the Checkpoints panel offers for a step, decided from the state the engine reports.
 
 import { leftOutFiles, leftOutSentence } from '@shared/checkpoints'
-import type { CheckpointStep, RollbackFile, RollbackResult } from '@shared/checkpoints'
+import type { CheckpointStep, HeldFiles, RollbackFile, RollbackResult } from '@shared/checkpoints'
 
 export interface StepView {
   /** Why the engine would refuse to roll this step back or redo it, with a short heading. */
@@ -30,14 +30,17 @@ export function leftOutNote(step: CheckpointStep): { text: string; quiet: boolea
 
 const some = (files: number): string => (files === 1 ? 'one of the files' : `${files} of the files`)
 
-function waitingText(files: number, label: string | undefined): string {
-  if (label === undefined) return 'Retry to roll back the rest too.'
-  return `"${label}" changed ${some(files)} later. Roll that step back first, then Retry.`
+function waitingText(held: HeldFiles | undefined): string {
+  if (!held) return 'Retry to roll back the rest too.'
+  const { files, label, several } = held
+  const who = several ? `${files} of the files were changed by later steps, the newest "${label}".` : `"${label}" changed ${some(files)} later.`
+  return `${who} Roll that step back first, then Retry.`
 }
 
-function stayingText({ files, label }: { files: number; label?: string }): string {
+function stayingText({ files, label, several }: HeldFiles): string {
   const stay = files === 1 ? 'it stays as it is' : 'they stay as they are'
   if (label === undefined) return `A later step that is not kept any more changed ${some(files)}, so ${stay}.`
+  if (several) return `${files} of the files were changed by later steps that cannot be rolled back, the newest "${label}", so ${stay}.`
   return `"${label}" changed ${some(files)} later and cannot be rolled back, so ${stay}.`
 }
 
@@ -72,7 +75,7 @@ export function viewStep(step: CheckpointStep): StepView {
       canRetry: waiting > 0,
       retryDirection: waiting > 0 ? 'rollback' : null,
       canRedo: true,
-      partialNote: ['Partly rolled back.', ...(waiting > 0 ? [waitingText(waiting, step.waitsFor)] : []), ...(step.staying ?? []).map(stayingText)].join(' ')
+      partialNote: ['Partly rolled back.', ...(waiting > 0 ? [waitingText(step.waitsFor)] : []), ...(step.staying ?? []).map(stayingText)].join(' ')
     }
   }
   const partial = step.rolledBack && step.partial === true

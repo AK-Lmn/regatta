@@ -56,10 +56,15 @@ describe('viewStep', () => {
   })
 
   it('offers the rest of a step again that a later step had changed too', () => {
-    const v = viewStep(step({ rolledBack: true, waiting: 1, waitsFor: 'add a footer' }))
+    const v = viewStep(step({ rolledBack: true, waiting: 1, waitsFor: { files: 1, label: 'add a footer' } }))
     expect(v).toMatchObject({ canRetry: true, retryDirection: 'rollback', canRedo: true, canRollback: false })
     expect(v.partialNote).toBe('Partly rolled back. "add a footer" changed one of the files later. Roll that step back first, then Retry.')
-    expect(viewStep(step({ rolledBack: true, waiting: 3, waitsFor: 'x' })).partialNote).toContain('3 of the files')
+    expect(viewStep(step({ rolledBack: true, waiting: 3, waitsFor: { files: 3, label: 'x' } })).partialNote).toContain('3 of the files')
+    // Of two files one is free already, and with several steps none of them changed them all.
+    expect(viewStep(step({ rolledBack: true, waiting: 2, waitsFor: { files: 1, label: 'x' } })).partialNote).toContain('"x" changed one of the files later.')
+    expect(viewStep(step({ rolledBack: true, waiting: 2, waitsFor: { files: 2, label: 'M', several: true } })).partialNote).toBe(
+      'Partly rolled back. 2 of the files were changed by later steps, the newest "M". Roll that step back first, then Retry.'
+    )
     // Rolled back by now: nothing to send the user to.
     expect(viewStep(step({ rolledBack: true, waiting: 1 }))).toMatchObject({ canRetry: true, partialNote: 'Partly rolled back. Retry to roll back the rest too.' })
     // An unfinished redo or roll back goes first.
@@ -73,7 +78,10 @@ describe('viewStep', () => {
     expect(viewStep(step({ rolledBack: true, staying: [{ files: 2 }] })).partialNote).toBe(
       'Partly rolled back. A later step that is not kept any more changed 2 of the files, so they stay as they are.'
     )
-    const both = viewStep(step({ rolledBack: true, waiting: 1, waitsFor: 'x', staying: [{ files: 1, label: 'agent B' }] }))
+    expect(viewStep(step({ rolledBack: true, staying: [{ files: 2, label: 'agent D', several: true }] })).partialNote).toBe(
+      'Partly rolled back. 2 of the files were changed by later steps that cannot be rolled back, the newest "agent D", so they stay as they are.'
+    )
+    const both = viewStep(step({ rolledBack: true, waiting: 1, waitsFor: { files: 1, label: 'x' }, staying: [{ files: 1, label: 'agent B' }] }))
     expect(both.canRetry).toBe(true)
     expect(both.partialNote).toMatch(/^Partly rolled back\. "x" changed .* then Retry\. "agent B" changed .* so it stays as it is\.$/)
   })
