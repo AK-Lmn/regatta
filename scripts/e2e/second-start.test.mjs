@@ -16,10 +16,12 @@ function filesIn(...dirs) {
       if (entry.isFile() && !CHROMIUM.test(path.slice(dir.length))) out[path] = `${statSync(path).mtimeMs} ${readFileSync(path, 'base64')}`
     }
   }
-  return JSON.stringify(out)
+  return out
 }
+/** The files that are new, gone or different. */
+const changed = (before, after) => [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((path) => before[path] !== after[path])
 const CHROMIUM =
-  /^\/(Local State|Preferences|DIPS|SharedStorage|Trust Tokens|Network Persistent State|TransportSecurity|Cookies|[^/]*Cache[^/]*|Local Storage|Session Storage|Shared Dictionary|Network|blob_storage|Partitions|Library|\.config|\.cache|\.pki|\.local)/
+  /^\/(Local State|Preferences|DIPS|declarative_performance_observer|SharedStorage|Trust Tokens|Network Persistent State|TransportSecurity|Cookies|[^/]*Cache[^/]*|Local Storage|Session Storage|Shared Dictionary|Network|blob_storage|Partitions|Library|\.config|\.cache|\.pki|\.local)/
 
 export default async function secondStart() {
   const t = await launch('second-start')
@@ -65,7 +67,8 @@ export default async function secondStart() {
       t.check('it ends by itself, without an error', second.code === 0, `${second.code} after ${second.ms} ms`)
       t.check('and says why', /open already with the same app data/.test(second.out), second.out.trim().slice(0, 80))
       t.check('the window that is open comes to the front', (await calls()).join() === 'show,focus,app to the front')
-      t.check('it wrote nothing', filesIn(t.profile, t.home) === before && before.includes('regatta-settings.json'))
+      const files = changed(before, filesIn(t.profile, t.home))
+      t.check('it wrote nothing', files.length === 0 && Object.keys(before).some((path) => path.endsWith('regatta-settings.json')), files.join(' '))
       t.check('it started no agent', t.standinCalls().length === agents, `${t.standinCalls().length - agents} more calls`)
       t.check('there is still one window', (await t.app.windows()).length === 1)
     })
