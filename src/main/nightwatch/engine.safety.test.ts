@@ -934,8 +934,9 @@ describe('branches the night made', () => {
     await harness.engine.discard(run.id)
     expect(existsSync(run.worktree!)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
-    // The branch is gone, and with it its reflog; a copy of the tested commit was parked first, and the run and the night say where.
+    // The branch stays: the run was discarded, not merged, so its tested commit (the user's commit
+    // inside it included) is on no other branch or tag. A copy was parked first either way.
+    expect(branches(harness.repo)).toEqual([run.branch])
     const parked = branchKeepRef(harness, run)
     expect(sh(['rev-parse', `${parked}^1`], harness.repo).trim()).toBe(run.tip)
     const sentence = `Kept a copy of the run's work at ${parked} (restore the work with git branch night-${run.id}-restored ${parked}^1; git log ${parked} shows everything kept).`
@@ -987,7 +988,8 @@ describe('branches the night made', () => {
     await harness.engine.discard(run.id)
     expect(existsSync(run.worktree!)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // The branch stays: the run was discarded, not merged, so its tested commit is on no other ref.
+    expect(branches(harness.repo)).toEqual([run.branch])
     expect(sh(['rev-parse', `${branchKeepRef(harness, run)}^1`], harness.repo).trim()).toBe(run.tip)
     expect(runOf(harness).note).not.toContain('could not be made')
     await expect(harness.engine.discard(run.id)).rejects.toThrow('That run has already been merged or discarded.')
@@ -1003,7 +1005,8 @@ describe('branches the night made', () => {
     const next = new NightWatch(harness.deps)
     await next.discard(run.id)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // The branch stays: the run was discarded, not merged, so its tested commit is on no other ref.
+    expect(branches(harness.repo)).toEqual([run.branch])
     expect(next.state().nights[0]?.notes).toEqual([expect.stringContaining("Moved its worktree to Regatta's trash"), copyNote(run)])
   }, 90000)
 

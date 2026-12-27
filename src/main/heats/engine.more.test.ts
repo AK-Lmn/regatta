@@ -263,7 +263,13 @@ describe('owning only what it made', () => {
     expect(sh(['rev-parse', 'regatta/heat-clash0001-claude'], harness.repo).trim()).toBe(theirBranch)
     expect(readFileSync(join(harness.worktrees, 'heat-clash0002-codex', 'mine.txt'), 'utf8')).toBe('mine\n')
     expect(existsSync(join(harness.worktrees, 'heat-clash0003-base'))).toBe(true)
-    expect(branches(harness.repo)).toEqual(['regatta/heat-clash0001-claude'])
+    // Someone else's branch is untouched; both lanes of the discarded heat committed work no other
+    // ref holds, so Empty trash kept their branches.
+    expect(branches(harness.repo)).toEqual([
+      'regatta/heat-clash0001-claude',
+      'regatta/heat-fresh0004-claude',
+      'regatta/heat-fresh0004-codex'
+    ])
   }, 60000)
 
   it('gives up with a clear message when no free id can be found', async () => {
@@ -369,7 +375,9 @@ describe('cleanup that can run twice', () => {
     await harness.engine.discard(id)
     await emptyTrash(harness.worktrees)
     expect(sh(['rev-parse', other.branch!], harness.repo).trim()).toBe(extra)
-    expect(branches(harness.repo)).toEqual([other.branch])
+    // The moved-on branch stays as before; the winner's branch stays too now: the heat was
+    // discarded, not merged, so its recorded commit is on no other branch or tag.
+    expect(branches(harness.repo).sort()).toEqual([lane.branch!, other.branch!].sort())
     expect(existsSync(lane.worktree!)).toBe(false)
   }, 60000)
 })

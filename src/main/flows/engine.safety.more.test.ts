@@ -55,7 +55,7 @@ describe('what a run keeps instead of removing', () => {
     expect(existsSync(run.worktree!)).toBe(true)
     expect(regattaBranches(h.repo)).toEqual([run.branch])
     expect(runOf(h, run.id).worktree).toBe(run.worktree)
-    expect(notesOf(h, run.id).join(' ')).toContain('is in use by')
+    expect(notesOf(h, run.id)).toContain('is in use by')
     expect(await listTrash(h.worktrees)).toHaveLength(0)
 
     // Once the program is gone, the next discard moves the worktree into the trash.
