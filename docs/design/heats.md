@@ -42,7 +42,7 @@ They are therefore made ahead (`modules-supply.ts`), one after the other: the la
 one for a lane's checks while its agent works. The first agent starts when its own copy is there and does not wait for the
 other lanes. All copies hold the dependencies as they were when they were made, not when the lane starts.
 
-- **Clones of files, not of folders.** One copy is made by up to four `cp -c` (half the cores), each with 20 packages, at a
+- **Clones of files, not of folders.** One copy is made by two to four `cp -c` (half the cores), each with 20 packages, at a
   low priority (`nice`). `clonefile` on a whole folder is one fast call, but Apple advises against it, and a link or a file
   that changes meanwhile cannot be handled. There are no hard links: a lane that edits a file must not edit the user's.
 - **Where:** `<worktrees folder>/.regatta-tmp/copy-<pid>-<random>`, then renamed into the worktree. What is checked before and

@@ -13,8 +13,8 @@ import { withoutRepoRouting } from '../env'
 /** Git commands here are small local ones; a minute is a hang, not a slow disk. */
 export const GIT_TIMEOUT_MS = 60_000
 const MAX_BUFFER = 8 * 1024 * 1024
-/** How many processes copy or check out files side by side: half the cores, so the computer stays usable, and at most 4. */
-const JOBS = Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)))
+/** How many processes copy or check out files side by side: half the cores, so the computer stays usable, but 2 to 4. */
+const JOBS = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)))
 
 /** The identity lane commits are made with, so a heat never needs the user's git config. */
 export const HEAT_AUTHOR = 'Regatta <regatta@localhost>'
