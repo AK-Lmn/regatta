@@ -2,6 +2,7 @@
 
 import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, shell, systemPreferences } from 'electron'
 import { spawn } from 'node:child_process'
+import { readlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { INVOKE_CHANNELS, type EventChannels, type InvokeChannels, type SendChannels } from '../shared/ipc'
 import type { DetectedAgent, SessionStatus } from '../shared/types'
@@ -85,13 +86,28 @@ const renderJobFile = renderJobFromArgv(process.argv)
 if (!renderJobFile) registerVideoScheme()
 /** What a second start tells the copy that is open already. */
 interface SecondStart {
-  /** The project it was to open, if any. */
+  /** The full path of the project it was to open, if any. */
   project?: string
 }
+function askForLock(): boolean {
+  const project = process.env['REGATTA_CWD']
+  return app.requestSingleInstanceLock({ project: project ? resolve(project) : undefined } satisfies SecondStart)
+}
+/** Whether the lock names another program that runs. It is a link to "<computer>-<process id>", and a crash leaves it behind. */
+function otherCopyRuns(): boolean {
+  try {
+    const pid = Number(readlinkSync(join(app.getPath('userData'), 'SingletonLock')).split('-').pop())
+    return pid > 0 && pid !== process.pid && process.kill(pid, 0)
+  } catch {
+    return false
+  }
+}
 // One app data folder belongs to one copy, or both would overwrite each other's settings and run the same schedules. A
-// second start hands over to the first and ends before it reads or writes anything. Copies with other app data can run
+// second start hands over to the first and ends before it reads or writes the app data. Copies with other app data can run
 // beside it, and a render process has its own.
-const isFirst = Boolean(renderJobFile) || app.requestSingleInstanceLock({ project: process.env['REGATTA_CWD'] } satisfies SecondStart)
+// Electron also says no when the lock cannot be made, for example on a full disk. Then there is nobody to hand over to, so
+// Regatta opens without it. It asks a second time first, because the other copy can have ended just after the first answer.
+const isFirst = Boolean(renderJobFile) || askForLock() || (!otherCopyRuns() && (askForLock() || !otherCopyRuns()))
 
 let win: BrowserWindow | null = null
 let shellEnv: Record<string, string> = cleanEnv(process.env)
@@ -186,6 +202,7 @@ else if (!isFirst) {
   console.log('Regatta is open already with the same app data, so its window comes to the front. To run both, set REGATTA_USER_DATA to another folder.')
   app.exit(0)
 } else app.whenReady().then(async () => {
+  if (!app.hasSingleInstanceLock()) console.error('The app data folder cannot be locked, so nothing keeps a second Regatta from opening beside this one.')
   const settings = new SettingsStore(app.getPath('userData'))
   const defaultRoot = process.env['REGATTA_CWD'] || app.getPath('home')
   if (process.env['REGATTA_CWD']) settings.setWorkspace(process.env['REGATTA_CWD'])
@@ -207,7 +224,8 @@ else if (!isFirst) {
       send('workspace:changed', settings.workspace(defaultRoot))
     }
     if (shutdown === 'none') return showWindow()
-    // This copy is about to end, so it opens once more after that.
+    // This copy is about to end, so it opens once more after that. The next one gets the variables of this one.
+    if (project) process.env['REGATTA_CWD'] = project
     if (!again) app.relaunch()
     again = true
   })
