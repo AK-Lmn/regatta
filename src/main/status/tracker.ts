@@ -12,7 +12,15 @@
 
 import type { AgentKind, SessionState, SessionStatus, SignalSource } from '../../shared/types'
 import { hasVisibleText } from './ansi'
-import { looksLikeAgentPrompt, looksLikeShellPrompt, matchWaiting, matchWorking } from './patterns'
+import {
+  KEY_HINT_FOOTER,
+  looksLikeAgentPrompt,
+  looksLikeShellPrompt,
+  matchBusy,
+  matchWaiting,
+  matchWorking,
+  type Pattern
+} from './patterns'
 
 export interface TrackerOptions {
   now?: () => number
@@ -122,20 +130,36 @@ export class StatusTracker {
     const lastLine = filled[filled.length - 1]?.text ?? ''
     this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
 
+    // An answered question that left the screen no longer suppresses a new one with the same words.
+    if (this.answeredQuestion !== null && !recent.some((r) => r.text.trim().startsWith(this.answeredQuestion!))) {
+      this.answeredQuestion = null
+    }
+
     // The lowest question on screen is live if the cursor sits on it, or if nobody answered it
     // and the agent has not started working again below it.
+    let hint: { text: string; row: number; pattern: Pattern; below: string } | null = null
+    let sawQuestion = false
     for (let k = recent.length - 1; k >= 0; k--) {
       const line = recent[k]!
-      const pattern = matchWaiting(line.text)
+      const pattern = matchWaiting(line.text, bottom)
       if (!pattern) continue
-      const onCursor = line.row === cursorRow
-      const resumed = matchWorking(recent.slice(k + 1).map((r) => r.text).join('\n')) !== null
-      const answered = this.answeredQuestion !== null && line.text.trim().startsWith(this.answeredQuestion)
-      if (onCursor || (!resumed && !answered)) {
+      const below = recent.slice(k + 1).map((r) => r.text).join('\n')
+      // A key hint footer such as "press enter to confirm or esc to cancel" belongs to the
+      // dialog above it. Look for the question itself first and fall back to the hint.
+      if (pattern.hint && KEY_HINT_FOOTER.test(line.text)) {
+        hint ??= { text: line.text, row: line.row, pattern, below }
+        continue
+      }
+      sawQuestion = true
+      if (this.questionIsLive(line.text, line.row, pattern, below, cursorRow)) {
         this.liveQuestion = line.text.trim()
         return this.set('waiting', pattern.label, 'output')
       }
       break
+    }
+    if (!sawQuestion && hint && this.questionIsLive(hint.text, hint.row, hint.pattern, hint.below, cursorRow)) {
+      this.liveQuestion = hint.text.trim()
+      return this.set('waiting', hint.pattern.label, 'output')
     }
 
     if (this.status.state === 'waiting' && this.status.source === 'output') {
@@ -195,9 +219,20 @@ export class StatusTracker {
       case 'SubagentStop':
       case 'PreCompact':
         return this.set('working', 'working', 'hook')
-      case 'Notification':
+      case 'Notification': {
+        const kind = String(p['notification_type'] ?? '')
+        // The type says what the notification is about. Only some types ask the user something.
+        if (kind) {
+          if (/^(?:permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input)$/.test(kind)) {
+            return this.set('waiting', message || 'needs you', 'hook')
+          }
+          if (kind === 'idle_prompt') return this.set('idle', 'ready for a prompt', 'hook')
+          // auth_success and the other informational types ask for nothing.
+          return null
+        }
         if (/waiting for your input/i.test(message)) return this.set('idle', 'ready for a prompt', 'hook')
         return this.set('waiting', message || 'needs you', 'hook')
+      }
       case 'Stop':
         return this.set('idle', 'turn finished', 'hook')
       case 'SessionEnd':
@@ -244,6 +279,18 @@ export class StatusTracker {
   /** Agents with hooks are trusted over screen guesses once they have spoken. */
   private hookAuthority(t: number): boolean {
     return this.signals !== 'output' && this.lastHookAt > 0 && t - this.lastHookAt < this.hookAuthorityMs && this.signals === 'hooks'
+  }
+
+  /**
+   * A question on screen is live when the cursor sits on it, or when nobody answered it and the
+   * agent has not started working again below it. A key hint footer below a question is part of
+   * the dialog, so only real work below counts as starting again.
+   */
+  private questionIsLive(text: string, row: number, pattern: Pattern, below: string, cursorRow: number): boolean {
+    const onCursor = row === cursorRow
+    const resumed = (pattern.with ? matchBusy(below) : matchWorking(below)) !== null
+    const answered = this.answeredQuestion !== null && text.trim().startsWith(this.answeredQuestion)
+    return onCursor || (!resumed && !answered)
   }
 
   private isFinal(): boolean {
