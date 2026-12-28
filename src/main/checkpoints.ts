@@ -37,12 +37,13 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
   type Stats
 } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { availableParallelism, constants as osConstants, homedir, setPriority } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { withoutRepoRouting } from './env'
 import { leftOutFiles } from '../shared/checkpoints'
@@ -101,6 +102,18 @@ const PACK_CFG = ['-c', 'core.bigFileThreshold=0', '-c', 'pack.compression=1']
  * and the ref of the snapshot, written after them, flush it once for all, as git's own batch mode does on macOS.
  */
 const PACK_TREE_CFG = process.platform === 'darwin' ? ['-c', 'core.fsyncMethod=writeout-only'] : []
+/**
+ * From this many files or bytes on, their content is stored before the `git add` (see `storeAhead`). Below that one git is
+ * done in a fraction of a second, and the extra calls would save little.
+ */
+const AHEAD_FROM_FILES = 1000
+const AHEAD_FROM_BYTES = 32 * 1024 * 1024
+/** What one git stores at once. It compares every file with all it has stored before, so a big share takes ever longer. */
+const PART = { files: 2000, bytes: 16 * 1024 * 1024 }
+/** How many gits store content at the same time, for all folders together: half the cores, so the computer stays usable, but 2 to 4. */
+const STORE_JOBS = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)))
+/** How long a loop over many files goes on before the panes get their turn. */
+const TURN_MS = 10
 /** What git flushes to the disk. pack-metadata is the index of a pack: without it the objects in the pack cannot be found. */
 const FSYNC = 'objects,pack-metadata,reference,index'
 /** A lock or an unfinished pack that no program has open counts as left behind from this age on. */
@@ -220,6 +233,25 @@ class ShadowQueue {
   }
 }
 
+/** Lets only some tasks run at the same time. When a place is free, those that somebody waits for go first. */
+class Slots {
+  private readonly waiting: { background: () => boolean; go: () => void }[] = []
+
+  constructor(private free: number) {}
+
+  async run<T>(background: () => boolean, task: () => Promise<T>): Promise<T> {
+    if (this.free > 0) this.free--
+    else await new Promise<void>((go) => this.waiting.push({ background, go }))
+    try {
+      return await task()
+    } finally {
+      const next = this.waiting.splice(Math.max(0, this.waiting.findIndex((w) => !w.background())), 1)[0]
+      if (next) next.go()
+      else this.free++
+    }
+  }
+}
+
 interface RunOptions {
   cwd: string
   env: NodeJS.ProcessEnv
@@ -227,6 +259,10 @@ interface RunOptions {
   input?: Buffer | string
   /** Send stdout straight into this open file descriptor (used to stream big blobs to disk). */
   outFd?: number
+  /** Take stdin straight from this open file descriptor. */
+  inFd?: number
+  /** Nobody waits for it: anything else that needs the processor goes first. */
+  background?: boolean
   /** Stops the command. */
   signal?: AbortSignal
   /**
@@ -242,6 +278,8 @@ class GitTimeoutError extends Error {
 
 /** The pane was closed or the app is quitting. */
 class GitStoppedError extends Error {}
+/** Git was ended by a signal that this file did not send, so it could not tidy up. */
+class GitKilledError extends Error {}
 
 /** Runs git and resolves with stdout. Rejects on a non-zero exit, a spawn error or a timeout. */
 function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> {
@@ -251,11 +289,18 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
       child = spawn('git', args, {
         cwd: opts.cwd,
         env: opts.env,
-        stdio: [opts.input !== undefined ? 'pipe' : 'ignore', opts.outFd ?? 'pipe', 'pipe']
+        stdio: [opts.inFd ?? (opts.input !== undefined ? 'pipe' : 'ignore'), opts.outFd ?? 'pipe', 'pipe']
       })
     } catch (err) {
       fail(err)
       return
+    }
+    if (opts.background && child.pid !== undefined) {
+      try {
+        setPriority(child.pid, osConstants.priority.PRIORITY_BELOW_NORMAL)
+      } catch {
+        // over already, or not allowed: then it runs like any other
+      }
     }
     const out: Buffer[] = []
     const errChunks: Buffer[] = []
@@ -311,13 +356,13 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
         errLine = errLine.subarray(end + 1)
       }
     })
-    child.on('close', (code) => {
+    child.on('close', (code, killedBy) => {
       if (code === 0) {
         finish(null, Buffer.concat(out))
         return
       }
       const msg = Buffer.concat(errChunks).toString('utf8').trim()
-      finish(new Error(msg || `git ${sub} failed (exit ${code})`))
+      finish(killedBy ? new GitKilledError(`git ${sub} was ended by ${killedBy}`) : new Error(msg || `git ${sub} failed (exit ${code})`))
     })
     if (opts.input !== undefined && child.stdin) {
       child.stdin.on('error', () => {})
@@ -492,6 +537,98 @@ function userIgnores(env: NodeJS.ProcessEnv): string {
     return readFileSync(join(config, 'git', 'ignore'), 'utf8')
   } catch {
     return ''
+  }
+}
+
+/** Splits a list into parts that hold at most so many files and bytes (or one file that is bigger than that). */
+function partsOf(items: Iterable<readonly [name: string, bytes: number]>, most: { files: number; bytes: number }): string[][] {
+  const parts: string[][] = []
+  let bytes = 0
+  for (const [name, size] of items) {
+    const last = parts.at(-1)
+    if (last && last.length < most.files && bytes + size <= most.bytes) {
+      last.push(name)
+      bytes += size
+    } else {
+      parts.push([name])
+      bytes = size
+    }
+  }
+  return parts
+}
+
+/** One file in an index: `data` is all git wrote about it. */
+interface IndexEntry {
+  name: Buffer
+  id: string
+  data: Buffer
+}
+
+/** The entries of an index that git wrote (version 2), in its order. Throws when it is anything else. */
+function entriesOf(file: string): IndexEntry[] {
+  if (!existsSync(file)) return []
+  const all = readFileSync(file)
+  const end = all.length - 20
+  const known =
+    end >= 12 &&
+    all.toString('latin1', 0, 4) === 'DIRC' &&
+    all.readUInt32BE(4) === 2 &&
+    createHash('sha1').update(all.subarray(0, end)).digest().equals(all.subarray(end))
+  if (!known) throw new Error('git wrote an index of an unknown kind')
+  const entries: IndexEntry[] = []
+  for (let i = all.readUInt32BE(8), at = 12; i > 0; i--) {
+    // 62 bytes with the id from 40 on, the name, and zeros up to a multiple of 8 bytes, at least one.
+    const nameEnd = all.indexOf(0, at + 62)
+    const next = at + ((nameEnd - at + 8) & ~7)
+    const flags = nameEnd < 0 || next > end ? -1 : all.readUInt16BE(at + 60)
+    if (flags !== Math.min(nameEnd - at - 62, 0xfff)) throw new Error('git wrote an index entry of an unknown kind')
+    entries.push({ name: all.subarray(at + 62, nameEnd), id: all.toString('hex', at + 40, at + 60), data: all.subarray(at, next) })
+    at = next
+  }
+  return entries
+}
+
+/** Whether the file or its rights changed at this time or later, in whole seconds. No program can put that time back. */
+function touched(entry: IndexEntry, since: Date): boolean {
+  return entry.data.readUInt32BE(0) >= Math.floor(since.getTime() / 1000)
+}
+
+/** The ids of the objects that this object folder of git keeps as single files. */
+function looseObjects(objects: string): Set<string> {
+  const ids = new Set<string>()
+  for (let i = 0; i < 256; i++) {
+    const start = i.toString(16).padStart(2, '0')
+    try {
+      for (const name of readdirSync(join(objects, start))) ids.add(start + name)
+    } catch {
+      // no object begins like this
+    }
+  }
+  return ids
+}
+
+/** Whether a repository leaves some of its objects on the server and fetches them when they are needed. */
+function isPartialClone(objects: string): boolean {
+  try {
+    return readdirSync(join(objects, 'pack')).some((name) => name.endsWith('.promisor'))
+  } catch {
+    return false
+  }
+}
+
+/** Whether an index of git can have entries for whole folders. It says so with an empty part at its end. */
+function isSparseIndex(index: string): boolean {
+  const data = readFileSync(index)
+  // After it come only a part that says where the entries end, at most 40 bytes, and the checksum of at most 32.
+  return data.subarray(-80).includes('sdir\0\0\0\0')
+}
+
+async function withFile(file: string, flags: 'r' | 'w', task: (fd: number) => Promise<unknown>): Promise<void> {
+  const fd = openSync(file, flags)
+  try {
+    await task(fd)
+  } finally {
+    closeSync(fd)
   }
 }
 
@@ -888,6 +1025,17 @@ function writeRecord(opId: string | undefined, path: string, refused = false): s
   return JSON.stringify(refused ? [opId, path, 'refused'] : [opId, path])
 }
 
+/** A git that stops with the rest of the work ahead. */
+type StoreGit = (args: string[], extra?: { cfg?: string[]; env?: NodeJS.ProcessEnv } & Pick<RunOptions, 'input' | 'inFd' | 'outFd'>) => Promise<Buffer>
+
+/** What the repository of a project has in packs. `env` lets a git of the store read it. */
+interface Packed {
+  /** The id of the content by the path of the file. */
+  files: Map<string, string>
+  folders: string[]
+  env: NodeJS.ProcessEnv
+}
+
 export class Checkpoints {
   private readonly queues = new Map<string, ShadowQueue>()
   /** Steps whose start was requested and whose end has not finished: pending or open. */
@@ -905,8 +1053,14 @@ export class Checkpoints {
   /** The folder of every open agent pane, by session. */
   private readonly panes = new Map<string, string>()
   private readonly quitting = new AbortController()
+  /** The gits that store content ahead of a `git add`, for all folders together. */
+  private readonly storing = new Slots(STORE_JOBS)
+  /** Whether `git update-index` writes many files into one pack. Before git 2.37 each became a pack of its own. */
+  private packsTogether: Promise<boolean> | null = null
   /** Stores whose snapshot took too long, and when (on the clock that never jumps) to try again. Infinity while a try runs. */
   private readonly tooBig = new Map<string, number>()
+  /** Stores of folders with a file that its mode lets the user read and an access list does not. */
+  private readonly careful = new Set<string>()
   /** Folders that are normally recorded in time and whose last snapshot was not. */
   private readonly late = new Set<string>()
   /** Steps this run dropped, with their store, until its list is saved. A save takes no other step out of a list. */
@@ -1064,20 +1218,22 @@ export class Checkpoints {
   private git(
     ctx: Ctx,
     args: string[],
-    extra: { cfg?: string[]; env?: NodeJS.ProcessEnv; input?: Buffer | string; outFd?: number; timeoutMs?: number; signal?: AbortSignal; warnings?: RunOptions['warnings'] } = {}
+    extra: { cfg?: string[]; env?: NodeJS.ProcessEnv } & Pick<RunOptions, 'input' | 'inFd' | 'outFd' | 'background' | 'signal' | 'warnings'> & { timeoutMs?: number } = {}
   ): Promise<Buffer> {
     return runGit([...ctx.cfg, ...(extra.cfg ?? []), ...args], args[0] ?? 'command', {
       cwd: ctx.root,
       env: extra.env ? { ...ctx.env, ...extra.env } : ctx.env,
       timeoutMs: extra.timeoutMs ?? this.gitTimeoutMs,
       input: extra.input,
+      inFd: extra.inFd,
       outFd: extra.outFd,
+      background: extra.background,
       signal: extra.signal,
       warnings: extra.warnings
     })
   }
 
-  private async gitText(ctx: Ctx, args: string[], extra: { cfg?: string[]; env?: NodeJS.ProcessEnv; input?: Buffer | string } = {}): Promise<string> {
+  private async gitText(ctx: Ctx, args: string[], extra: { cfg?: string[]; env?: NodeJS.ProcessEnv; input?: Buffer | string; signal?: AbortSignal } = {}): Promise<string> {
     return (await this.git(ctx, args, extra)).toString('utf8')
   }
 
@@ -1137,14 +1293,15 @@ export class Checkpoints {
   /**
    * Removes an index lock that no git holds any more. Regatta 0.1.4 and older left one when a snapshot ran too long, and
    * a crash still can; every later snapshot of the folder failed on it. A lock that is young, open in any program, or
-   * cannot be looked at stays.
+   * cannot be looked at stays. Right after a git of our own was ended by force (`ours`) it can be a young one: git keeps
+   * its lock open until the index is complete, so the lock of another git that still runs stays then too.
    */
-  private async clearStaleLock(ctx: Ctx): Promise<void> {
+  private async clearStaleLock(ctx: Ctx, ours = false): Promise<void> {
     const lock = join(ctx.shadowDir, 'index.lock')
     try {
       const before = lstatSync(lock)
       // The clock can have been set back since, so a time far ahead counts as old too: whether it is open decides.
-      if (!before.isFile() || Math.abs(Date.now() - before.mtimeMs) < LEFT_BEHIND_MS) return
+      if (!before.isFile() || (!ours && Math.abs(Date.now() - before.mtimeMs) < LEFT_BEHIND_MS)) return
       if ((await runLsof([lock])) !== '') return
       if (sigOf(lstatSync(lock)) !== sigOf(before)) return
       unlinkSync(lock)
@@ -1179,12 +1336,20 @@ export class Checkpoints {
     }
   }
 
+  /** Whether a Regatta that still runs is storing content here, besides the one that made the file `own`. */
+  private isStoring(shadowDir: string, own?: string): boolean {
+    return readdirSync(shadowDir).some((name) => {
+      const pid = /^storing\.(\d+)-/.exec(name)?.[1]
+      return pid !== undefined && join(shadowDir, name) !== own && isRunning(Number(pid))
+    })
+  }
+
   /**
    * Removes unfinished packs an earlier run left (a crash, the app quit). A git that still writes one has it open or
    * holds the index lock, so with a lock there, with a file that is young or open, or without an answer they stay.
    */
   private async sweepPacks(ctx: Ctx): Promise<void> {
-    if (existsSync(join(ctx.shadowDir, 'index.lock'))) return
+    if (existsSync(join(ctx.shadowDir, 'index.lock')) || this.isStoring(ctx.shadowDir)) return
     try {
       const old = this.unfinishedPacks(ctx).filter((file) => Math.abs(Date.now() - lstatSync(file).mtimeMs) >= LEFT_BEHIND_MS)
       if (old.length === 0) return
@@ -1195,26 +1360,290 @@ export class Checkpoints {
     }
   }
 
-  /** `git add -A`. What a failed or stopped run wrote goes again at once, or every prompt would leave another copy. */
-  private async addAll(ctx: Ctx, cfg: string[], skipped: LeftOut[], stop?: AbortSignal): Promise<void> {
-    const before = new Set(this.unfinishedPacks(ctx))
-    const signal = stop ? AbortSignal.any([this.quitting.signal, stop]) : this.quitting.signal
+  /** Runs a task that stores content. What it began and did not finish goes again at once, or every prompt would leave another copy. */
+  private async cleaningUp<T>(ctx: Ctx, task: () => Promise<T>): Promise<T> {
+    // The gits that store ahead take no lock, so this file tells another Regatta that there can be unfinished packs.
+    const mark = this.scratch(ctx, 'storing')
+    writeFileSync(mark, '')
     try {
+      const before = new Set(this.unfinishedPacks(ctx))
+      try {
+        return await task()
+      } catch (err) {
+        // Listed first: a pack that another Regatta began has its mark or its lock there by now. `sweepPacks` gets what stays.
+        const left = this.unfinishedPacks(ctx).filter((file) => !before.has(file))
+        if (!existsSync(join(ctx.shadowDir, 'index.lock')) && !this.isStoring(ctx.shadowDir, mark)) {
+          for (const file of left) rmSync(file, { force: true })
+        }
+        throw err
+      }
+    } finally {
+      rmSync(mark, { force: true })
+    }
+  }
+
+  private stopSignal(stop?: AbortSignal): AbortSignal {
+    return stop ? AbortSignal.any([this.quitting.signal, stop]) : this.quitting.signal
+  }
+
+  /** `git add -A`. */
+  private addAll(ctx: Ctx, cfg: string[], skipped: LeftOut[], stop?: AbortSignal): Promise<void> {
+    return this.cleaningUp(ctx, async () => {
       const warnings = { start: 'warning: could not open directory', lines: [] as string[] }
-      await this.git(ctx, ['add', '-A'], { cfg, signal, env: { LC_ALL: 'C' }, warnings })
+      try {
+        await this.git(ctx, ['add', '-A'], { cfg, signal: this.stopSignal(stop), env: { LC_ALL: 'C' }, warnings })
+      } catch (err) {
+        if (err instanceof GitKilledError || err instanceof GitTimeoutError || err instanceof GitStoppedError) await this.clearStaleLock(ctx, true)
+        throw err
+      }
       for (const line of warnings.lines) {
         const path = /^warning: could not open directory '(.+\/)': /.exec(line)?.[1]
         // A name split across lines cannot safely be used to decide which files a roll back may delete.
         if (!path || !isSafeRelativePath(path.slice(0, -1))) throw new Error(line)
         skipped.push({ path, kind: 'unreadable', reason: 'folder cannot be opened', state: 'unreadable' })
       }
-    } catch (err) {
-      // With a lock there, the unfinished packs can belong to another Regatta that is adding right now.
-      if (!existsSync(join(ctx.shadowDir, 'index.lock'))) {
-        for (const file of this.unfinishedPacks(ctx)) if (!before.has(file)) rmSync(file, { force: true })
+    })
+  }
+
+  /**
+   * Stores the content of many files before the `git add`: several gits side by side, and what the project's own repository
+   * has packed already is copied. One git alone takes 10 to 40 seconds for 80,000 files. For a folder without an index they
+   * make that too, so that the `git add` does not read each file again: on a Mac that alone can take longer than all the rest.
+   *
+   * The `git add` still decides what is in the snapshot. It compares every file with the index as it does at each later step,
+   * and reads those that changed since. Content that is out of date by then, or never came, costs time and nothing else. So
+   * when something fails here, it stores everything itself. Returns whether it has little left to store.
+   */
+  private async storeAhead(ctx: Ctx, files: Map<string, number>, since: Date, stop?: AbortSignal): Promise<boolean> {
+    let bytes = 0
+    for (const size of files.values()) bytes += size
+    if (files.size < AHEAD_FROM_FILES && bytes < AHEAD_FROM_BYTES) return false
+    if (!(await this.canPackTogether(ctx))) return false
+    const failed = new AbortController()
+    const signal = AbortSignal.any([this.stopSignal(stop), failed.signal])
+    // What all its gits may take together. Waiting for a turn does not count: other folders can be at work.
+    let left = this.gitTimeoutMs * STORE_JOBS
+    // Work ahead of a prompt gives way to everything else, until somebody presses Enter.
+    const background = (): boolean =>
+      stop !== undefined && ![...this.regs].some((reg) => reg.shadowDir === ctx.shadowDir && reg.start === null)
+    const git: StoreGit = async (args, extra = {}) => {
+      const start = performance.now()
+      try {
+        return await this.git(ctx, args, { signal, background: background(), timeoutMs: Math.max(1, Math.min(this.gitTimeoutMs, left)), ...extra })
+      } finally {
+        left -= performance.now() - start
       }
+    }
+    // Every task ends before this returns, so that no git still writes when the failed ones are cleaned up.
+    const all = async (tasks: (() => Promise<void>)[]): Promise<void> => {
+      const results = await Promise.allSettled(
+        tasks.map((task) =>
+          this.storing.run(background, async () => {
+            if (signal.aborted) throw new GitStoppedError('storing was stopped')
+            try {
+              await task()
+            } catch (err) {
+              failed.abort()
+              throw err
+            }
+          })
+        )
+      )
+      const errors = results.flatMap((r) => (r.status === 'rejected' ? [r.reason as unknown] : []))
+      if (errors.length > 0) throw errors.find((err) => !(err instanceof GitStoppedError)) ?? errors[0]
+    }
+    const indexes: string[] = []
+    /** Reads these files into an index of their own, and stores their content or only works out its id. */
+    const read = (list: Iterable<readonly [string, number]>, how: 'store' | 'hash'): (() => Promise<void>)[] =>
+      partsOf(list, PART).map((paths) => async () => {
+        const index = this.scratch(ctx, 'index-part')
+        indexes.push(index)
+        // `--remove` lets a file that is gone by now pass. This index is not kept, so it needs no flush.
+        await git(['update-index', '--add', '--remove', ...(how === 'hash' ? ['--info-only'] : []), '-z', '--stdin'], {
+          cfg: [...(how === 'store' ? PACK_CFG : []), '-c', 'core.fsync=objects,pack-metadata'],
+          env: { GIT_INDEX_FILE: index },
+          input: `${paths.join('\0')}\0`
+        })
+      })
+    try {
+      return await this.cleaningUp(ctx, async () => {
+        if (existsSync(join(ctx.shadowDir, 'index'))) {
+          await all(read(files, 'store'))
+          return true
+        }
+        const theirs = await this.packedInProject(ctx, files, git)
+        const known = [...files].filter(([path]) => theirs.files.has(path))
+        const other = [...files].filter(([path]) => !theirs.files.has(path))
+        await all([...(await this.copies(ctx, theirs, git)), ...read(known, 'hash'), ...read(other, 'store')])
+        let entries = indexes.flatMap(entriesOf)
+        if (known.length > 0) {
+          // The id of a file says whether its content is here: it is not when the file was edited, or when git keeps it in
+          // another form in the project (line ends, large file storage).
+          const here = await this.stored(git)
+          const again = entries.filter((e) => !here.has(e.id)).map((e) => e.name.toString('utf8'))
+          entries = entries.filter((e) => here.has(e.id))
+          const before = indexes.length
+          await all(read(again.map((path) => [path, files.get(path) ?? 0]), 'store'))
+          entries.push(...indexes.slice(before).flatMap(entriesOf))
+        }
+        this.makeIndex(ctx, () => entries, since)
+        return true
+      })
+    } catch (err) {
+      if (err instanceof GitTimeoutError || this.stopSignal(stop).aborted) throw err
+      this.log(`Could not store the files of ${ctx.root} ahead, so one git does it all`, err)
+      return false
+    } finally {
+      for (const index of indexes) for (const file of [index, `${index}.lock`]) rmSync(file, { force: true })
+    }
+  }
+
+  /** The ids of all objects in the store. Asking for 80,000 it does not have takes git 3 seconds, listing 80,000 a tenth of one. */
+  private async stored(git: StoreGit): Promise<Set<string>> {
+    const list = await git(['cat-file', '--batch-all-objects', '--unordered', '--batch-check=%(objectname)'])
+    return new Set(list.toString('latin1').split('\n'))
+  }
+
+  /**
+   * Makes the first index of the store from the entries of several gits, each as git wrote it. Its time is one before they
+   * began: git reads a file again when it changed at that time or later, even if it looks the same. But it goes by the time
+   * of the content, which a program can put back, and compares whole seconds. So a file with any change since then gets a
+   * size of 0 here, git's own mark for one to read again.
+   */
+  private makeIndex(ctx: Ctx, read: () => IndexEntry[], since: Date, replace = false): void {
+    const index = join(ctx.shadowDir, 'index')
+    // As git does it, so that two copies of Regatta never write it at the same time.
+    const fd = openSync(`${index}.lock`, 'wx')
+    try {
+      try {
+        if (!replace && existsSync(index)) throw new Error('another Regatta made an index meanwhile')
+        const entries = read().sort((a, b) => Buffer.compare(a.name, b.name))
+        for (const entry of entries) if (touched(entry, since)) entry.data.writeUInt32BE(0, 36)
+        const head = Buffer.alloc(12)
+        head.write('DIRC')
+        head.writeUInt32BE(2, 4)
+        head.writeUInt32BE(entries.length, 8)
+        const data = Buffer.concat([head, ...entries.map((e) => e.data)])
+        writeFileSync(fd, data)
+        writeFileSync(fd, createHash('sha1').update(data).digest())
+        fsyncSync(fd)
+      } finally {
+        closeSync(fd)
+      }
+      utimesSync(`${index}.lock`, since, since)
+      renameSync(`${index}.lock`, index)
+    } catch (err) {
+      rmSync(`${index}.lock`, { force: true })
       throw err
     }
+  }
+
+  /** The same marks after the `git add`, so that the next snapshot does not miss an edit made while this one was stored. */
+  private markTouched(ctx: Ctx, since: Date): void {
+    const index = join(ctx.shadowDir, 'index')
+    try {
+      if (entriesOf(index).some((entry) => touched(entry, since))) this.makeIndex(ctx, () => entriesOf(index), since, true)
+    } catch (err) {
+      this.log(`Could not mark what changed in ${ctx.root} meanwhile`, err)
+    }
+  }
+
+  private canPackTogether(ctx: Ctx): Promise<boolean> {
+    this.packsTogether ??= this.gitText(ctx, ['version']).then(
+      (text) => {
+        const [, major, minor] = /(\d+)\.(\d+)/.exec(text) ?? []
+        return Number(major) > 2 || (Number(major) === 2 && Number(minor) >= 37)
+      },
+      () => false
+    )
+    return this.packsTogether
+  }
+
+  /**
+   * The files whose committed or staged content the project's own repository has in a pack, with the id of that, and the
+   * objects of its folders (one file each otherwise, 1 ms on a Mac). The repository is only read: its index as a list of
+   * names, its object folder as a second place to look in. No git runs with that repository as its own, except to say where
+   * these are and which commit is checked out, so none looks for an object there that it would fetch, and none of its
+   * settings, hooks or filters matter. A partial clone is left out, since it does not have everything its index names, and
+   * so is a sparse index: git makes a full one of that in memory, and marks packs of the project as used on the way.
+   */
+  private async packedInProject(ctx: Ctx, files: Map<string, number>, git: StoreGit): Promise<Packed> {
+    const none: Packed = { files: new Map(), folders: [], env: {} }
+    const env = { ...ctx.env }
+    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
+    const ask = async (...args: string[]): Promise<string[]> => {
+      try {
+        const out = await runGit(['-c', 'core.fsmonitor=false', 'rev-parse', ...args], 'rev-parse', { cwd: ctx.root, env, timeoutMs: this.gitTimeoutMs })
+        return out.toString('utf8').split('\n')
+      } catch {
+        return [] // no repository, or no commit
+      }
+    }
+    const where = await ask('--show-prefix', '--git-path', 'index', '--git-path', 'objects')
+    if (where.length !== 4) return none
+    const [prefix, index, objects] = [where[0]!, resolve(ctx.root, where[1]!), resolve(ctx.root, where[2]!)]
+    // The list of object folders is separated by colons.
+    if (/[:"\n]/.test(objects) || !existsSync(index)) return none
+    if (isPartialClone(objects) || isSparseIndex(index)) return none
+    const theirs = { GIT_ALTERNATE_OBJECT_DIRECTORIES: objects, GIT_NO_LAZY_FETCH: '1' }
+    const found: Packed = { files: new Map(), folders: [], env: theirs }
+    try {
+      // An object that is still a file of its own would have to be unpacked and packed again, which takes longer than the file.
+      const loose = looseObjects(objects)
+      const list = await git(['ls-files', '-s', '-z'], { env: { ...theirs, GIT_INDEX_FILE: index } })
+      for (const line of list.toString('utf8').split('\0')) {
+        const [, id, name] = /^100\d{3} ([0-9a-f]{40}) \d\t([^]+)$/.exec(line) ?? []
+        if (!id || !name!.startsWith(prefix) || loose.has(id)) continue
+        const path = name!.slice(prefix.length)
+        if (files.has(path)) found.files.set(path, id)
+      }
+      if (found.files.size < PACK_FROM_FILES) return none
+      const [commit] = await ask('--verify', '--quiet', 'HEAD')
+      const tree = commit && HEX.test(commit) ? await this.treeAt(git, `${commit}:${prefix.replace(/\/$/, '')}`, theirs) : null
+      if (tree) {
+        const folders = await git(['ls-tree', '-r', '-d', '-z', tree], { env: theirs })
+        found.folders.push(tree, ...folders.toString('utf8').split('\0').flatMap((line) => /^040000 tree ([0-9a-f]{40})\t/.exec(line)?.[1] ?? []))
+      }
+    } catch (err) {
+      if (err instanceof GitTimeoutError || err instanceof GitStoppedError) throw err
+      this.log(`Could not read what the repository of ${ctx.root} has`, err)
+      return none
+    }
+    return found
+  }
+
+  /** The id of this folder of a commit, or null when the commit does not have it. */
+  private async treeAt(git: StoreGit, name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+    try {
+      return (await git(['rev-parse', '--verify', '--quiet', name], { env })).toString('utf8').trim()
+    } catch (err) {
+      if (err instanceof GitTimeoutError || err instanceof GitStoppedError) throw err
+      return null
+    }
+  }
+
+  /**
+   * The tasks that copy this content into the store. `index-pack` works out the id of every object from its content again, so
+   * a damaged one never gets in under a wrong name.
+   */
+  private async copies(ctx: Ctx, from: Packed, git: StoreGit): Promise<(() => Promise<void>)[]> {
+    // What an earlier try brought in is not copied again, or a snapshot that keeps failing would fill the disk.
+    const wanted = new Set([...from.folders, ...from.files.values()])
+    if (wanted.size === 0) return []
+    const here = await this.stored(git)
+    const ids = [...wanted].filter((id) => !here.has(id))
+    const cfg = ['-c', 'pack.compression=1', '-c', 'pack.threads=1']
+    const files = Math.max(PART.files, Math.ceil(ids.length / STORE_JOBS))
+    return partsOf(ids.map((id) => [id, 0]), { files, bytes: 0 }).map((part) => async () => {
+      const pack = this.scratch(ctx, 'copied')
+      try {
+        const args = ['pack-objects', '--stdout', '-q', '--window=0', '--delta-base-offset']
+        await withFile(pack, 'w', (outFd) => git(args, { cfg, env: from.env, input: `${part.join('\n')}\n`, outFd }))
+        await withFile(pack, 'r', (inFd) => git(['index-pack', '--stdin'], { cfg, inFd }))
+      } finally {
+        rmSync(pack, { force: true })
+      }
+    })
   }
 
   /**
@@ -1305,8 +1734,10 @@ export class Checkpoints {
    * What git could not or should not store leaves the index and the snapshot: files over the size limit, files that
    * cannot be read, repositories without a commit. Returns what was skipped, how many files are new or changed, and how
    * many the folder holds at the least: those that are new or changed, or those the index knows and git found unchanged.
+   * `files` has the new or changed ones with their sizes. Without `careful` a file of the user counts as readable when its
+   * mode says so. An access list can still forbid it.
    */
-  private async skipOversize(ctx: Ctx): Promise<{ skipped: LeftOut[]; excludes: string[]; changed: number; atLeast: number }> {
+  private async skipOversize(ctx: Ctx, careful: boolean): Promise<{ skipped: LeftOut[]; excludes: string[]; changed: number; atLeast: number; files: Map<string, number> }> {
     const known = indexEntries(join(ctx.shadowDir, 'index'))
     let there = 0
     const listing = await this.gitText(ctx, ['ls-files', '-z', '-m', '-o', '--exclude-standard'])
@@ -1316,9 +1747,15 @@ export class Checkpoints {
     const big: LeftOut[] = []
     const unreadable: LeftOut[] = []
     const empty: LeftOut[] = []
+    const files = new Map<string, number>()
+    let turn = performance.now()
     for (const p of listing.split('\0')) {
       if (!p || seen.has(p)) continue
       seen.add(p)
+      if (performance.now() - turn > TURN_MS) {
+        await new Promise((resolve) => setImmediate(resolve))
+        turn = performance.now()
+      }
       // The only folders git lists are repositories of their own.
       if (p.endsWith('/')) {
         if (!p.includes('\n') && (await this.isEmptyRepository(ctx, p))) {
@@ -1338,21 +1775,24 @@ export class Checkpoints {
       if (st.size > this.maxFileBytes) big.push({ path: p, reason: tooLarge, kind: 'size', state: stateOf(st) })
       else {
         try {
-          accessSync(join(ctx.root, p), fsConstants.R_OK)
+          // Asking the system takes 40 microseconds a file on a Mac, five times as long as the `lstat`.
+          if (careful || st.uid !== process.getuid?.() || (st.mode & 0o400) === 0) accessSync(join(ctx.root, p), fsConstants.R_OK)
+          files.set(p, st.size)
         } catch {
           unreadable.push({ path: p, reason: 'cannot be read', kind: 'unreadable', state: stateOf(st) })
         }
       }
     }
-    const files = [...big, ...unreadable].map((s) => s.path)
-    for (let i = 0; i < files.length; i += LS_TREE_CHUNK) {
-      await this.git(ctx, ['rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', ...files.slice(i, i + LS_TREE_CHUNK)])
+    const out = [...big, ...unreadable].map((s) => s.path)
+    for (let i = 0; i < out.length; i += LS_TREE_CHUNK) {
+      await this.git(ctx, ['rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', ...out.slice(i, i + LS_TREE_CHUNK)])
     }
     return {
       skipped: [...big, ...unreadable, ...empty],
-      excludes: [...files, ...empty.map((s) => s.path)].map(excludePattern),
-      changed: seen.size - files.length - empty.length,
-      atLeast: Math.max(there - files.length, known - seen.size)
+      excludes: [...out, ...empty.map((s) => s.path)].map(excludePattern),
+      changed: seen.size - out.length - empty.length,
+      atLeast: Math.max(there - out.length, known - seen.size),
+      files
     }
   }
 
@@ -1374,11 +1814,22 @@ export class Checkpoints {
   }
 
   private async writeFolderNow(ctx: Ctx, stop?: AbortSignal): Promise<Tree & { skipped: LeftOut[] }> {
+    const careful = this.careful.has(ctx.shadowDir)
+    try {
+      return await this.tryFolder(ctx, careful, stop)
+    } catch (err) {
+      if (careful || err instanceof GitTimeoutError || err instanceof GitStoppedError || !/permission denied|not permitted/i.test(errText(err))) throw err
+      this.careful.add(ctx.shadowDir)
+      return await this.tryFolder(ctx, true, stop)
+    }
+  }
+
+  private async tryFolder(ctx: Ctx, careful: boolean, stop?: AbortSignal): Promise<Tree & { skipped: LeftOut[] }> {
     await this.ensureInit(ctx)
     await this.clearStaleLock(ctx)
     await this.sweepPacks(ctx)
     this.sweepScratch(ctx)
-    const { skipped, excludes, changed, atLeast } = await this.skipOversize(ctx)
+    const { skipped, excludes, changed, atLeast, files } = await this.skipOversize(ctx, careful)
     for (const name of SKIP_FOLDERS) {
       try {
         if (lstatSync(join(ctx.root, name)).isDirectory()) skipped.push({ path: `${name}/`, reason: 'dependency or build folder, not checkpointed', kind: 'folder' })
@@ -1387,7 +1838,12 @@ export class Checkpoints {
       }
     }
     const many = changed >= PACK_FROM_FILES
-    const cfg = many ? [...PACK_CFG] : []
+    // A second earlier, since a file system can be behind the clock.
+    const since = new Date(Date.now() - 1000)
+    const stored = await this.storeAhead(ctx, files, since, stop)
+    // Also when hardly anything is left to store: this way git reads a file piece by piece. Otherwise it maps one of more than
+    // 32 KB into memory, and a program that cuts the file short at that moment ends git with a signal.
+    const cfg = many || stored ? [...PACK_CFG] : []
     const rules = excludes.length > 0 ? this.scratch(ctx, 'exclude') : null
     try {
       if (rules) {
@@ -1399,6 +1855,7 @@ export class Checkpoints {
     } finally {
       if (rules) rmSync(rules, { force: true })
     }
+    if (stored) this.markTouched(ctx, since)
     const done = many ? await this.writeManyTrees(ctx) : await this.writeTree(ctx, join(ctx.shadowDir, 'index'), [])
     // Rolling back to a snapshot that lost its files would delete them from the project. A file or two can go while
     // this runs, so only a tree that holds less than half of what is there counts as damaged.
@@ -1986,7 +2443,7 @@ export class Checkpoints {
       }
       if ([...this.panes.values()].some((root) => this.shadowDirFor(base, root) === shadowDir)) return false
       // A step or a ref means it was used after all; with a lock there a git is at work.
-      return !['steps.json', 'steps.json.bak', 'op.json', 'index.lock', 'git/refs/regatta', 'git/packed-refs'].some((f) => existsSync(join(shadowDir, f)))
+      return !['steps.json', 'steps.json.bak', 'op.json', 'index.lock', 'git/refs/regatta', 'git/packed-refs'].some((f) => existsSync(join(shadowDir, f))) && !this.isStoring(shadowDir)
     }
     for (const shadowDir of readdirSync(base).map((name) => join(base, name))) {
       if (!unused(shadowDir)) continue

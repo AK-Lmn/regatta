@@ -294,6 +294,7 @@ export interface EventChannels {
   'session:data': { id: string; data: string; end: number }
   'session:status': { id: string; status: SessionStatus }
   'session:draft': { id: string; draft: boolean }
+  'session:saving': { id: string; saving: boolean }
   'session:exit': { id: string; exitCode: number | null }
   'session:removed': { id: string }
   'session:memory': MemorySample[]
@@ -498,6 +499,7 @@ export const EVENT_CHANNELS = [
   'session:data',
   'session:status',
   'session:draft',
+  'session:saving',
   'session:exit',
   'session:removed',
   'session:memory',

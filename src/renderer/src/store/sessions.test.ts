@@ -108,6 +108,7 @@ it('keeps panes that open or close while the window loads', async () => {
           emit('session:exit', { id: 'kept', exitCode: 1 })
           emit('session:limit', { id: 'kept', limit: null })
           emit('session:draft', { id: 'kept', draft: true })
+          emit('session:saving', { id: 'kept', saving: true })
         })
         return [pane('kept'), pane('early'), pane('late')]
       }
