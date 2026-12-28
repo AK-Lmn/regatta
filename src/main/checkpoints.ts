@@ -255,40 +255,62 @@ class Slots {
 
 /** Darwin's <sys/fcntl.h>. Node exposes O_NONBLOCK but not O_EXLOCK. */
 const O_EXLOCK = 0x20
-const STORE_BUSY = 'Another program is recording this folder. Wait for it to finish and try again.'
+/** Darwin's EOPNOTSUPP, which Node has no name for. */
+const EOPNOTSUPP = -102
+const LOCK_WAIT_MS = 30_000
+
+/** Waited for in full already, so another try would only hold up everything behind it. */
+class StoreBusyError extends CheckpointError {}
 
 /**
  * Take a flock on a permanent file. Never unlink it: every contender must open the same inode.
  * On macOS open takes the lock itself. On Linux flock(1) takes it on a duplicate of our open
  * file description, so it survives the command. Closing the last duplicate releases it.
+ * Null when another program has it, undefined when this disk has no file locks.
  */
-async function tryStoreLock(dir: string): Promise<number | null> {
+async function tryStoreLock(dir: string, waitMs = LOCK_WAIT_MS): Promise<number | null | undefined> {
   const file = join(dir, 'snapshot')
   const flags = fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW
-  if (process.platform === 'darwin') {
-    try {
-      return openSync(file, flags | O_EXLOCK | fsConstants.O_NONBLOCK, 0o600)
-    } catch (err) {
-      if (errCode(err) === 'EAGAIN') return null
-      throw err
-    }
-  }
-  const fd = openSync(file, flags, 0o600)
+  const mac = process.platform === 'darwin'
+  let fd: number
   try {
-    const code = await new Promise<number | null>((done, fail) => {
-      const child = spawn('/usr/bin/flock', ['-n', '0'], { stdio: [fd, 'ignore', 'ignore'] })
-      child.once('error', fail)
-      child.once('exit', done)
-    })
-    // Cleanup could have retired the store between open and flock.
-    if (code === 0 && fstatSync(fd).ino === lstatSync(file).ino) return fd
-    if (code !== 0 && code !== 1) throw new Error('flock failed')
+    fd = openSync(file, mac ? flags | O_EXLOCK | fsConstants.O_NONBLOCK : flags, 0o600)
+  } catch (err) {
+    // ENOENT: another copy has just retired the store.
+    if (errCode(err) === 'EAGAIN' || errCode(err) === 'ENOENT') return null
+    if (errCode(err) === 'ENOTSUP' || (err as NodeJS.ErrnoException).errno === EOPNOTSUPP) return undefined
+    throw err
+  }
+  try {
+    const code = mac
+      ? 0
+      : await new Promise<number | null>((done, fail) => {
+          const child = spawn('/usr/bin/flock', ['-n', '0'], { stdio: [fd, 'ignore', 'ignore'], timeout: Math.max(1, Math.ceil(waitMs)), killSignal: 'SIGKILL' })
+          child.once('error', fail)
+          child.once('exit', done)
+        })
+    // Cleanup could have retired the store between open and lock.
+    if (code === 0 && fstatSync(fd).ino === lstatSync(file, { throwIfNoEntry: false })?.ino) return fd
+    // No code: it was stopped at the time limit.
+    if (code !== 0 && code !== 1 && code !== null) throw new Error('flock failed')
   } catch (err) {
     closeSync(fd)
     throw err
   }
   closeSync(fd)
   return null
+}
+
+/** The first byte of the locked file is 1 while a snapshot runs. Found by the next holder, it tells of one that was cut off. */
+function wasCutOff(fd: number): boolean {
+  const mark = Buffer.alloc(1)
+  return readSync(fd, mark, 0, 1, 0) === 1 && mark.toString() === '1'
+}
+
+/** The lock files that a git of ours can leave when it is ended by force. */
+function locksOf(cmd: string | undefined, gitDir: string, index: string): string[] {
+  if (cmd === 'init' || cmd === 'config') return [join(gitDir, 'config.lock'), join(gitDir, 'HEAD.lock')]
+  return cmd === 'rm' || cmd === 'add' || cmd === 'write-tree' ? [`${index}.lock`] : []
 }
 
 interface RunOptions {
@@ -1269,23 +1291,31 @@ export class Checkpoints {
     return { root, shadowDir, gitDir, env, cfg, base }
   }
 
-  private git(
+  private async git(
     ctx: Ctx,
     args: string[],
     extra: { cfg?: string[]; env?: NodeJS.ProcessEnv } & Pick<RunOptions, 'input' | 'inFd' | 'outFd' | 'background' | 'signal' | 'warnings'> & { timeoutMs?: number } = {}
   ): Promise<Buffer> {
-    return runGit([...ctx.cfg, ...(extra.cfg ?? []), ...args], args[0] ?? 'command', {
-      cwd: ctx.root,
-      storeLock: ctx.storeLock,
-      env: extra.env ? { ...ctx.env, ...extra.env } : ctx.env,
-      timeoutMs: extra.timeoutMs ?? this.gitTimeoutMs,
-      input: extra.input,
-      inFd: extra.inFd,
-      outFd: extra.outFd,
-      background: extra.background,
-      signal: extra.signal,
-      warnings: extra.warnings
-    })
+    const env = { ...ctx.env, ...extra.env }
+    try {
+      return await runGit([...ctx.cfg, ...(extra.cfg ?? []), ...args], args[0] ?? 'command', {
+        cwd: ctx.root,
+        storeLock: ctx.storeLock,
+        env,
+        timeoutMs: extra.timeoutMs ?? this.gitTimeoutMs,
+        input: extra.input,
+        inFd: extra.inFd,
+        outFd: extra.outFd,
+        background: extra.background,
+        signal: extra.signal,
+        warnings: extra.warnings
+      })
+    } catch (err) {
+      // Ended by force, it could not remove its own lock.
+      const ended = err instanceof GitKilledError || err instanceof GitTimeoutError || err instanceof GitStoppedError
+      if (ended) for (const lock of locksOf(args[0], ctx.gitDir, env['GIT_INDEX_FILE']!)) await this.clearStaleLock(lock, true)
+      throw err
+    }
   }
 
   private async gitText(ctx: Ctx, args: string[], extra: { cfg?: string[]; env?: NodeJS.ProcessEnv; input?: Buffer | string; signal?: AbortSignal } = {}): Promise<string> {
@@ -1318,7 +1348,8 @@ export class Checkpoints {
     this.makeStore(ctx.shadowDir)
     mkdirSync(join(ctx.shadowDir, 'nohooks'), { recursive: true })
     writeShared(join(ctx.shadowDir, 'empty-attributes'), '')
-    if (!existsSync(join(ctx.gitDir, 'HEAD'))) {
+    // Init makes HEAD before the objects, so one that was cut short can have left only the first.
+    if (!existsSync(join(ctx.gitDir, 'HEAD')) || !existsSync(join(ctx.gitDir, 'objects'))) {
       // Only the creator of an empty store seeds its config. Init keeps these settings, saving two
       // git processes and two more config.lock writes in the first snapshot. Older stores use the check below.
       if (mkdirSync(ctx.gitDir, { recursive: true })) {
@@ -1350,27 +1381,34 @@ export class Checkpoints {
     }
   }
 
-  /** Hold the store from the first look at the index through write-tree, including all retries. */
-  private async lockStore(ctx: Ctx, signal: AbortSignal): Promise<number> {
-    this.makeStore(ctx.shadowDir)
-    const until = performance.now() + 30_000
+  /** Hold the store from the first look at the index through write-tree, including all retries. Undefined: see tryStoreLock. */
+  private async lockStore(ctx: Ctx, signal: AbortSignal): Promise<number | undefined> {
+    const until = performance.now() + LOCK_WAIT_MS
     while (!signal.aborted) {
-      const fd = await tryStoreLock(ctx.shadowDir).catch((err) => {
+      // Each time, since another copy can retire an unused store meanwhile.
+      this.makeStore(ctx.shadowDir)
+      const fd = await tryStoreLock(ctx.shadowDir, until - performance.now()).catch((err) => {
         this.log(`Could not lock ${ctx.shadowDir}`, err)
         throw new CheckpointError('Regatta could not lock the checkpoint folder. Check that its disk is connected and writable.')
       })
       if (fd !== null) return fd
-      if (performance.now() >= until) throw new CheckpointError(STORE_BUSY)
+      if (performance.now() >= until) throw new StoreBusyError(`another program was still recording this folder after ${LOCK_WAIT_MS / 1000} seconds`)
       await new Promise((resolve) => setTimeout(resolve, 50))
     }
     throw new GitStoppedError('Recording was stopped')
   }
 
-  /** Only under the store lock. Check for other openers too, including older versions of Regatta. */
-  private async clearStaleLock(lock: string): Promise<void> {
+  /**
+   * Removes a lock file of git that was left behind. A git can close its lock and still need it (`git commit` in its editor),
+   * so one that nobody has open goes at once only when it is `ours`: our own git was ended by force, or the snapshot before
+   * was cut off. Any other has to be a minute old. If `lsof` cannot say who has it open, it stays.
+   */
+  private async clearStaleLock(lock: string, ours: boolean): Promise<void> {
     try {
       const before = lstatSync(lock)
-      if (!before.isFile() || (await runLsof([lock])) !== '') return
+      // The clock can have been set back since, so a time far ahead counts as old too: whether it is open decides.
+      if (!before.isFile() || (!ours && Math.abs(Date.now() - before.mtimeMs) < LEFT_BEHIND_MS)) return
+      if ((await runLsof([lock])) !== '') return
       if (sigOf(lstatSync(lock)) !== sigOf(before)) return
       unlinkSync(lock)
       this.log(`Removed a lock an interrupted snapshot left at ${lock}`)
@@ -1867,13 +1905,15 @@ export class Checkpoints {
   ): Promise<T> {
     const lock = join(ctx.shadowDir, 'index.lock')
     let fd: number | undefined
+    let marked = false
     try {
       fd = await this.lockStore(ctx, this.stopSignal(stop))
-      await this.clearStaleLock(lock)
-      if (existsSync(lock)) throw new CheckpointError(STORE_BUSY)
+      const ours = fd !== undefined && wasCutOff(fd)
       // An interrupted first snapshot can also leave git init or git config unfinished.
-      await this.clearStaleLock(join(ctx.gitDir, 'config.lock'))
-      await this.clearStaleLock(join(ctx.gitDir, 'HEAD.lock'))
+      for (const file of [lock, ...locksOf('init', ctx.gitDir, '')]) await this.clearStaleLock(file, ours)
+      // The mark of a snapshot that was cut off stays until its lock is gone.
+      if (existsSync(lock)) throw new CheckpointError(`the lock file ${lock} is there, so another program may be using this store`)
+      if (fd !== undefined) marked = this.mark(fd, '1')
       const locked = { ...ctx, storeLock: fd }
       const folder = await this.writeFolderNow(locked, stop)
       this.tooBig.delete(ctx.shadowDir)
@@ -1885,13 +1925,22 @@ export class Checkpoints {
       if (busy) this.late.add(ctx.shadowDir)
       if (err instanceof GitTimeoutError && !busy) this.tooBig.set(ctx.shadowDir, performance.now() + TOO_BIG_RETRY_MS)
       else this.tooBig.delete(ctx.shadowDir)
-      if (fd !== undefined && (err instanceof GitKilledError || err instanceof GitTimeoutError || err instanceof GitStoppedError)) {
-        await this.clearStaleLock(lock)
-      }
-      if (/(index|config|HEAD)\.lock/.test(errText(err))) throw new CheckpointError(STORE_BUSY)
       throw err
     } finally {
-      if (fd !== undefined) closeSync(fd)
+      if (fd !== undefined) {
+        if (marked) this.mark(fd, '0')
+        closeSync(fd)
+      }
+    }
+  }
+
+  /** Without the mark (a full disk) a lock that a crash leaves has to be a minute old, no more than that. */
+  private mark(fd: number, value: '0' | '1'): boolean {
+    try {
+      return writeSync(fd, value, 0) === 1
+    } catch (err) {
+      this.log('Could not mark the state of the checkpoint folder', err)
+      return false
     }
   }
 
@@ -2544,7 +2593,7 @@ export class Checkpoints {
           renameSync(shadowDir, retired)
           await rm(retired, { recursive: true, force: true })
         } finally {
-          closeSync(fd)
+          if (fd !== undefined) closeSync(fd)
         }
       })
     }
@@ -2654,7 +2703,7 @@ export class Checkpoints {
         return await task()
       } catch (err) {
         last = err
-        if (err instanceof GitTimeoutError || err instanceof GitStoppedError) break
+        if (err instanceof GitTimeoutError || err instanceof GitStoppedError || err instanceof StoreBusyError) break
         onReplaced()
         await new Promise((r) => setTimeout(r, this.retryDelayMs * (attempt + 1)))
       }

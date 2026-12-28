@@ -384,7 +384,7 @@ describe('a snapshot that was cut short', () => {
     children.push(child.pid!)
     await vi.waitUntil(() => existsSync(ready), { timeout: 10_000 })
     utimesSync(lock, hourAgo, hourAgo)
-    await expect(c.stepStart('s1', 'fake', cwd, 'held')).rejects.toThrow(/Another program is recording this folder/)
+    await expect(c.stepStart('s1', 'fake', cwd, 'held')).rejects.toThrow(/index\.lock/)
     expect(existsSync(lock)).toBe(true)
     await c.stepEnd('s1')
 

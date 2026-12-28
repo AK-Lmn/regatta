@@ -77,8 +77,8 @@ a filter, or a small file in large file storage, that can be something else of t
 
 **A `git add` that fails or is stopped** leaves its unfinished pack (`objects/pack/tmp_*`), as big as what it had written.
 Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
-open, no index lock is there and no other Regatta is storing in that folder. The gits of a big first snapshot take no lock, so
-each Regatta keeps a file `storing.<process id>-*.tmp` there meanwhile.
+open, no index lock is there and no other Regatta is storing in that folder. The gits of a big first snapshot take no index lock,
+so each Regatta keeps a file `storing.<process id>-*.tmp` there meanwhile.
 
 **A file cut short during a snapshot.** When another program cuts a file of more than 32 KB short while git has it mapped
 into memory, git can die. With `core.bigFileThreshold=0`, as at every big snapshot, git reads
@@ -99,12 +99,18 @@ they change. `git gc` keeps what is younger than an hour, since a snapshot has n
 **Snapshots of one store take turns.** Regatta keeps an exclusive lock on the file `snapshot` from before it reads the index
 until it has saved the tree and read the names of ignored files. On macOS it opens the file with `O_EXLOCK` and
 `O_NONBLOCK`. On Linux the system's `flock` command takes the lock on the open file. A second snapshot waits up to
-30 seconds. The file stays where it is, so both copies lock the same file.
+30 seconds, and the end of a turn does not try again after that. The file stays where it is, so both copies lock the same
+file. A disk without file locks is used without this one.
 
 Each git inherits a copy of the open descriptor. If Regatta dies first, even a paused git keeps the lock, including the
-moment between closing `index.lock` and renaming it. Once all the owners die, the system releases the lock. The next
-snapshot can then remove an interrupted writer's `index.lock` at once. It also checks with `lsof` for other programs
-and checks that the file has not changed. If either check fails, the file stays.
+moment between closing `index.lock` and renaming it. Once all the owners die, the system releases the lock.
+
+**An `index.lock` that was left behind.** The first byte of the file `snapshot` is 1 while a snapshot runs and 0 after it. If the
+next one finds the 1, the snapshot before was cut off and the leftover is its own, so it goes at once. So does the lock of a
+git that Regatta had to end by force. Any other lock has to be a minute old, since a git can close its lock and still need it
+(`git commit` waiting in its editor). That is also the rule when the mark could not be written, on a disk without file locks,
+and after a crash of a version that does not write it. A lock that a program has open always stays, and so does one that
+changes meanwhile or that `lsof` cannot check. `config.lock` and `HEAD.lock` of a store go by the same rules.
 
 **A tree that lost its files.** git takes a missing index for an empty one and writes an empty tree without an error, and
 rolling back to that would delete the project. So every tree is counted (from the header of the index it was written from,

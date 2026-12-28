@@ -2,12 +2,10 @@
 
 import { execFileSync } from 'node:child_process'
 import {
-  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   readdirSync,
   readlinkSync,
@@ -474,9 +472,8 @@ describe('findings 11 and 12: records and garbage', () => {
       await c.stepStart('s1', 'fake', cwd, `t${i}`)
       writeFileSync(join(cwd, 'a.txt'), `${i}\n`)
       const lock = join(shadowDirOf(base), 'index.lock')
-      const held = openSync(lock, 'wx')
+      writeFileSync(lock, '')
       await expect(c.stepEnd('s1')).rejects.toThrow()
-      closeSync(held)
       unlinkSync(lock)
     }
     await turn(c, 's1', cwd, 'good', () => writeFileSync(join(cwd, 'b.txt'), 'b\n'))
