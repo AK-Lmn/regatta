@@ -412,10 +412,11 @@ describe('download', () => {
     fileCloseEvents.length = 0
     try {
       const dataDir = tempDir('regatta-dict-data-')
-      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' }, 500)
+      // The limit for the clean-up is far away, so a slow machine cannot reach it before cancel() is released.
+      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' }, 600_000)
       const pending = dictation.download('base.en')
-      const order: string[] = []
-      void pending.then(() => { order.push('settled') })
+      let closedWhenSettled: number | null = null
+      void pending.then(() => { closedWhenSettled = fileCloseEvents.length })
       await readStarted
       dictation.cancelDownload()
       // Let the abort propagate: the pending read rejects, cleanup starts and calls cancel(), which is held.
@@ -424,7 +425,7 @@ describe('download', () => {
       await new Promise<void>((resolve) => setImmediate(resolve))
       await new Promise<void>((resolve) => setImmediate(resolve))
       // While cancel() is held, the download must NOT have settled.
-      expect(order).toEqual([])
+      expect(closedWhenSettled).toBeNull()
       expect(cancelFinished).toBe(false)
       // Release cancel(). The download now settles, and the file close must come first.
       releaseCancel()
@@ -432,9 +433,8 @@ describe('download', () => {
       expect(cancelFinished).toBe(true)
       expect(status.error).toMatch(/cancelled/)
       expect(status.download).toBeNull()
-      expect(order).toEqual(['settled'])
-      // The file's 'close' event was recorded before the download promise settled.
-      expect(fileCloseEvents.length).toBeGreaterThan(0)
+      // The file was already closed at the moment the download settled.
+      expect(closedWhenSettled).toBeGreaterThan(0)
     } finally {
       vi.unstubAllGlobals()
     }
