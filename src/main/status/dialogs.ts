@@ -24,15 +24,15 @@ export interface Dialog {
 const PERMISSION = 'asked for permission'
 const QUESTION = 'asked a question'
 
-/** A row that only draws the frame around a dialog, or the scroll bar beside it. */
-const FRAME = /^[\s\u2500-\u257f█]*$/u
+/** A row that only draws the frame around a dialog, or the scroll bar beside it, which can end in half a cell. */
+const FRAME = /^[\s\u2500-\u257f█▀▄]*$/u
 /** One choice of a numbered list, with the pointer in front of the chosen one. */
 const CHOICE = /^\s*([●›❯]?)\s*(\d+)\. (\S.*)$/u
 /** How the choices of a Gemini or Qwen confirmation begin. The last one always says no. */
 const CONFIRMATION = /^(?:yes|no|allow|always allow|modify with|switch to)\b/i
 
 /** Without the left and right line of a frame. */
-const unframed = (row: string): string => row.replace(/^\s*[│┃]/u, '').replace(/[│┃]?█?\s*$/u, '').trimEnd()
+const unframed = (row: string): string => row.replace(/^\s*[│┃]/u, '').replace(/[│┃]?[█▀▄]?\s*$/u, '').trimEnd()
 
 /** Gemini and Qwen: "● 1. Allow once" down to "3. No, suggest changes (esc)", at the very end. */
 function confirmation(rows: string[]): boolean {
@@ -76,17 +76,40 @@ function codexForm(rows: string[]): boolean {
 /** The choices of an OpenCode permission and its key hints, on one row or, in a narrow pane, on two. */
 const OPENCODE_PERMISSION =
   /^[\s\u2500-\u257f]*(?:(?:Allow once|Always allow|Reject|Confirm|Cancel)\s{2,})*(?:\S+ (?:fullscreen|minimize)\s+)?⇆ select\s+enter confirm\s*$/u
-/** The key hints where OpenCode asks why a permission was rejected. */
-const OPENCODE_REASON = /^[\s\u2500-\u257f]*enter confirm\s+esc cancel\s*$/u
+/** The key hints where OpenCode asks why a permission was rejected. In a wide pane they stand behind the answer. */
+const OPENCODE_REASON = /^(?:[\s\u2500-\u257f]*|\s*┃.*\s{2,})enter confirm\s+esc cancel\s*$/u
 /** The key hints under the forms of OpenCode. An error may stand behind them. */
 const OPENCODE_FORM =
   /^[\s\u2500-\u257f]*(?:⇆ tab\s+)?(?:↑↓ (?:select|scroll)\s+)?enter (?:submit|confirm|toggle|done|edit|continue|open link|I finished)\s+(?:c copy\s+)?esc (?:dismiss|close)(?:\s{3,}\S.*)?\s*$/u
 
-/** Aider asks on one line and reads the answer on the same one. */
-const AIDER_ASKS =
-  /\? \(Y\)es\/\(N\)o(?:\/\(A\)ll)?(?:\/\(S\)kip all)?(?:\/\(D\)on't ask again)? \[(?:Yes|No)\]:([ \w']{0,14})$/
-/** A list or a quote that only repeats such a line. */
-const QUOTED = /^\s*(?:[-*>|`]|\d+[.)])/
+/**
+ * Aider asks on one line and reads the answer on the same one. It has no input box while an answer comes in,
+ * so any other line can be the lowest one for a moment. Only its own questions count, from the start of the row.
+ */
+const AIDER_QUESTIONS = [
+  'Create new file',
+  "No files matched '.+'\\. Do you want to create .+",
+  'Allow edits to file that has not been added to the chat',
+  'Edit the files',
+  'Add (?:file|URL|command output|[\\d.]+k tokens of command output) to the chat',
+  'Add .+ to \\.gitignore \\(recommended\\)',
+  'Run (?:shell commands?|pip install)',
+  'Install playwright',
+  'Attempt to fix (?:lint|test) errors',
+  'Fix lint errors in .+',
+  'Try to proceed anyway',
+  "No git repo found, create one to track aider's changes \\(recommended\\)",
+  'Login to OpenRouter or create a free account',
+  'Allow collection of anonymous analytics to help improve aider',
+  'Open (?:documentation )?url for more info',
+  'Open documentation about edit formats',
+  "Would you like to see what's new in this version"
+]
+const AIDER_ASKS = new RegExp(
+  `^(?:${AIDER_QUESTIONS.join('|')})\\? \\(Y\\)es/\\(N\\)o(?:/\\(A\\)ll)?(?:/\\(S\\)kip all)?(?:/\\(D\\)on't ask again)?` +
+    ` \\[(?:Yes|No)\\]:([ \\w']{0,14})$`,
+  'i'
+)
 
 /** The question the agent waits on, from the lowest rows of its screen that are not blank, or null. */
 export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
@@ -110,7 +133,7 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
       else if (OPENCODE_FORM.test(last)) label = QUESTION
       break
     case 'aider': {
-      const asks = QUOTED.test(last) ? null : AIDER_ASKS.exec(last)
+      const asks = AIDER_ASKS.exec(last)
       if (asks) {
         label = 'asked a yes or no question'
         typed = asks[1]!.length

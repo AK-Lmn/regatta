@@ -102,6 +102,9 @@ const GEMINI_FRAMED = `│ Apply this change?                                   
 │   5. No, suggest changes (esc)                                    │█
 ╰───────────────────────────────────────────────────────────────────╯█`
 
+// The end of the scroll bar can be half a cell, also below the frame.
+const GEMINI_SCROLLED = `${GEMINI_FRAMED.replace(/█$/u, '▄')}\n${' '.repeat(69)}▀`
+
 const GEMINI_MCP = `Allow execution of MCP tool "grep" from server "docs"?
 
 ● 1. Allow once
@@ -142,6 +145,10 @@ const OPENCODE_REASON = `△ Reject permission
 
   enter confirm  esc cancel`
 
+const OPENCODE_REASON_TYPED = `  ┃  Reject permission
+  ┃  Tell OpenCode what to do differently
+  ┃  not yet                                      enter confirm  esc cancel`
+
 const OPENCODE_FORM = `  Format the output
   Field 1 of 2 · 0/2 completed
   Choose a format
@@ -155,6 +162,8 @@ const OPENCODE_FORM_SINGLE = `  What is the name?
 const AIDER_CREATE = 'src/new_feature.py\nCreate new file? (Y)es/(N)o [Yes]: '
 const AIDER_SHELL = "npm test\nRun shell command? (Y)es/(N)o/(S)kip all/(D)on't ask again [Yes]: "
 const AIDER_URL = "https://example.com\nAdd URL to the chat? (Y)es/(N)o/(A)ll/(S)kip all/(D)on't ask again [Yes]: "
+const AIDER_OUTPUT = 'Add 1.2k tokens of command output to the chat? (Y)es/(N)o [Yes]: '
+const AIDER_NEWS = "Would you like to see what's new in this version? (Y)es/(N)o [Yes]: "
 const AIDER_TYPING = 'Attempt to fix lint errors? (Y)es/(N)o [Yes]: n'
 
 const SIGNALS: Partial<Record<AgentKind, SignalSource>> = { codex: 'notify' }
@@ -183,6 +192,7 @@ describe('open dialogs', () => {
     ['gemini', 'an edit', GEMINI_EDIT],
     ['gemini', 'a command', GEMINI_SHELL],
     ['gemini', 'a long edit in a frame with a scroll bar', GEMINI_FRAMED],
+    ['gemini', 'a long edit, scrolled', GEMINI_SCROLLED],
     ['gemini', 'an MCP tool', GEMINI_MCP],
     ['qwen', 'an edit', QWEN_EDIT],
     ['qwen', 'the waiting line', QWEN_LINE],
@@ -191,11 +201,14 @@ describe('open dialogs', () => {
     ['opencode', 'a permission in a narrow pane', OPENCODE_NARROW],
     ['opencode', 'the second question of always allow', OPENCODE_ALWAYS],
     ['opencode', 'the reason for a rejection', OPENCODE_REASON],
+    ['opencode', 'the reason being typed', OPENCODE_REASON_TYPED],
     ['opencode', 'a form', OPENCODE_FORM],
     ['opencode', 'a form with one field', OPENCODE_FORM_SINGLE],
     ['aider', 'a new file', AIDER_CREATE],
     ['aider', 'a command', AIDER_SHELL],
     ['aider', 'a web page', AIDER_URL],
+    ['aider', 'the output of a command', AIDER_OUTPUT],
+    ['aider', 'the news', AIDER_NEWS],
     ['aider', 'an answer being typed', AIDER_TYPING]
   ]
   it.each(open)('%s waits: %s', (agent, _name, screen) => {
@@ -227,6 +240,9 @@ describe('answers about dialogs', () => {
     ['codex', 'Use tab to add notes | enter to submit answer'],
     ['aider', '- Create new file? (Y)es/(N)o [Yes]: '],
     ['aider', 'Aider prints "Create new file? (Y)es/(N)o [Yes]: " and reads a line.'],
+    // An answer that still comes in, without an input box below it.
+    ['aider', 'The prompt to write is Create new file? (Y)es/(N)o [Yes]:'],
+    ['aider', 'Shall I go on? (Y)es/(N)o [Yes]:'],
     // Another agent's dialog, for example in the output of a test.
     ['gemini', AIDER_CREATE],
     ['aider', GEMINI_SHELL]
