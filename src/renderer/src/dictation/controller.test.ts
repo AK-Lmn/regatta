@@ -158,6 +158,7 @@ describe('dictation target', () => {
     const mic = makeLateMic({ value: false })
     const { controller, win, bridge, useDictation } = await world(async () => 'Keep these words')
     const { useSessions } = await import('../store/sessions')
+    const { useUi } = await import('../store/ui')
     win.AudioContext = mic.audioContext
     mic.resolve()
     useSessions.setState({ focusedId: 'first', sessions: { first } })
@@ -166,7 +167,6 @@ describe('dictation target', () => {
     controller.toggleDictation()
     const stopped = { ...first, status: { state: 'failed', source: 'process' } } as SessionInfo
     if (reason === 'asking before it closes') {
-      const { useUi } = await import('../store/ui')
       useUi.getState().setCloseConfirm({ sessionId: 'first', message: '', confirmLabel: '', resolve: () => undefined })
     } else useSessions.setState({ focusedId: null, sessions: reason === 'closed' ? {} : { first: stopped } })
     await vi.advanceTimersByTimeAsync(0)
