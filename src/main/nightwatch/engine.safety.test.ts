@@ -943,11 +943,16 @@ describe('branches the night made', () => {
     expect(runOf(harness).note).toContain(sentence)
     expect(harness.engine.state().nights[0]?.notes).toContain(sentence)
 
-    // Everything git forgets by itself is forgotten now. The user's commit is still there, reachable from the parked ref.
+    // Everything git forgets by itself is forgotten now. The branch alone would save the user's
+    // commit too, so it is deleted here, as the note offers: what follows proves the parked ref
+    // alone keeps it.
+    sh(['branch', '-D', run.branch!], harness.repo)
     sh(['reflog', 'expire', '--expire=now', '--all'], harness.repo)
     sh(['gc', '--prune=now', '-q'], harness.repo)
     expect(sh(['cat-file', '-t', mine], harness.repo).trim()).toBe('commit')
-    expect(sh(['for-each-ref', '--contains', mine, '--format=%(refname)'], harness.repo).trim().split('\n')).toContain(parked)
+    const holders = sh(['for-each-ref', '--contains', mine, '--format=%(refname)'], harness.repo).trim().split('\n')
+    expect(holders).toContain(parked)
+    expect(holders).not.toContain(`refs/heads/${run.branch}`)
     // The command in the note, run as it stands, brings the work back: the tip is the first parent of the keep commit.
     sh(restoreCommand(runOf(harness).note), harness.repo)
     expect(sh(['show', `night-${run.id}-restored:USERS.txt`], harness.repo)).toBe("the user's own work\n")

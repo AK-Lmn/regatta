@@ -304,6 +304,9 @@ describe('discarding keeps a copy of the run work', () => {
     expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
     // The branch stays: the run was stopped and discarded, not merged, so its commit is on no other ref.
     expect(regattaBranches(h.repo)).toEqual([run.branch])
+    // The branch alone would save the work too, so delete it here, as the note offers: what follows
+    // proves the parked ref alone keeps it.
+    sh(['branch', '-D', run.branch!], h.repo)
     // Everything git would have given back by itself is gone: every reflog is expired, then every unreachable object.
     sh(['reflog', 'expire', '--expire=now', '--all'], h.repo)
     sh(['gc', '--prune=now', '--quiet'], h.repo)

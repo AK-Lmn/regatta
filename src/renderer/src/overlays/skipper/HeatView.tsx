@@ -281,7 +281,7 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
                   ))}
               {(
                 <Button variant="subtle" size="sm" data-testid="heat-discard" disabled={busy} onClick={() => void discard()}>
-                  Discard
+                  {heat.leftovers ? 'Try removing again' : 'Discard'}
                 </Button>
               )}
             </div>}
@@ -290,8 +290,18 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
       )}
 
       {['cancelled', 'error'].includes(heat.status) && <div className="px-6 py-4">
-        <Button variant="subtle" size="sm" data-testid="heat-discard" disabled={busy} onClick={() => void discard()}>Discard</Button>
+        <Button variant="subtle" size="sm" data-testid="heat-discard" disabled={busy} onClick={() => void discard()}>
+          {heat.leftovers ? 'Try removing again' : 'Discard'}
+        </Button>
       </div>}
+
+      {heat.status === 'merged' && heat.leftovers && (
+        <div className="px-6 pb-4">
+          <Button variant="subtle" size="sm" data-testid="heat-discard" disabled={busy} onClick={() => void discard()}>
+            Try removing again
+          </Button>
+        </div>
+      )}
 
       {merged && (
         <div className="px-6 pb-4">

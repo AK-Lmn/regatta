@@ -2064,9 +2064,10 @@ export async function repairTrashedWorktree(entryDir: string, loadedMeta?: Trash
  *
  * A temporary (`disposable: true`) worktree is removed with `git worktree remove --force` once its
  * identity is confirmed. A lane worktree is never deleted here and never moved while a program is
- * running inside it (`inUseInside`; when that cannot be told, it stays too): after `keepWorktreeHistory`
- * parks
- * every commit it could be the last holder of under `refs/regatta/discarded/`, the worktree is
+ * running inside it (`inUseInside`, asked once after the ownership checks and again directly before
+ * the move, because a program can start in between; when that cannot be told, it stays too): after
+ * `keepWorktreeHistory` parks every commit it could be the last holder of under
+ * `refs/regatta/discarded/`, the worktree is
  * locked in git with reason `"In Regatta's trash"`, the whole folder is moved into
  * `<worktreesDir>/.regatta-trash/<entry>/<name>` with a single `renameSync`, and `git worktree repair`
  * keeps git pointing at the new path so its branch stays checked out there until the user empties
@@ -2118,14 +2119,14 @@ export async function trashOwnedWorktree(record: OwnedWorktree): Promise<Worktre
   // lane stays where it is and the reason says so; the caller can try again once it is gone.
   // (Temporary worktrees above are the documented exception: they are never shown and are
   // force-removed once their identity is confirmed.)
-  const users = await inUseInside(target)
-  if (users.length > 0) {
-    return keep(
+  const keptByUsers = (users: string[]): WorktreeRetirement =>
+    keep(
       users[0] === COULD_NOT_CHECK
         ? `${path} was kept: Regatta could not check for running programs.`
         : `${path} was kept: it is in use by ${users.join(', ')}.`
     )
-  }
+  const users = await inUseInside(target)
+  if (users.length > 0) return keptByUsers(users)
 
   const parsedIdentity = parseWorktreeIdentity(record.identity)
   const idGit = resolveIdentityGitFolder(record.identity)
@@ -2245,6 +2246,19 @@ export async function trashOwnedWorktree(record: OwnedWorktree): Promise<Worktre
       cleanupFailedEntry()
       return { ...keep(`${path} was kept: ${errorText(err)}`), keepRef }
     }
+  }
+
+  // Ask who is inside once more, directly before the move: a program may have started in the lane
+  // while the steps above ran (each git step can take seconds), and the first check is then stale.
+  // What is found now keeps the lane with the same sentence, and undoes what the steps before did
+  // exactly as the other kept exits do: the lock is released, the entry folder removed, and the
+  // parked commits stay (keepRef), which loses nothing.
+  const usersNow = await inUseInside(target)
+  if (usersNow.length > 0) {
+    await tryGit(['worktree', 'unlock', target], effectiveRoot).catch(() => null)
+    cleanupFailedEntry()
+    if (!pathStillThere(target)) return { status: 'gone', reason: null, keepRef }
+    return { ...keptByUsers(usersNow), keepRef }
   }
 
   try {

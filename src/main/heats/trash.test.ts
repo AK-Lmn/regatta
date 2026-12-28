@@ -23,7 +23,7 @@ import {
   writeSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { supportsRelativeWorktrees } from '../../../test/git-features'
 
@@ -54,6 +54,24 @@ vi.mock('node:fs', async (orig) => {
     rmSync: (path: string, opts?: Parameters<typeof actual.rmSync>[1]) => {
       rmHook.fire?.(String(path))
       return actual.rmSync(path, opts)
+    }
+  }
+})
+// Hook on processesInside, so a test can start a program at the exact moment an in-use check
+// answers. Every call passes through untouched unless a test sets `procHook.afterCheck`.
+const procHook = vi.hoisted(() => ({
+  calls: 0,
+  afterCheck: null as null | ((call: number) => void | Promise<void>)
+}))
+vi.mock('./procgroup', async (orig) => {
+  const actual = await orig<typeof import('./procgroup')>()
+  return {
+    ...actual,
+    processesInside: async (...a: Parameters<typeof actual.processesInside>) => {
+      const out = await actual.processesInside(...a)
+      procHook.calls += 1
+      await procHook.afterCheck?.(procHook.calls)
+      return out
     }
   }
 })
@@ -319,6 +337,123 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
     const moved = await trashOwnedWorktree(record)
     expect(moved.status).toBe('trashed')
     expect(readFileSync(join(moved.trashPath!, 'append.log'), 'utf8')).toBe('before-move\nwhile-kept\n')
+  })
+
+  it('asks again right before the move and keeps a lane a program started in while the move was prepared', async () => {
+    const { repo, worktreesDir, path, record } = await makeLane('recheck-lane')
+    const readyFile = join(path, 'child-ready')
+    let child: ChildProcess | null = null
+    procHook.calls = 0
+    procHook.afterCheck = async (call) => {
+      // The first check answered "nobody inside". A program starts now, while the move is being
+      // prepared: the check directly before the rename must see it and keep the lane.
+      if (call !== 1 || child) return
+      child = spawn(
+        process.execPath,
+        ['-e', 'require("node:fs").writeFileSync("child-ready", "ready"); setInterval(() => {}, 1000)'],
+        { cwd: path, stdio: 'ignore' }
+      )
+      children.push(child)
+      while (!existsSync(readyFile)) await new Promise((r) => setTimeout(r, 15))
+    }
+    try {
+      const kept = await trashOwnedWorktree(record)
+      expect(kept.status).toBe('kept')
+      expect(kept.reason).toContain('is in use by')
+      expect(kept.reason).toContain(String(child!.pid))
+      expect(existsSync(path)).toBe(true)
+      // What the steps before did is undone as the other kept exits undo it: no lock and no entry
+      // folder left behind, and the parked commits stay (keepRef), which loses nothing.
+      expect(sh(['worktree', 'list', '--porcelain'], repo).split('\n')).not.toContain('locked')
+      expect(readdirSync(join(worktreesDir, TRASH_DIR_NAME))).toEqual([])
+      expect(kept.keepRef).toMatch(/^refs\/regatta\//)
+    } finally {
+      procHook.afterCheck = null
+      if (child) {
+        const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
+        try {
+          process.kill(child.pid!, 'SIGKILL')
+        } catch {
+          // Already gone.
+        }
+        await exited
+      }
+    }
+    // Once the program is gone, the same call moves the lane.
+    const moved = await trashOwnedWorktree(record)
+    expect(moved.status).toBe('trashed')
+  })
+
+  it('keeps an open file and a running program working when they start between the last check and the move', async () => {
+    const { path, record } = await makeLane('live-fd-lane')
+    const logPath = join(path, 'append.log')
+    writeFileSync(logPath, 'before-move\n')
+    const readyFile = join(path, 'child-ready')
+    let fd: number | null = null
+    let child: ChildProcess | null = null
+    let childReady = false
+    // The rename hook fires directly before the move, after the last in-use check: an open file and
+    // a program appear in the one window where a move under them can still happen, and the rename
+    // itself must not disturb either.
+    rmHook.other = (op, from) => {
+      if (op !== 'rename' || resolve(from) !== resolve(path) || child) return
+      child = spawn(
+        process.execPath,
+        [
+          '-e',
+          'const fs = require("node:fs"); fs.writeFileSync("child-ready", "ready");' +
+            ' const t = setInterval(() => { if (fs.existsSync("child-go")) { fs.writeFileSync("created-after-trash.txt", "from-child\\n"); clearInterval(t); process.exit(0) } }, 20)'
+        ],
+        { cwd: path, stdio: 'ignore' }
+      )
+      children.push(child)
+      // Wait until the child really has its current folder inside the lane: the ready file is
+      // written relative to that folder. The child is a separate process and runs while this spins.
+      const until = Date.now() + 15000
+      while (!existsSync(readyFile) && Date.now() < until) {
+        // Busy wait, so the rename cannot happen before the child is in place.
+      }
+      childReady = existsSync(readyFile)
+      fd = openSync(logPath, 'a')
+    }
+    try {
+      const res = await trashOwnedWorktree(record)
+      expect(res.status).toBe('trashed')
+      expect(childReady).toBe(true)
+      const trashed = res.trashPath!
+      // The open descriptor still writes into the same file, now in the trash.
+      writeSync(fd!, 'after-move\n')
+      fsyncSync(fd!)
+      expect(readFileSync(join(trashed, 'append.log'), 'utf8')).toBe('before-move\nafter-move\n')
+      // The child's current folder moved with the lane: signalled through the trashed path, it
+      // writes relative to its folder, now in the trash.
+      writeFileSync(join(trashed, 'child-go'), 'go')
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('child did not exit in time')), 5000)
+        child.once('exit', (code) => {
+          clearTimeout(timeout)
+          expect(code).toBe(0)
+          resolve()
+        })
+      })
+      expect(readFileSync(join(trashed, 'created-after-trash.txt'), 'utf8')).toBe('from-child\n')
+    } finally {
+      rmHook.other = null
+      if (fd !== null) {
+        try {
+          closeSync(fd)
+        } catch {
+          // Already closed.
+        }
+      }
+      if (child) {
+        try {
+          process.kill(child.pid!, 'SIGKILL')
+        } catch {
+          // Already gone.
+        }
+      }
+    }
   })
 
   it('repairs git pointers so git worktree list shows trashPath and locked, branch -D refuses, and git status works inside trashPath', async () => {

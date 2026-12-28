@@ -678,6 +678,42 @@ describe('what a heat keeps instead of removing (round 3)', () => {
     expect(branches(harness.repo)).toEqual([])
   }, 60000)
 
+  it('offers to try again on a merged heat that kept a lane, clears the old reason when it worked, and stops claiming the lane for Storage', async () => {
+    let pid = 0
+    const leaves = (cwd: string): void => {
+      finished(cwd)
+      pid = leaveSleeper(cwd)
+    }
+    const harness = makeHarness(['claude', 'codex'], { claude: { delayMs: 60, write: leaves }, codex: SCENARIOS['noChange']! })
+    const id = await decideHeat(harness, ['claude', 'codex'])
+    const lane = laneOf(heat(harness, id), 'claude')
+
+    // The merge goes through, but the lane is kept: the sleeper still runs inside it.
+    const result = await harness.engine.merge(id, lane.id)
+    expect(result.summary).toContain('is in use by')
+    const merged = heat(harness, id)
+    expect(merged.status).toBe('merged')
+    // The heat says it still owns something, so the card can offer to try removing it again.
+    expect(merged.leftovers).toBe(true)
+    expect(harness.emitted.at(-1)?.leftovers).toBe(true)
+    const keptReason = merged.notes?.find((note) => note.includes('is in use by'))
+    expect(keptReason).toBeTruthy()
+    // The engine runs nothing in the kept lane any more, so Storage is not told it is busy: it may
+    // list the lane, and its own checks decide there.
+    expect(harness.engine.busyPaths()).not.toContain(lane.worktree!)
+
+    // The retry moves the lane once the program is gone, and the old reason is cleared from the heat.
+    killSleepers()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await harness.engine.discard(id)
+    const after = heat(harness, id)
+    expect(existsSync(lane.worktree!)).toBe(false)
+    expect(after.leftovers).toBe(false)
+    expect(after.notes ?? []).not.toContain(keptReason)
+    expect(after.notes?.some((note) => note.includes("Moved its worktree to Regatta's trash"))).toBe(true)
+    expect(alive(pid)).toBe(false)
+  }, 60000)
+
   it('refuses to merge or discard when the repository identity cannot be read, and recovers when it can', async () => {
     const { harness, id, lane } = await winnerHeat()
     const headFile = join(harness.repo, '.git', 'HEAD')
