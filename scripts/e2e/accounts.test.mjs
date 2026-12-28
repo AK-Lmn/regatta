@@ -53,15 +53,12 @@ export default async function accounts() {
     await win.waitForSelector(claudeWorkSel, { timeout: 8000 })
     const rows = await win.locator('[data-testid^=account-row-claude]').count()
     t.check('Work account appears in list', rows === 2)
-    // Close the settings overlay first (Escape), then close the new pane if one opened
+    // Close the settings overlay first (Escape), then close the new pane
     await win.keyboard.press('Escape')
-    await win.waitForTimeout(500)
-    const panes = await win.locator('[data-testid=pane]').count()
-    if (panes > 0) {
-      // Close the first pane's close button
-      await win.locator('[data-testid=pane]').first().locator('[aria-label="Close pane"]').click()
-      await win.waitForTimeout(500)
-    }
+    // A pane that is still starting would ask before it closes.
+    await t.waitForState(0, 'idle', 30000)
+    await win.locator('[data-testid=pane]').first().locator('[aria-label="Close pane"]').click()
+    await win.waitForSelector('[data-testid=pane]', { state: 'detached', timeout: 8000 })
     await t.shot('02-added-work')
   })
 

@@ -2,6 +2,7 @@
 // print canned text, exit with set codes, and log every argument list they were called with.
 // No real CLI, no login, no logout, no token.
 
+import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,7 +42,7 @@ function box(services: Record<string, string>, extraEnv: Record<string, string> 
 }
 
 function deps(b: Box, overrides: Partial<ServicesDeps> = {}): ServicesDeps {
-  return { env: () => b.env, home: b.home, now: () => NOW, timeoutMs: 500, ...overrides }
+  return { env: () => b.env, home: b.home, now: () => NOW, ...overrides }
 }
 
 /** Argument lists the fake scripts were called with, for example ["gh --version"]. */
@@ -150,7 +151,8 @@ exit 1`
 
 const ALL_IDS: ServiceStatus['id'][] = ['gh', 'glab', 'stripe', 'wrangler', 'supabase', 'vercel', 'shopify']
 
-describe('checkServices', () => {
+// The checks have the time they have in the app: macOS can take seconds to start a script for the first time.
+describe('checkServices', { timeout: 60_000 }, () => {
   it('lists all seven in order when nothing is installed, and runs nothing', async () => {
     const b = box({})
     const list = await checkServices(deps(b))
@@ -272,7 +274,9 @@ exit 1` })
 
   it('gives unknown for a script that hangs past the timeout, and leaves the others alone', async () => {
     const b = box({ gh: GH_SIGNED_IN, vercel: VERCEL_HANGS })
-    const list = await checkServices(deps(b))
+    // Started once before, so that the short limit meets only the script that hangs.
+    for (const name of ['gh', 'vercel']) execFileSync(join(b.env['PATH']!, name), ['--version'], { env: b.env })
+    const list = await checkServices(deps(b, { timeoutMs: 2000 }))
     const vercel = byId(list, 'vercel')
     expect(vercel.installed).toBe(true)
     expect(vercel.version).toBe('54.3.0')
