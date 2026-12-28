@@ -234,7 +234,7 @@ describe('RelayService: continue in another agent', () => {
     // The old pane keeps its card until the brief has arrived.
     expect(s.get('aaa')?.limit).not.toBeNull()
 
-    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'), { timeout: 5000 })
     // The old pane forgets its limit once the brief is there, so its card goes away.
     expect(s.get('aaa')?.limit).toBeNull()
     expect(emitted.at(-1)).toBeNull()
@@ -296,7 +296,7 @@ exec '${realGit}' "$@"
       const s = fakeSessions([{ ...session('aaa', LIMIT), cwd: repo }])
       const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
       await relay.continueIn('aaa', 'codex')
-      await vi.waitFor(() => expect(s.written.map((w) => w.text).join('')).toContain('\n M a.txt\n M b.txt\n'))
+      await vi.waitFor(() => expect(s.written.map((w) => w.text).join('')).toContain('\n M a.txt\n M b.txt\n'), { timeout: 5000 })
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
@@ -313,7 +313,7 @@ exec '${realGit}' "$@"
     expect(s.get('aaa')?.limit).not.toBeNull()
     s.notReady.delete('new01')
     await moving
-    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'), { timeout: 5000 })
     const typed = s.written.map((w) => w.text).join('')
     expect(typed).toContain('Carry on from here.')
     expect(s.get('aaa')?.limit).toBeNull()
@@ -378,12 +378,40 @@ exec '${realGit}' "$@"
     // The user answers the question; keys typed while waiting do not cancel the brief.
     s.onUserInput?.('new01')
     s.get('new01')!.status = { state: 'idle', since: Date.now(), reason: 'at its prompt', source: 'output' }
-    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'), { timeout: 5000 })
     const typed = s.written.map((w) => w.text).join('')
     expect(typed).toContain('Carry on from here.')
     expect(s.get('aaa')?.limit).toBeNull()
     expect(s.notices).toEqual([])
   })
+
+  it('lets a second question come up after the answer to the first one', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.newStatus = { state: 'waiting', since: Date.now(), reason: 'press Enter to continue', source: 'output' }
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    await relay.continueIn('aaa', 'codex')
+    const info = s.get('new01')!
+    s.onUserInput?.('new01')
+    info.status = { state: 'working', since: Date.now(), reason: 'answered', source: 'input' }
+    await new Promise((done) => setTimeout(done, 150))
+    info.status = { state: 'waiting', since: Date.now(), reason: 'asked for permission', source: 'output' }
+    await new Promise((done) => setTimeout(done, 700))
+    expect(s.written).toEqual([])
+    info.status = { state: 'idle', since: Date.now(), reason: 'at its prompt', source: 'output' }
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'), { timeout: 5000 })
+    expect(s.written).toHaveLength(2)
+  })
+
+  it('sends the brief to an agent whose first screen says nothing', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.newStatus = { state: 'starting', since: Date.now(), reason: 'launched', source: 'process' }
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 1000 })
+    await relay.continueIn('aaa', 'codex')
+    await new Promise((done) => setTimeout(done, 1500))
+    expect(s.written).toEqual([])
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'), { timeout: 10_000 })
+    expect(s.notices).toEqual([])
+  }, 20_000)
 
   it('counts only the time a pane is not waiting towards the ceiling', async () => {
     const s = fakeSessions([session('aaa', LIMIT)])
@@ -407,7 +435,7 @@ exec '${realGit}' "$@"
     const s = fakeSessions([session('aaa', LIMIT)])
     const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
     await relay.continueIn('aaa', 'codex')
-    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'), { timeout: 5000 })
     // The brief is one write, and the Enter comes after it, never before.
     expect(s.written.map((w) => w.text)).toEqual([expect.stringContaining('Carry on from here.'), '\r'])
     expect(s.written.every((w) => w.fromUser === false)).toBe(true)
@@ -418,12 +446,13 @@ exec '${realGit}' "$@"
     s.hold = true
     const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
     await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.held).toHaveLength(1), { timeout: 5000 })
     await new Promise((done) => setTimeout(done, 500))
     // The brief still waits in the queue, so no Enter may have been written after it.
     expect(s.written).toEqual([])
     expect(s.held.map((h) => h.data)).toEqual([expect.stringContaining('Carry on from here.')])
     s.release()
-    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'), { timeout: 5000 })
     expect(s.written.map((w) => w.text)).toEqual([expect.stringContaining('Carry on from here.'), '\r'])
   })
 
@@ -450,7 +479,7 @@ exec '${realGit}' "$@"
       const s = fakeSessions([from])
       const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
       await relay.continueIn('aaa', 'codex')
-      await vi.waitFor(() => expect(s.written.map((w) => w.text).join('')).toContain('session-file.txt'))
+      await vi.waitFor(() => expect(s.written.map((w) => w.text).join('')).toContain('session-file.txt'), { timeout: 5000 })
       const typed = s.written.map((w) => w.text).join('')
       expect(typed).toContain('session-file.txt')
       expect(typed).toContain('base.txt')

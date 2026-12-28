@@ -19,6 +19,10 @@ const GIT_TIMEOUT_MS = 5_000
 
 /** How long a fresh pane gets to open its input (its own switch to bracketed paste) before the brief is given up on. */
 const READY_TIMEOUT_MS = 30_000
+/** An open input must stay one for this long. An answered question can be on its way out, or another one on its way in. */
+const SETTLE_MS = 400
+/** The same while nobody could tell yet what the first screen shows. */
+const STARTING_SETTLE_MS = 4_000
 
 export interface RelayDeps {
   sessions: SessionManager
@@ -208,14 +212,11 @@ export class RelayService {
   }
 
   /**
-   * Sends the carry-over brief as ONE paste, once the new agent has switched bracketed paste on
-   * and is not waiting for an answer. That switch is the agent's own sign that its input is ready,
-   * not a guess; a pane whose status is "waiting" shows a question (a trust question, a sign-in),
-   * and pasting the brief there would answer it. An agent that never switches it on gets nothing
-   * typed: a raw multi-line brief would reach it as loose lines, each with its own Enter, and work
-   * would start on half a brief. Instead the user is told in the pane
-   * and keeps the brief there. Enter is pressed only after the text has gone out, also when the
-   * text waited in the input queue. The old pane's card is dropped only once the brief arrived.
+   * Sends the carry-over brief as ONE paste, once the new agent has switched bracketed paste on,
+   * its own sign that its input is ready. An agent that never does gets nothing typed: a raw brief
+   * would reach it as loose lines, each with its own Enter. Instead the user is told in the pane and
+   * keeps the brief there. Enter is pressed only after the text has gone out, also when the text
+   * waited in the input queue. The old pane's card is dropped only once the brief arrived.
    */
   private async deliverBrief(fromId: string, id: string, agentName: string, brief: string): Promise<void> {
     const plan: HandoverPlan = { cancelled: false, closed: false }
@@ -255,31 +256,28 @@ export class RelayService {
   }
 
   /**
-   * Waits for the agent's own switch to bracketed paste on a screen that is not a question, or for
-   * the pane to close, the user to type, or the ceiling. Ready means three things: the agent has
-   * shown its first screen (no longer "starting", where nobody knows what is on it yet), that
-   * screen is not a question ("waiting": pasting the brief there would answer it), and bracketed
-   * paste is on. Time the pane spends "waiting" does not count towards the ceiling: the brief goes
-   * out after the question is answered, whenever that is.
+   * Waits until the agent has switched bracketed paste on and shows no question, for a moment without a break.
+   * Pasting the brief into a question (a trust question, a sign-in) would answer it. The time a question stands
+   * there does not count towards the ceiling: the brief goes out after the answer, whenever that is.
    */
   private waitForInput(id: string, plan: HandoverPlan): Promise<'ready' | 'closed' | 'cancelled' | 'timeout'> {
     const ceiling = this.deps.readyCeilingMs ?? READY_TIMEOUT_MS
     return new Promise((done) => {
-      // Only time the pane is not waiting counts towards the ceiling.
       let counted = 0
+      let openFor = 0
       let last = Date.now()
       const check = (): void => {
         const now = Date.now()
-        const info = this.deps.sessions.get(id)
-        const state = info?.status.state
-        const waiting = state === 'waiting'
-        if (!waiting) counted += now - last
+        const passed = now - last
         last = now
-        if (plan.closed) { done('closed'); return }
+        const state = this.deps.sessions.get(id)?.status.state
+        if (plan.closed || !state) { done('closed'); return }
         if (plan.cancelled) { done('cancelled'); return }
-        if (!info || !state) { done('closed'); return }
-        if (this.deps.sessions.pasteReady(id) && state !== 'waiting' && state !== 'starting') { done('ready'); return }
-        if (counted >= ceiling) { done('timeout'); return }
+        if (state !== 'waiting') counted += passed
+        const open = state !== 'waiting' && this.deps.sessions.pasteReady(id)
+        openFor = open ? openFor + passed : 0
+        if (open && openFor >= (state === 'starting' ? STARTING_SETTLE_MS : SETTLE_MS)) { done('ready'); return }
+        if (!open && counted >= ceiling) { done('timeout'); return }
         setTimeout(check, 100)
       }
       check()
