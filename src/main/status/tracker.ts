@@ -12,6 +12,7 @@
 
 import type { AgentKind, SessionState, SessionStatus, SignalSource } from '../../shared/types'
 import { hasVisibleText } from './ansi'
+import { openDialog } from './dialogs'
 import { looksLikeAgentPrompt, looksLikeShellPrompt, matchWaiting, matchWorking } from './patterns'
 
 export interface TrackerOptions {
@@ -42,6 +43,9 @@ export class StatusTracker {
   /** Text of the question currently shown, and of the last question the user answered. */
   private liveQuestion: string | null = null
   private answeredQuestion: string | null = null
+  /** The same for a dialog that is known row by row (dialogs.ts). */
+  private liveDialog: string | null = null
+  private answeredDialog: string | null = null
   private readonly now: () => number
   private readonly quietAfterMs: number
   private readonly submitWindowMs: number
@@ -122,9 +126,18 @@ export class StatusTracker {
     const lastLine = filled[filled.length - 1]?.text ?? ''
     this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
 
+    // A dialog can stay on screen for a moment after the answer. Once it is gone, the same words are a new question.
+    const dialog = openDialog(
+      this.agent,
+      recent.map((r) => r.text)
+    )
+    this.liveDialog = dialog?.text ?? null
+    if (!dialog) this.answeredDialog = null
+    else if (dialog.text !== this.answeredDialog) return this.set('waiting', dialog.label, 'output')
+
     // The lowest question on screen is live if the cursor sits on it, or if nobody answered it
     // and the agent has not started working again below it.
-    for (let k = recent.length - 1; k >= 0; k--) {
+    for (let k = dialog ? -1 : recent.length - 1; k >= 0; k--) {
       const line = recent[k]!
       const pattern = matchWaiting(line.text)
       if (!pattern) continue
@@ -168,7 +181,8 @@ export class StatusTracker {
     this.lastSubmitAt = this.now()
     const s = this.status.state
     if (s === 'waiting') {
-      this.answeredQuestion = this.liveQuestion
+      if (this.liveDialog !== null) this.answeredDialog = this.liveDialog
+      else this.answeredQuestion = this.liveQuestion
       return this.set('working', 'answered', 'input')
     }
     if (this.agent === 'shell') return null
