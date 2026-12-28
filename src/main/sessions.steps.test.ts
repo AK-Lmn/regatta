@@ -172,6 +172,42 @@ describe('something written that the agent did not get yet', () => {
   })
 })
 
+describe('multiline paste', () => {
+  it('keeps the draft until Enter and waits for its snapshot only then', async () => {
+    const gate = deferred()
+    const { manager, steps } = setup(agent('codex', 'notify'), () => gate.promise)
+    const { id } = await manager.create({ agent: 'codex', cols: 80, rows: 24 })
+    const pty = ptys[0]!
+    const chunks = ['\x1b[20', '0~fix it\r', 'keep tests\x1b[201', '~']
+    for (const chunk of chunks) manager.write(id, chunk)
+    await flush()
+    expect(steps.start).not.toHaveBeenCalled()
+    expect(pty.write.mock.calls.flat()).toEqual(chunks)
+    expect(manager.get(id)).toMatchObject({ draft: true, status: { state: 'starting' } })
+    expect(manager.lastPrompt(id)).toBe('')
+    manager.write(id, '\r')
+    await flush()
+    expect(steps.start.mock.calls[0]?.[3]).toBe('fix it\nkeep tests')
+    expect(pty.write.mock.calls.flat()).toEqual(chunks)
+    gate.resolve()
+    await vi.waitUntil(() => manager.get(id)?.draft === false)
+    expect(pty.write.mock.calls.flat()).toEqual([...chunks, '\r'])
+    expect(manager.lastPrompt(id)).toBe('fix it\nkeep tests')
+    expect(steps.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('distinguishes a final Enter in the same write from pasted line breaks', async () => {
+    const { manager, steps } = setup(agent('gemini', 'output'), () => {})
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    const data = 'prefix \x1b[200~one\r\ntwo\nthree\x1b[201~!\r'
+    manager.write(id, data)
+    await flush()
+    expect(manager.lastPrompt(id)).toBe('prefix one\ntwo\nthree!')
+    expect(steps.start).toHaveBeenCalledTimes(1)
+    expect(ptys[0]!.write).toHaveBeenCalledWith(data)
+  })
+})
+
 describe('step names from terminal input', () => {
   it.each([
     { chunks: ['fix\x1b[D\x1b[A it\r'], name: 'fix it' },
@@ -309,7 +345,7 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     expect(manager.broadcast([id], 'to\nall')).toBe(1)
     await flush()
     expect(written()).toEqual(['two'])
-    await new Promise((r) => setTimeout(r, 150))
+    await new Promise((r) => setTimeout(r, 250))
     gate.resolve()
     await vi.waitUntil(() => written().length === 9)
     expect(written()).toEqual(['two', ...pieces, 'to\nall', '\r'])

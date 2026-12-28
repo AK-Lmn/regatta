@@ -4,6 +4,8 @@
 export interface HeldKey {
   text: string
   at: number
+  pasting?: boolean
+  pastedCR?: boolean
 }
 
 /** A whole sequence: ESC [ numbers letter (arrows, Delete, paste marks) or ESC O letter (arrows, Home, End, F1 to F4). */
@@ -16,19 +18,39 @@ const REPORT_START = /\x1b(?:\[M[^\x00-\x1f]{0,2}|[\]P][ -~]{0,1024}\x1b?)$/y
 
 /** The parts of one key press arrive together. Whatever comes later was typed after the Escape key. */
 const SPLIT_MS = 50
+/**
+ * A paste can arrive in several writes, so it stays open much longer than one key press.
+ * A lost closing marker must still not swallow the line breaks of later writes for good.
+ * 1000 ms covers slow chunked pastes on a cold machine yet recovers before a user notices.
+ */
+const PASTE_IDLE_MS = 1000
 
-/** Removes key sequences from terminal input, also when one is split over several writes. */
+/**
+ * How long after the text Enter is pressed, so a TUI sees a submit and not a paste. Text of several lines goes in as
+ * a paste, and Claude Code 2.1.100 ignores Enter for 100 ms after one.
+ */
+export function enterDelay(text: string): number {
+  return /[\r\n]/.test(text) ? 200 : 80
+}
+
+/** Removes key sequences, including split ones. CR means submit, LF is a line inside a paste. */
 export function typedText(held: HeldKey, data: string, now: number): string {
   let out = ''
   let input = data
   if (held.text && now - held.at <= SPLIT_MS) input = held.text + data
   else out = held.text.slice(1)
   held.text = ''
+  // xterm sends a paste in one piece with its marks, so a line break that comes alone is the Enter key.
+  if (held.pasting && (now - held.at > PASTE_IDLE_MS || /^\x1b?[\r\n]$/.test(data))) held.pasting = held.pastedCR = false
 
   let i = 0
   while (i < input.length) {
     if (input[i] !== '\x1b') {
-      out += input[i++]
+      const ch = input[i++]!
+      if (held.pasting) {
+        if (!(held.pastedCR && ch === '\n')) out += ch === '\r' ? '\n' : ch
+        held.pastedCR = ch === '\r'
+      } else out += ch === '\n' ? '\r' : ch
       continue
     }
     REPORT_AT.lastIndex = REPORT_START.lastIndex = i
@@ -45,6 +67,10 @@ export function typedText(held: HeldKey, data: string, now: number): string {
     KEY.lastIndex = KEY_START.lastIndex = i
     const key = KEY.exec(input)
     if (key) {
+      if (key[0] === '\x1b[200~' || key[0] === '\x1b[201~') {
+        held.pasting = key[0] === '\x1b[200~'
+        held.pastedCR = false
+      }
       i += key[0].length
       continue
     }
@@ -58,6 +84,7 @@ export function typedText(held: HeldKey, data: string, now: number): string {
     if (i + 2 === input.length && afterEscape >= 0x20 && afterEscape < 0x7f) break
     i++ // The Escape key itself. The text after it counts.
   }
+  if (held.pasting) held.at = now
   return out
 }
 
