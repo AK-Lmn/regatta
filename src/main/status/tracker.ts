@@ -193,9 +193,9 @@ export class StatusTracker {
   }
 
   /** The user typed into the pane, or it got another size (no data). Enter counts as a submit. */
-  onInput(data: string): SessionStatus | null {
+  onInput(data: string, submit = /[\r\n]/.test(data)): SessionStatus | null {
     if (this.isFinal()) return null
-    if (!/[\r\n]/.test(data)) {
+    if (!submit) {
       this.touchedAt = this.now()
       return null
     }
