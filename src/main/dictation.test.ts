@@ -465,9 +465,30 @@ describe('download', () => {
       const status = await pending
       expect(status.error).toMatch(/cancelled/)
       expect(status.download).toBeNull()
-      // A second download can start now.
-      const second = dictation.download('large-v3-turbo-q5_0')
-      await expect(second).resolves.toBeDefined()
+      // Swap in a fetch that completes, so the second download can finish.
+      vi.stubGlobal('fetch', (): Promise<Response> => {
+        const chunk = new Uint8Array(11 * 1024 * 1024)
+        return Promise.resolve({
+          ok: true,
+          headers: new Headers({ 'Content-Length': String(chunk.byteLength) }),
+          body: {
+            getReader: () => {
+              let sent = false
+              return {
+                read: () => {
+                  if (sent) return Promise.resolve({ done: true, value: undefined })
+                  sent = true
+                  return Promise.resolve({ done: false, value: chunk })
+                },
+                cancel: () => Promise.resolve()
+              }
+            }
+          }
+        } as unknown as Response)
+      })
+      // A second download can start and finish now.
+      const second = await dictation.download('large-v3-turbo-q5_0')
+      expect(second.error).toBeNull()
     } finally {
       vi.unstubAllGlobals()
     }
@@ -503,9 +524,30 @@ describe('download', () => {
       expect(cancelCalled).toBe(true)
       expect(status.error).toMatch(/cancelled/)
       expect(status.download).toBeNull()
-      // A second download can start now.
-      const second = dictation.download('large-v3-turbo-q5_0')
-      await expect(second).resolves.toBeDefined()
+      // Swap in a fetch that completes, so the second download can finish.
+      vi.stubGlobal('fetch', (): Promise<Response> => {
+        const chunk = new Uint8Array(11 * 1024 * 1024)
+        return Promise.resolve({
+          ok: true,
+          headers: new Headers({ 'Content-Length': String(chunk.byteLength) }),
+          body: {
+            getReader: () => {
+              let sent = false
+              return {
+                read: () => {
+                  if (sent) return Promise.resolve({ done: true, value: undefined })
+                  sent = true
+                  return Promise.resolve({ done: false, value: chunk })
+                },
+                cancel: () => Promise.resolve()
+              }
+            }
+          }
+        } as unknown as Response)
+      })
+      // A second download can start and finish now.
+      const second = await dictation.download('large-v3-turbo-q5_0')
+      expect(second.error).toBeNull()
     } finally {
       vi.unstubAllGlobals()
     }
