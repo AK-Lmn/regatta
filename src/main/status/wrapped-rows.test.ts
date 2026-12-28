@@ -19,7 +19,8 @@ describe('wrapped rows in a narrow pane', () => {
     const { text } = readRows(term.buffer.active, term.rows)
     const rows = text.split('\n').filter((r) => r.trim().length > 0)
     expect(rows).toHaveLength(2)
-    expect(rows[1]).toBe("Run shell command? (Y)es/(N)o/(S)kip all/(D)on't ask again [Yes]:")
+    // The blank after the colon is part of what aider prints.
+    expect(rows[1]!.trimEnd()).toBe("Run shell command? (Y)es/(N)o/(S)kip all/(D)on't ask again [Yes]:")
   })
 
   it('aider: reads the wrapped prompt at 40 columns through the real reader', async () => {
