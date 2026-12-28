@@ -4,6 +4,8 @@
 export interface HeldKey {
   text: string
   at: number
+  pasting?: boolean
+  pastedCR?: boolean
 }
 
 /** A whole sequence: ESC [ numbers letter (arrows, Delete, paste marks) or ESC O letter (arrows, Home, End, F1 to F4). */
@@ -17,18 +19,24 @@ const REPORT_START = /\x1b(?:\[M[^\x00-\x1f]{0,2}|[\]P][ -~]{0,1024}\x1b?)$/y
 /** The parts of one key press arrive together. Whatever comes later was typed after the Escape key. */
 const SPLIT_MS = 50
 
-/** Removes key sequences from terminal input, also when one is split over several writes. */
+/** Removes key sequences, including split ones. CR means submit, LF is a line inside a paste. */
 export function typedText(held: HeldKey, data: string, now: number): string {
   let out = ''
   let input = data
   if (held.text && now - held.at <= SPLIT_MS) input = held.text + data
   else out = held.text.slice(1)
   held.text = ''
+  // A lost closing marker must not swallow later Enter presses.
+  if (held.pasting && now - held.at > SPLIT_MS) held.pasting = held.pastedCR = false
 
   let i = 0
   while (i < input.length) {
     if (input[i] !== '\x1b') {
-      out += input[i++]
+      const ch = input[i++]!
+      if (held.pasting) {
+        if (!(held.pastedCR && ch === '\n')) out += ch === '\r' ? '\n' : ch
+        held.pastedCR = ch === '\r'
+      } else out += ch === '\n' ? '\r' : ch
       continue
     }
     REPORT_AT.lastIndex = REPORT_START.lastIndex = i
@@ -45,6 +53,10 @@ export function typedText(held: HeldKey, data: string, now: number): string {
     KEY.lastIndex = KEY_START.lastIndex = i
     const key = KEY.exec(input)
     if (key) {
+      if (key[0] === '\x1b[200~' || key[0] === '\x1b[201~') {
+        held.pasting = key[0] === '\x1b[200~'
+        held.pastedCR = false
+      }
       i += key[0].length
       continue
     }
@@ -58,6 +70,7 @@ export function typedText(held: HeldKey, data: string, now: number): string {
     if (i + 2 === input.length && afterEscape >= 0x20 && afterEscape < 0x7f) break
     i++ // The Escape key itself. The text after it counts.
   }
+  if (held.pasting) held.at = now
   return out
 }
 

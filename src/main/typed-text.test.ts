@@ -33,6 +33,13 @@ describe('typedText', () => {
     expect(read([...report, 'typed\r'])).toBe('typed\r')
   })
 
+  it('keeps pasted breaks distinct from submit keys across every split', () => {
+    const paste = '\x1b[200~one\r\ntwo\rthree\nfour\x1b[201~'
+    expect(read([...paste, '\r'])).toBe('one\ntwo\nthree\nfour\r')
+    expect(read([paste, '\n'])).toBe('one\ntwo\nthree\nfour\r')
+    expect(read(['\x1b[200~unfinished', '\r'], 1000)).toBe('unfinished\r')
+  })
+
   it('keeps text that only looks like the start of a key', () => {
     expect(read(['\x1bO', 'a\r'])).toBe('Oa\r')
     expect(read(['\x1b', 'O', 'p', 'e', 'n\r'])).toBe('Open\r')

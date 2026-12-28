@@ -30,6 +30,7 @@ function fakeSessions(
     lastPrompt: (id: string) => map.get(id)?.title === 'ask-me' ? 'fix the failing auth test' : '',
     screenText: (id: string) => (map.has(id) ? 'Test Agent 1.0\n> fix the tests\nDone. 21 tests pass.' : ''),
     size: (id: string) => (map.has(id) ? { cols: 120, rows: 30 } : { cols: 100, rows: 30 }),
+    paste: (id: string, data: string, fromUser = true) => manager.write(id, data, fromUser),
     write: (id: string, data: string, fromUser = true) => {
       manager.written.push({ id, text: data, fromUser })
     },

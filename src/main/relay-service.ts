@@ -193,7 +193,7 @@ export class RelayService {
 
   /** Types text, then presses Enter a moment later. */
   private type(id: string, text: string): void {
-    this.deps.sessions.write(id, text, false)
+    this.deps.sessions.paste(id, text, false)
     setTimeout(() => this.deps.sessions.write(id, '\r', false), ENTER_DELAY_MS)
   }
 
