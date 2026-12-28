@@ -50,6 +50,9 @@ export class StatusTracker {
   /** Text of the question currently shown, and of the last question the user answered. */
   private liveQuestion: string | null = null
   private answeredQuestion: string | null = null
+  /** How often the answered question stood on screen when it was answered, less what scrolled away since. */
+  private answeredCopies = 0
+  private visibleCopies = 0
   private readonly now: () => number
   private readonly quietAfterMs: number
   private readonly submitWindowMs: number
@@ -135,12 +138,11 @@ export class StatusTracker {
     if (this.answeredQuestion !== null && !recent.some((r) => r.text.trim().startsWith(this.answeredQuestion!))) {
       this.answeredQuestion = null
     }
-    // Only the highest copy of an answered question is the answered one. The same words on a row
-    // below it are a new question, which counts even while the answered copy is still visible.
-    let answeredRow = -1
-    if (this.answeredQuestion !== null) {
-      answeredRow = filled.find((r) => r.text.trim().startsWith(this.answeredQuestion!))?.row ?? -1
-    }
+    // Every copy that was there when the user answered is answered. One more copy below them is a new question.
+    const copies = (question: string | null): number =>
+      question === null ? 0 : filled.filter((r) => r.text.trim().startsWith(question)).length
+    this.answeredCopies = Math.min(this.answeredCopies, copies(this.answeredQuestion))
+    const asksAgain = copies(this.answeredQuestion) > this.answeredCopies
 
     // The lowest question on screen is live if the cursor sits on it, or if nobody answered it
     // and the agent has not started working again below it.
@@ -158,14 +160,16 @@ export class StatusTracker {
         continue
       }
       sawQuestion = true
-      if (this.questionIsLive(line.text, line.row, pattern, below, cursorRow, answeredRow)) {
+      if (this.questionIsLive(line.text, line.row, pattern, below, cursorRow, asksAgain)) {
         this.liveQuestion = line.text.trim()
+        this.visibleCopies = copies(this.liveQuestion)
         return this.set('waiting', pattern.label, 'output')
       }
       break
     }
-    if (!sawQuestion && hint && this.questionIsLive(hint.text, hint.row, hint.pattern, hint.below, cursorRow, answeredRow)) {
+    if (!sawQuestion && hint && this.questionIsLive(hint.text, hint.row, hint.pattern, hint.below, cursorRow, asksAgain)) {
       this.liveQuestion = hint.text.trim()
+      this.visibleCopies = copies(this.liveQuestion)
       return this.set('waiting', hint.pattern.label, 'output')
     }
 
@@ -200,6 +204,7 @@ export class StatusTracker {
     const s = this.status.state
     if (s === 'waiting') {
       this.answeredQuestion = this.liveQuestion
+      this.answeredCopies = this.visibleCopies
       return this.set('working', 'answered', 'input')
     }
     if (this.agent === 'shell') return null
@@ -302,8 +307,7 @@ export class StatusTracker {
   /**
    * A question on screen is live when the cursor sits on it, or when nobody answered it and the
    * agent has not started working again below it. A key hint footer below a question is part of
-   * the dialog, so only real work below counts as starting again. Only the highest copy of an
-   * answered question is suppressed; the same words below it are a new question.
+   * the dialog, so only real work below counts as starting again.
    */
   private questionIsLive(
     text: string,
@@ -311,12 +315,12 @@ export class StatusTracker {
     pattern: Pattern,
     below: string,
     cursorRow: number,
-    answeredRow: number
+    asksAgain: boolean
   ): boolean {
     const onCursor = row === cursorRow
     const resumed = (pattern.with ? matchBusy(below) : matchWorking(below)) !== null
     const answered =
-      this.answeredQuestion !== null && row === answeredRow && text.trim().startsWith(this.answeredQuestion)
+      this.answeredQuestion !== null && !asksAgain && text.trim().startsWith(this.answeredQuestion)
     return onCursor || (!resumed && !answered)
   }
 

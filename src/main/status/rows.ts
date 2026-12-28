@@ -17,7 +17,9 @@ export function readRows(buf: RowBuffer, rowCount: number): { text: string; curs
   const cursorY = buf.baseY + buf.cursorY
   for (let y = buf.viewportY; y < buf.viewportY + rowCount; y++) {
     const line = buf.getLine(y)
-    const text = line?.translateToString(true) ?? ''
+    // Keep the blank at the edge of a row that goes on below, or two words grow together.
+    const goesOn = y + 1 < buf.viewportY + rowCount && buf.getLine(y + 1)?.isWrapped === true
+    const text = line?.translateToString(!goesOn) ?? ''
     // A wrapped row continues the row above it; the first visible row cannot be joined.
     if (line?.isWrapped && lines.length > 0) lines[lines.length - 1] = lines[lines.length - 1]! + text
     else lines.push(text)

@@ -24,7 +24,7 @@ export const KEY_HINT_FOOTER = /esc to (?:interrupt|cancel)/i
  * What may stand before a question or a choice on a real dialog row: blanks, box lines,
  * a pointer, a number, or the marker a dialog puts in front of its title.
  */
-const DECOR = /[ \t\u2500-\u257f❯›>●○•△⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏0-9.)]/u
+const DECOR = /[ \t\u2500-\u257f❯›>●○△⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏0-9.)]/u
 
 /** True when only decoration stands before `at` in `row`. */
 function decorated(row: string, at: number): boolean {
@@ -39,7 +39,7 @@ function decoratedAt(row: string, re: RegExp): number {
 }
 
 /** OpenCode's action row allows only blanks, pointers and box lines around its choice words. */
-const ACTION_DECOR = /[ \t\u2500-\u257f❯›>●○•]/u
+const ACTION_DECOR = /[ \t\u2500-\u257f❯›>●○]/u
 const ACTION_WORDS = /^(?:allowonce|alwaysallow|reject)+$/i
 
 /** True when the row is nothing but OpenCode's choice words and the decoration around them. */

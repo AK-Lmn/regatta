@@ -918,6 +918,28 @@ describe('review repairs', () => {
     expect(status.state).toBe('waiting')
   })
 
+  it('aider: two answered copies of one question stay answered, a third one waits', () => {
+    const asked = 'Add src/a.ts to the chat? (Y)es/(N)o [Yes]:'
+    const s = new StatusTracker('aider', 'output', { now: () => 1_000_000 })
+    s.onInput('go\r')
+    s.onScreen(asked, 0)
+    s.onInput('y\r')
+    s.onScreen(`${asked} y\n${asked}`, 1)
+    expect(s.get().state).toBe('waiting')
+    s.onInput('y\r')
+    s.onScreen(`${asked} y\n${asked} y\nAdded src/a.ts to the chat`, 2)
+    expect(s.get().state).not.toBe('waiting')
+    s.onScreen(`${asked} y\nAdded src/a.ts to the chat`, 1)
+    expect(s.get().state).not.toBe('waiting')
+    s.onScreen(`${asked} y\nAdded src/a.ts to the chat\n${asked}`, 2)
+    expect(s.get().state).toBe('waiting')
+  })
+
+  it('gemini: an answer whose bullets name the question and the choice stays quiet', () => {
+    const status = run('gemini', 'output', { flow: 'idle', screen: '• Apply this change?\n• Allow once\nThese are the two texts.\n> ' })
+    expect(status.state).not.toBe('waiting')
+  })
+
   it('aider: one long row without the default is scanned in linear time', () => {
     // The old pattern scanned this row quadratically (337 ms here against 3 ms now).
     const row = '? (Y)es/(N)o '.repeat(7700)
