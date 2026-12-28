@@ -32,8 +32,8 @@ export const KEY_HINT_FOOTER = /esc to (?:interrupt|cancel)/i
  */
 const DECOR = /[ \t\u2500-\u257f❯›>●○△⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏0-9.)]/u
 
-/** What may stand after a question or a choice on a real dialog row: blanks and a closing box line. */
-const ROW_END = /[ \t\u2500-\u257f]*$/u
+/** What may stand after a question or a choice on a real dialog row: only blanks and a closing box line. */
+const ROW_END = /^[ \t\u2500-\u257f]*$/u
 
 /** True when only decoration stands before `at` in `row`. */
 function decorated(row: string, at: number): boolean {

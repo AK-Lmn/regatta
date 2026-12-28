@@ -54,7 +54,7 @@ describe('wrapped rows in a narrow pane', () => {
     const rows = text.split('\n').filter((r) => r.trim().length > 0)
     // The rows stay separate: "answer done" and "> " are two rows, not one joined row.
     expect(rows).toContain('answer done')
-    expect(rows).toContain('>')
+    expect(rows.some((r) => r.trim() === '>')).toBe(true)
     // The tracker reads the repainted screen row by row and reaches the agent prompt.
     const s = new StatusTracker('gemini', 'output', { now: () => 1_000_000 })
     s.onInput('do the task\r')
