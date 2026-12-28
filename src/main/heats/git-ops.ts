@@ -895,10 +895,11 @@ export async function deleteOwnedBranch(
   }
 
   let parked: string
+  let common = ''
   let logPath = ''
   let snapshot = ''
   try {
-    const common = await commonGitDir(root)
+    common = await commonGitDir(root)
     logPath = `refs/heads/${name}`
     // The whole reflog as it is now: what is kept is exactly this, and it is looked at again right before the delete.
     snapshot = await reflogSnapshot(common, logPath)
@@ -916,9 +917,12 @@ export async function deleteOwnedBranch(
   } catch (err) {
     return keep(`Branch ${name} was kept: a copy of its commits could not be made (${err instanceof Error ? err.message : String(err)}).`)
   }
-  // The last look before the delete: someone may have checked it out while we were looking.
+  // The last looks before the delete: someone may have checked it out or added reflog entries while we were looking.
   if (await branchCheckedOut(root, name)) return { deleted: false, reason: `Branch ${name} was kept: it is checked out in a worktree.`, parked }
   try {
+    if ((await reflogSnapshot(common, logPath)) !== snapshot) {
+      return { deleted: false, reason: `Branch ${name} was kept: its history changed after the final worktree check, so it will be looked at again.`, parked }
+    }
     if (other) {
       // Verify both values in one transaction. A concurrent fetch or tag deletion must cancel the delete.
       await gitFull(['update-ref', '--no-deref', '--stdin', '-z'], root,
