@@ -4,10 +4,23 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { availableParallelism, constants as osConstants, setPriority, tmpdir } from 'node:os'
+import { availableParallelism, constants as osConstants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { Checkpoints, type CheckpointsDeps } from './checkpoints'
+
+// Which processes were asked to give way. What the system makes of it is not ours: some build machines set it back.
+const { lowered } = vi.hoisted(() => ({ lowered: new Map<number, number>() }))
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>()
+  return {
+    ...actual,
+    setPriority: (pid: number, priority: number) => {
+      lowered.set(pid, priority)
+      actual.setPriority(pid, priority)
+    }
+  }
+})
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -506,33 +519,14 @@ describe('how busy storing ahead keeps the computer', () => {
   })
 
   it('gives way to other programs while nobody waits, and not once somebody pressed Enter', async () => {
-    const nice = (pid: string): number => Number(execFileSync('ps', ['-o', 'nice=', '-p', pid], { encoding: 'utf8' }))
-    const own = nice(String(process.pid))
-    // Find out what this runner actually does when the product lowers a child's priority: start a real child,
-    // call setPriority the same way, and read the nice value back. A privileged runner can lower it; an
-    // unprivileged one cannot reduce an inherited value, so the child keeps the higher value.
-    const probe = spawn('sleep', ['5'])
-    let background = own
-    try {
-      if (probe.pid !== undefined) {
-        try {
-          setPriority(probe.pid, osConstants.priority.PRIORITY_BELOW_NORMAL)
-        } catch {
-          // Not allowed here: the child keeps its inherited value.
-        }
-        background = nice(String(probe.pid))
-      }
-    } finally {
-      probe.kill('SIGKILL')
-    }
-    const script = `[ "$cmd" = update-index ] && { sleep 0.3; echo "nice $(ps -o nice= -p $$)" >> "$(dirname "$0")/log"; }`
-    const levels = (calls: string[]): number[] => calls.filter((l) => l.startsWith('nice ')).map((l) => Number(l.slice(5)))
+    const script = `[ "$cmd" = update-index ] && echo "pid $$" >> "$(dirname "$0")/log"`
+    const priorities = (calls: string[]): (number | undefined)[] => calls.filter((l) => l.startsWith('pid ')).map((l) => lowered.get(Number(l.slice(4))))
     const { c } = make()
     await withGit(script, async (calls) => {
       await c.prepare('s1', plain())
-      expect(levels(calls())).toEqual([background])
+      expect(priorities(calls())).toEqual([osConstants.priority.PRIORITY_BELOW_NORMAL])
       await c.stepStart('s2', 'fake', plain(), 'edit')
-      expect(levels(calls())).toEqual([background, own])
+      expect(priorities(calls())).toEqual([osConstants.priority.PRIORITY_BELOW_NORMAL, undefined])
     })
   })
 })
