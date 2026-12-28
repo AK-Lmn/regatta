@@ -2,12 +2,14 @@
 
 import { expect, it, vi } from 'vitest'
 import type { DetectedAgent } from '../shared/types'
-import { SessionManager } from './sessions'
+
+// The mock reads the current value from this variable, so each test can set its own.
+let mockProcess: string | null = 'zsh'
 
 vi.mock('@lydell/node-pty', () => ({
   spawn: () => ({
     pid: 123,
-    process: 'zsh',
+    get process() { return mockProcess ?? '' },
     onData: () => {},
     onExit: () => {},
     kill: () => {},
@@ -16,19 +18,9 @@ vi.mock('@lydell/node-pty', () => ({
   })
 }))
 
-function makeManager(ptyProcess: string | null) {
-  vi.resetModules()
-  vi.doMock('@lydell/node-pty', () => ({
-    spawn: () => ({
-      pid: 123,
-      process: ptyProcess,
-      onData: () => {},
-      onExit: () => {},
-      kill: () => {},
-      write: () => {},
-      resize: () => {}
-    })
-  }))
+import { SessionManager } from './sessions'
+
+function makeManager(): SessionManager {
   const agent = {
     kind: 'shell',
     name: 'Terminal',
@@ -56,27 +48,31 @@ function makeManager(ptyProcess: string | null) {
 }
 
 it('returns the foreground process name from the pty', async () => {
-  const manager = makeManager('zsh')
+  mockProcess = 'zsh'
+  const manager = makeManager()
   const { id } = await manager.create({ agent: 'shell', cols: 80, rows: 24 })
   expect(manager.foregroundProcess(id)).toBe('zsh')
   manager.disposeAll()
 })
 
 it('returns null for a session that does not exist', () => {
-  const manager = makeManager('zsh')
+  mockProcess = 'zsh'
+  const manager = makeManager()
   expect(manager.foregroundProcess('missing')).toBeNull()
   manager.disposeAll()
 })
 
 it('returns null when the pty process name is empty', async () => {
-  const manager = makeManager('')
+  mockProcess = ''
+  const manager = makeManager()
   const { id } = await manager.create({ agent: 'shell', cols: 80, rows: 24 })
   expect(manager.foregroundProcess(id)).toBeNull()
   manager.disposeAll()
 })
 
 it('returns null when the pty has exited', async () => {
-  const manager = makeManager('zsh')
+  mockProcess = 'zsh'
+  const manager = makeManager()
   const { id } = await manager.create({ agent: 'shell', cols: 80, rows: 24 })
   manager.remove(id)
   expect(manager.foregroundProcess(id)).toBeNull()
