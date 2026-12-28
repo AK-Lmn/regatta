@@ -532,3 +532,56 @@ it.runIf(process.platform === 'darwin')('a file that only an access list keeps f
   expect(opening(base)).not.toContain('part0/f1.txt')
   execFileSync('chmod', ['-N', file])
 })
+
+describe('taking turns in one checkpoint store', () => {
+  it('recovers a fresh lock after a crash before the next add', async () => {
+    const cwd = plain(3)
+    const { c, base } = make()
+    await c.prepare('s1', cwd)
+    writeFileSync(join(storeOf(base), 'index.lock'), 'unfinished index')
+    writeFileSync(join(cwd, 'part0', 'f1.txt'), 'after restart\n')
+    await make({}, base).c.stepStart('s2', 'fake', cwd, 'next')
+    expect(opening(base)).toBe(alone(cwd))
+  })
+
+  it.each(['rm', 'add', 'write-tree'])('cleans up after a killed git %s', async (cmd) => {
+    const cwd = plain(3)
+    const { c, base } = make({ maxFileBytes: 100 })
+    await c.prepare('s1', cwd)
+    if (cmd === 'rm') writeFileSync(join(cwd, 'big'), 'x'.repeat(101))
+    await withGit(`if [ "$cmd" = ${cmd} ]; then : > "$GIT_INDEX_FILE.lock"; kill -9 $$; fi`, async () => {
+      await expect(c.stepStart('s1', 'fake', cwd, 'edit')).rejects.toThrow(/SIGKILL/)
+    })
+    expect(existsSync(join(storeOf(base), 'index.lock'))).toBe(false)
+    rmSync(join(cwd, 'big'), { force: true })
+    await make({}, base).c.stepStart('s2', 'fake', cwd, 'next')
+    expect(opening(base)).toBe(alone(cwd))
+  })
+
+  it('keeps the index until write-tree even while no git has index.lock open', async () => {
+    const cwd = plain(3)
+    const { c, base } = make()
+    const before = aloneTree(cwd).trim()
+    const gate = temp('regatta-turn-')
+    const script = `if [ "$cmd" = write-tree ] && mkdir '${gate}/first' 2>/dev/null; then
+      echo $$ > '${gate}/pid'
+      kill -STOP $$
+    fi`
+    await withGit(script, async (calls) => {
+      const first = c.stepStart('s1', 'fake', cwd, 'before')
+      const pid = join(gate, 'pid')
+      await vi.waitUntil(() => existsSync(pid) && Number(readFileSync(pid, 'utf8')) > 0, { timeout: 10_000 })
+      writeFileSync(join(cwd, 'part0', 'f1.txt'), 'a different file\n')
+      const second = make({}, base).c.stepStart('s2', 'fake', cwd, 'after')
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        expect(count(calls(), 'add')).toBe(1)
+      } finally {
+        process.kill(Number(readFileSync(pid, 'utf8')), 'SIGCONT')
+        await Promise.all([first, second])
+      }
+    })
+    const after = aloneTree(cwd).trim()
+    expect(store(base, 'for-each-ref', '--format=%(tree)', 'refs/regatta/s/').trim().split('\n').sort()).toEqual([before, after].sort())
+  })
+})

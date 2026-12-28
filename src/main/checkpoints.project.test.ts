@@ -2,7 +2,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
@@ -85,8 +85,9 @@ async function failedTurn(c: Checkpoints, base: string, cwd: string, label: stri
   await c.stepStart(`pane-${label}`, 'fake', cwd, label)
   put(cwd, files)
   const lock = join(base, key(cwd), 'index.lock')
-  writeFileSync(lock, '')
+  const held = openSync(lock, 'wx')
   await expect(c.stepEnd(`pane-${label}`)).rejects.toThrow()
+  closeSync(held)
   rmSync(lock)
 }
 

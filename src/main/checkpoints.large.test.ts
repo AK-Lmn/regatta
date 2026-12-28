@@ -384,7 +384,7 @@ describe('a snapshot that was cut short', () => {
     children.push(child.pid!)
     await vi.waitUntil(() => existsSync(ready), { timeout: 10_000 })
     utimesSync(lock, hourAgo, hourAgo)
-    await expect(c.stepStart('s1', 'fake', cwd, 'held')).rejects.toThrow(/index\.lock/)
+    await expect(c.stepStart('s1', 'fake', cwd, 'held')).rejects.toThrow(/Another program is recording this folder/)
     expect(existsSync(lock)).toBe(true)
     await c.stepEnd('s1')
 
@@ -519,7 +519,7 @@ describe('two windows of Regatta in the same folder', () => {
       }
     }
     if (process.env['REGATTA_ROUNDS']) console.log(`two windows: ${ROUNDS} rounds, protected turns ${protectedTurns.join(' and ')}`)
-    expect(protectedTurns[0]! + protectedTurns[1]!).toBeGreaterThanOrEqual(ROUNDS / 2)
+    expect(protectedTurns).toEqual([ROUNDS, ROUNDS])
     expect(readdirSync(shadowDirOf(base)).filter((n) => /tmp|lock/.test(n))).toEqual([])
   }, 1_800_000)
 

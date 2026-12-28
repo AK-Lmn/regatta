@@ -22,6 +22,7 @@ import {
   chmodSync,
   existsSync,
   fsyncSync,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -116,7 +117,7 @@ const STORE_JOBS = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2
 const TURN_MS = 10
 /** What git flushes to the disk. pack-metadata is the index of a pack: without it the objects in the pack cannot be found. */
 const FSYNC = 'objects,pack-metadata,reference,index'
-/** A lock or an unfinished pack that no program has open counts as left behind from this age on. */
+/** An unfinished pack that no program has open counts as left behind from this age on. */
 const LEFT_BEHIND_MS = 60_000
 /** A folder that could not be recorded in time is tried again this long after. */
 const TOO_BIG_RETRY_MS = 10 * 60_000
@@ -252,7 +253,46 @@ class Slots {
   }
 }
 
+/** Darwin's <sys/fcntl.h>. Node exposes O_NONBLOCK but not O_EXLOCK. */
+const O_EXLOCK = 0x20
+const STORE_BUSY = 'Another program is recording this folder. Wait for it to finish and try again.'
+
+/**
+ * Take a flock on a permanent file. Never unlink it: every contender must open the same inode.
+ * On macOS open takes the lock itself. On Linux flock(1) takes it on a duplicate of our open
+ * file description, so it survives the command. Closing the last duplicate releases it.
+ */
+async function tryStoreLock(dir: string): Promise<number | null> {
+  const file = join(dir, 'snapshot')
+  const flags = fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW
+  if (process.platform === 'darwin') {
+    try {
+      return openSync(file, flags | O_EXLOCK | fsConstants.O_NONBLOCK, 0o600)
+    } catch (err) {
+      if (errCode(err) === 'EAGAIN') return null
+      throw err
+    }
+  }
+  const fd = openSync(file, flags, 0o600)
+  try {
+    const code = await new Promise<number | null>((done, fail) => {
+      const child = spawn('/usr/bin/flock', ['-n', '0'], { stdio: [fd, 'ignore', 'ignore'] })
+      child.once('error', fail)
+      child.once('exit', done)
+    })
+    // Cleanup could have retired the store between open and flock.
+    if (code === 0 && fstatSync(fd).ino === lstatSync(file).ino) return fd
+    if (code !== 0 && code !== 1) throw new Error('flock failed')
+  } catch (err) {
+    closeSync(fd)
+    throw err
+  }
+  closeSync(fd)
+  return null
+}
+
 interface RunOptions {
+  storeLock?: number
   cwd: string
   env: NodeJS.ProcessEnv
   timeoutMs: number
@@ -289,7 +329,7 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
       child = spawn('git', args, {
         cwd: opts.cwd,
         env: opts.env,
-        stdio: [opts.inFd ?? (opts.input !== undefined ? 'pipe' : 'ignore'), opts.outFd ?? 'pipe', 'pipe']
+        stdio: [opts.inFd ?? (opts.input !== undefined ? 'pipe' : 'ignore'), opts.outFd ?? 'pipe', 'pipe', opts.storeLock ?? 'ignore']
       })
     } catch (err) {
       fail(err)
@@ -318,7 +358,8 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
       setTimeout(() => {
         if (settled) return
         child.kill('SIGKILL')
-        setTimeout(stopped, KILL_GRACE_MS)
+        // Never clean up a snapshot writer's files until the OS confirms that it exited.
+        if (opts.storeLock === undefined) setTimeout(stopped, KILL_GRACE_MS)
       }, KILL_GRACE_MS)
     }
     const onAbort = (): void => stop(new GitStoppedError(`git ${sub} was stopped`))
@@ -333,12 +374,19 @@ function runGit(args: string[], sub: string, opts: RunOptions): Promise<Buffer> 
     const timer = setTimeout(() => stop(new GitTimeoutError(`git ${sub} timed out after ${opts.timeoutMs} ms`)), opts.timeoutMs)
     opts.signal?.addEventListener('abort', onAbort)
     if (opts.signal?.aborted) onAbort()
-    child.on('error', (err) => finish(err))
+    child.on('error', (err) => {
+      if (opts.storeLock === undefined || child.pid === undefined) finish(err)
+    })
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (outBytes > MAX_GIT_OUTPUT) return
       outBytes += chunk.length
       if (outBytes > MAX_GIT_OUTPUT) {
-        child.kill('SIGKILL')
-        finish(new Error(`git ${sub} produced too much output`))
+        const err = new Error(`git ${sub} produced too much output`)
+        if (opts.storeLock !== undefined) stop(err)
+        else {
+          child.kill('SIGKILL')
+          finish(err)
+        }
         return
       }
       out.push(chunk)
@@ -932,6 +980,8 @@ function sameEntry(a: TreeEntry, b: TreeEntry): boolean {
 }
 
 interface Ctx {
+  /** Passed to git as fd 3 so a child that outlives Regatta still holds the store. */
+  storeLock?: number
   root: string
   shadowDir: string
   gitDir: string
@@ -1154,7 +1204,11 @@ export class Checkpoints {
     if (broken || this.linked.has(shadowDir)) {
       throw new CheckpointError(`Checkpoint storage ${broken ?? `${shadowDir} is not there`}. Is its disk connected?`)
     }
-    mkdirSync(shadowDir)
+    try {
+      mkdirSync(shadowDir)
+    } catch (err) {
+      if (errCode(err) !== 'EEXIST' || !lstatSync(shadowDir).isDirectory()) throw err
+    }
   }
 
   /** Steps recorded while the link of their store led nowhere get the real name of the store once the link works. */
@@ -1222,6 +1276,7 @@ export class Checkpoints {
   ): Promise<Buffer> {
     return runGit([...ctx.cfg, ...(extra.cfg ?? []), ...args], args[0] ?? 'command', {
       cwd: ctx.root,
+      storeLock: ctx.storeLock,
       env: extra.env ? { ...ctx.env, ...extra.env } : ctx.env,
       timeoutMs: extra.timeoutMs ?? this.gitTimeoutMs,
       input: extra.input,
@@ -1290,19 +1345,27 @@ export class Checkpoints {
     }
   }
 
-  /**
-   * Removes an index lock that no git holds any more. Regatta 0.1.4 and older left one when a snapshot ran too long, and
-   * a crash still can; every later snapshot of the folder failed on it. A lock that is young, open in any program, or
-   * cannot be looked at stays. Right after a git of our own was ended by force (`ours`) it can be a young one: git keeps
-   * its lock open until the index is complete, so the lock of another git that still runs stays then too.
-   */
-  private async clearStaleLock(ctx: Ctx, ours = false): Promise<void> {
-    const lock = join(ctx.shadowDir, 'index.lock')
+  /** Hold the store from the first look at the index through write-tree, including all retries. */
+  private async lockStore(ctx: Ctx, signal: AbortSignal): Promise<number> {
+    this.makeStore(ctx.shadowDir)
+    const until = performance.now() + 30_000
+    while (!signal.aborted) {
+      const fd = await tryStoreLock(ctx.shadowDir).catch((err) => {
+        this.log(`Could not lock ${ctx.shadowDir}`, err)
+        throw new CheckpointError('Regatta could not lock the checkpoint folder. Check that its disk is connected and writable.')
+      })
+      if (fd !== null) return fd
+      if (performance.now() >= until) throw new CheckpointError(STORE_BUSY)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    throw new GitStoppedError('Recording was stopped')
+  }
+
+  /** Only under the store lock. Check for other openers too, including older versions of Regatta. */
+  private async clearStaleLock(lock: string): Promise<void> {
     try {
       const before = lstatSync(lock)
-      // The clock can have been set back since, so a time far ahead counts as old too: whether it is open decides.
-      if (!before.isFile() || (!ours && Math.abs(Date.now() - before.mtimeMs) < LEFT_BEHIND_MS)) return
-      if ((await runLsof([lock])) !== '') return
+      if (!before.isFile() || (await runLsof([lock])) !== '') return
       if (sigOf(lstatSync(lock)) !== sigOf(before)) return
       unlinkSync(lock)
       this.log(`Removed a lock an interrupted snapshot left at ${lock}`)
@@ -1390,12 +1453,7 @@ export class Checkpoints {
   private addAll(ctx: Ctx, cfg: string[], skipped: LeftOut[], stop?: AbortSignal): Promise<void> {
     return this.cleaningUp(ctx, async () => {
       const warnings = { start: 'warning: could not open directory', lines: [] as string[] }
-      try {
-        await this.git(ctx, ['add', '-A'], { cfg, signal: this.stopSignal(stop), env: { LC_ALL: 'C' }, warnings })
-      } catch (err) {
-        if (err instanceof GitKilledError || err instanceof GitTimeoutError || err instanceof GitStoppedError) await this.clearStaleLock(ctx, true)
-        throw err
-      }
+      await this.git(ctx, ['add', '-A'], { cfg, signal: this.stopSignal(stop), env: { LC_ALL: 'C' }, warnings })
       for (const line of warnings.lines) {
         const path = /^warning: could not open directory '(.+\/)': /.exec(line)?.[1]
         // A name split across lines cannot safely be used to decide which files a roll back may delete.
@@ -1796,20 +1854,39 @@ export class Checkpoints {
     }
   }
 
-  /** Stores the folder as it is now and returns its tree. Remembers a folder that took too long. Never returns a tree that lost files. */
-  private async writeFolder(ctx: Ctx, stop?: AbortSignal): Promise<Tree & { skipped: LeftOut[] }> {
+  /** Keep the same index from ls-files through rm, add, write-tree and the opening list of ignored files. */
+  private async writeFolder<T>(
+    ctx: Ctx,
+    stop: AbortSignal | undefined,
+    finish: (locked: Ctx, folder: Tree & { skipped: LeftOut[] }) => Promise<T>
+  ): Promise<T> {
+    const lock = join(ctx.shadowDir, 'index.lock')
+    let fd: number | undefined
     try {
-      const done = await this.writeFolderNow(ctx, stop)
+      fd = await this.lockStore(ctx, this.stopSignal(stop))
+      await this.clearStaleLock(lock)
+      if (existsSync(lock)) throw new CheckpointError(STORE_BUSY)
+      // An interrupted first snapshot can also leave git init or git config unfinished.
+      await this.clearStaleLock(join(ctx.gitDir, 'config.lock'))
+      await this.clearStaleLock(join(ctx.gitDir, 'HEAD.lock'))
+      const locked = { ...ctx, storeLock: fd }
+      const folder = await this.writeFolderNow(locked, stop)
       this.tooBig.delete(ctx.shadowDir)
       this.late.delete(ctx.shadowDir)
-      return done
+      return await finish(locked, folder)
     } catch (err) {
       // A folder that was recorded in time before is late once because the computer is busy: the next prompt tries again.
       const busy = err instanceof GitTimeoutError && !this.late.has(ctx.shadowDir) && existsSync(join(ctx.shadowDir, 'index'))
       if (busy) this.late.add(ctx.shadowDir)
       if (err instanceof GitTimeoutError && !busy) this.tooBig.set(ctx.shadowDir, performance.now() + TOO_BIG_RETRY_MS)
       else this.tooBig.delete(ctx.shadowDir)
+      if (fd !== undefined && (err instanceof GitKilledError || err instanceof GitTimeoutError || err instanceof GitStoppedError)) {
+        await this.clearStaleLock(lock)
+      }
+      if (/(index|config|HEAD)\.lock/.test(errText(err))) throw new CheckpointError(STORE_BUSY)
       throw err
+    } finally {
+      if (fd !== undefined) closeSync(fd)
     }
   }
 
@@ -1826,7 +1903,6 @@ export class Checkpoints {
 
   private async tryFolder(ctx: Ctx, careful: boolean, stop?: AbortSignal): Promise<Tree & { skipped: LeftOut[] }> {
     await this.ensureInit(ctx)
-    await this.clearStaleLock(ctx)
     await this.sweepPacks(ctx)
     this.sweepScratch(ctx)
     const { skipped, excludes, changed, atLeast, files } = await this.skipOversize(ctx, careful)
@@ -1866,13 +1942,19 @@ export class Checkpoints {
   }
 
   /** Records the folder as it is now: a parentless commit kept alive by `ref`. */
-  private async snapshot(ctx: Ctx, label: string, ref: string): Promise<{ sha: string; files: number; skipped: LeftOut[] }> {
-    const { tree, files, skipped } = await this.writeFolder(ctx)
-    const sha = (await this.gitText(ctx, ['commit-tree', tree, '-m', label])).trim()
-    if (!HEX.test(sha)) throw new Error('git did not return a commit id')
-    await this.git(ctx, ['update-ref', ref, sha])
-    rmSync(join(ctx.shadowDir, UNUSED_MARK), { force: true })
-    return { sha, files, skipped }
+  private snapshot(ctx: Ctx, label: string, ref: string, opening?: Registration): Promise<{ sha: string; files: number; skipped: LeftOut[] }> {
+    return this.writeFolder(ctx, undefined, async (locked, { tree, files, skipped }) => {
+      const sha = (await this.gitText(locked, ['commit-tree', tree, '-m', label])).trim()
+      if (!HEX.test(sha)) throw new Error('git did not return a commit id')
+      await this.git(locked, ['update-ref', ref, sha])
+      rmSync(join(ctx.shadowDir, UNUSED_MARK), { force: true })
+      if (opening) {
+        // Use the same index for ignored names, so rollback never deletes a file that was already there.
+        const listing = await this.gitText(locked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'])
+        opening.unrecorded = new Set([...listing.split('\0').filter(Boolean), ...skipped.map((s) => s.path)])
+      }
+      return { sha, files, skipped }
+    })
   }
 
   private readGarbage(shadowDir: string): number {
@@ -2309,7 +2391,7 @@ export class Checkpoints {
     if (performance.now() >= retryAt) {
       this.tooBig.set(shadowDir, Infinity)
       this.queueFor(shadowDir)
-        .enqueue(() => this.writeFolder(this.ctxFor(root, shadowDir, base)))
+        .enqueue(() => this.writeFolder(this.ctxFor(root, shadowDir, base), undefined, async () => {}))
         .catch((err) => this.log(`Could not record ${root} in the background`, err))
     }
     return true
@@ -2398,7 +2480,7 @@ export class Checkpoints {
               writeFileSync(mark, 'No step was recorded here yet. Regatta removes this folder when it stays unused.\n')
             }
             if (existsSync(join(shadowDir, 'index')) || this.tooBig.has(shadowDir) || !wanted()) return
-            await this.writeFolder(this.ctxFor(root, shadowDir, base), stop.signal)
+            await this.writeFolder(this.ctxFor(root, shadowDir, base), stop.signal, async () => {})
           })
         } finally {
           this.ahead = null
@@ -2448,7 +2530,17 @@ export class Checkpoints {
     for (const shadowDir of readdirSync(base).map((name) => join(base, name))) {
       if (!unused(shadowDir)) continue
       await this.queueFor(shadowDir).enqueue(async () => {
-        if (unused(shadowDir)) await rm(shadowDir, { recursive: true, force: true })
+        const fd = await tryStoreLock(shadowDir)
+        if (fd === null) return
+        try {
+          if (!unused(shadowDir)) return
+          // Retire the whole store at once. Never unlink the guard while its folder is still in use.
+          const retired = `${shadowDir}.${randomUUID()}.tmp`
+          renameSync(shadowDir, retired)
+          await rm(retired, { recursive: true, force: true })
+        } finally {
+          closeSync(fd)
+        }
       })
     }
   }
@@ -2480,13 +2572,9 @@ export class Checkpoints {
           // The folder proved too big while this one waited for its turn.
           if (Number.isFinite(this.tooBig.get(reg.shadowDir))) throw new CheckpointError(TOO_BIG_REASON)
           const ctx = this.ctxFor(reg.root, reg.shadowDir, this.realBase())
-          const snap = await this.snapshot(ctx, 'step start', refOf(reg.id, 'start'))
+          const snap = await this.snapshot(ctx, 'step start', refOf(reg.id, 'start'), reg)
           reg.start = snap.sha
           reg.skipped = snap.skipped
-          // Names only, nothing is read: what is here now but not in the snapshot (ignored), so rollback
-          // never deletes it as if the step had made it. A wholly ignored folder is listed once as `dir/`.
-          const listing = await this.gitText(ctx, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'])
-          reg.unrecorded = new Set([...listing.split('\0').filter(Boolean), ...snap.skipped.map((s) => s.path)])
           reg.startedAt = Date.now()
         })
         this.openSteps.set(sessionId, reg)
