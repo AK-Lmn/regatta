@@ -1,9 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { SessionInfo, SessionState } from '@shared/types'
 
-const invoke = vi.hoisted(() => vi.fn(async (channel: string) => {
-  if (channel === 'prefs:get') return { confirmClosePane: false }
-  if (channel === 'session:foreground') return null
+const invoke = vi.hoisted(() => vi.fn(async (_channel: string): Promise<unknown> => {
   return undefined
 }))
 const confirm = vi.hoisted(() => vi.fn(() => true))
