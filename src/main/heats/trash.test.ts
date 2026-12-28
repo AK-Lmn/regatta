@@ -230,18 +230,21 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
   const absoluteScripts = [
     {
       name: 'Python',
+      extension: '.py',
       command: 'python3',
       args: (script: string) => [script],
       source: "import os, pathlib, time\npathlib.Path(os.environ['READY_FILE']).write_text('ready')\ntime.sleep(30)\n"
     },
     {
       name: 'Node',
+      extension: '.js',
       command: process.execPath,
       args: (script: string) => [script],
       source: "require('node:fs').writeFileSync(process.env.READY_FILE, 'ready'); setInterval(() => {}, 1000)\n"
     },
     {
       name: 'bash',
+      extension: '.sh',
       command: '/bin/bash',
       args: (script: string) => ['-c', 'source "$1"; sleep 30', 'bash', script],
       source: ': > "$READY_FILE"\n'
@@ -252,7 +255,7 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
       const { worktreesDir, path, record } = await makeLane(`absolute-${item.name.toLowerCase()}-lane`)
       const outside = temp('regatta-trash-script-outside-')
       const ready = join(outside, 'ready')
-      const script = join(path, 'server.script')
+      const script = join(path, `server${item.extension}`)
       writeFileSync(script, item.source)
       const child = spawn(item.command, item.args(script), {
         cwd: outside,
