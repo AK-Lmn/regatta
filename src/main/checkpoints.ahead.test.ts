@@ -580,6 +580,14 @@ describe('taking turns in one checkpoint store', () => {
     expect(opening(base)).toBe(alone(cwd))
   })
 
+  it('says that trying again in a minute helps while the lock is young', async () => {
+    const { cwd, base } = await leftover('0')
+    const { c } = make({}, base)
+    await expect(c.stepStart('s2', 'fake', cwd, 'next')).rejects.toThrow(/Trying again in a minute helps/)
+    // The record the pane shows says the same, inside its round brackets.
+    expect(c.list('s2')[0]?.blockedReason).toContain('Trying again in a minute helps')
+  })
+
   it('keeps the closed lock of a git that waits in its editor', async () => {
     const cwd = plain(3)
     const { c, base } = make()
