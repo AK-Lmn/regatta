@@ -403,9 +403,12 @@ describe('storing ahead that does not work out', () => {
   })
 
   it('does not count the time a folder waits for the gits of others', async () => {
+    const slots = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)))
     const { c, logs } = make({ gitTimeoutMs: 6000 })
-    const folders = [1, 2, 3, 4].map(() => plain(4100))
-    await withGit('[ "$cmd" = update-index ] && sleep 1.5', () => Promise.all(folders.map((cwd, i) => c.stepStart(`s${i}`, 'fake', cwd, 'edit'))))
+    // One 1200-file part per folder leaves the six seconds for real work.
+    // Eight one-second waves still make the last folders wait longer than that.
+    const folders = Array.from({ length: slots * 8 }, () => plain())
+    await withGit('[ "$cmd" = update-index ] && sleep 1', () => Promise.all(folders.map((cwd, i) => c.stepStart(`s${i}`, 'fake', cwd, 'edit'))))
     expect(logs).toEqual([])
   })
 

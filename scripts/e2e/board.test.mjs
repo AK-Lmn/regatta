@@ -218,6 +218,13 @@ export default async function board() {
         const tag = `${c.width}px-${c.sidebar ? 'sidebar-open' : 'sidebar-closed'}`
         await win.setViewportSize({ width: c.width, height: 900 })
         await setSidebar(c.sidebar)
+        // The area observer and React commit need not finish with the viewport, and this switch may start no animation.
+        // Wait for the layout itself before settling any entrance and reading geometry.
+        await win.waitForFunction(
+          (want) => document.querySelector('[data-testid=board-area]')?.getAttribute('data-layout') === want,
+          c.layout,
+          { timeout: 5000 }
+        )
         await settle()
         const m = await measure()
         t.check(`at ${tag} the page does not scroll sideways`, m.docScrollWidth <= m.innerWidth && m.innerWidth === c.width, `scrollWidth ${m.docScrollWidth}, innerWidth ${m.innerWidth}`)
