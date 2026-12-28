@@ -717,7 +717,7 @@ describe('taking turns in one checkpoint store', () => {
       await Promise.all([end, next])
     })
     const first = c.list('s1').find((s) => s.label === 'first')!
-    expect(first.unprotected).toMatch(/30 seconds/)
+    expect(first.unprotected).toMatch(/next turn began/)
     expect((await c.rollback(first.id)).refused).toMatch(/not protected/)
     expect(readFileSync(join(cwd, 'second.txt'), 'utf8')).toBe('second\n')
   })

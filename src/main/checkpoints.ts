@@ -2770,8 +2770,8 @@ export class Checkpoints {
       close()
       await this.addGarbage(ctx, replaced)
       if (open.unprotected) {
-        // The next turn began before this snapshot was through, so it can hold files of that turn.
-        this.recordBroken(open, 'unprotected', open.unprotected)
+        // This snapshot can hold files of the next turn.
+        this.recordBroken(open, 'unprotected', 'the next turn began before the last snapshot of this one was done')
         await this.dropRefs(ctx, [open.id])
         return
       }
