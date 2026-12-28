@@ -8,7 +8,7 @@ import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, 
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { StatusTracker } from './status/tracker'
-import { isTerminalReport, typedText, type HeldKey } from './typed-text'
+import { enterDelay, isTerminalReport, typedText, type HeldKey } from './typed-text'
 
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
@@ -567,7 +567,7 @@ export class SessionManager {
       s.stepFor = null
     }
     s.pty.write(job.data)
-    this.applyStatus(s, s.tracker.onInput(job.data))
+    this.applyStatus(s, s.tracker.onInput(job.data, job.submit))
     job.control?.delivered?.()
   }
 
@@ -579,7 +579,7 @@ export class SessionManager {
     s.inputQueue.length = 0
     s.typed = ''
     s.drafted = false
-    s.heldKey.text = ''
+    s.heldKey = { text: '', at: 0 }
   }
 
   private async drain(s: Session): Promise<void> {
@@ -628,18 +628,19 @@ export class SessionManager {
     if (interrupt) this.cancelQueued(s)
     let submitted = ''
     // Keys and paste marks are left out of the label only. The terminal gets the data as it is.
-    for (const ch of typedText(s.heldKey, data.slice(interruptAt + 1), Date.now())) {
-      if (ch === '\r' || ch === '\n') {
+    const typed = typedText(s.heldKey, data.slice(interruptAt + 1), Date.now())
+    for (const ch of typed) {
+      if (ch === '\r') {
         if (s.typed.trim()) submitted = s.typed.trim().slice(0, MAX_PROMPT)
         s.typed = ''
       } else if (ch === '\x7f' || ch === '\b') s.typed = s.typed.slice(0, -1)
-      else if (ch >= ' ') {
+      else if (ch >= ' ' || ch === '\n') {
         s.typed += ch
         if (s.state !== 'waiting') s.drafted = true
       }
       if (s.typed === '') s.drafted = false
     }
-    const job: QueuedInput = { data, fromUser, submit: /[\r\n]/.test(data), submitted, control }
+    const job: QueuedInput = { data, fromUser, submit: typed.includes('\r'), submitted, control }
     // Pressing Enter on an idle agent starts its work. The opening checkpoint must exist before the
     // agent can touch a file, so the Enter (and anything typed after it) waits for the snapshot.
     const waits = job.submit && this.mustWait(s)
@@ -672,14 +673,24 @@ export class SessionManager {
     return { data: session?.chunks.join('') ?? '', end: session?.outputEnd ?? 0 }
   }
 
+  /** Use the same paste mode the agent requested from the terminal. Keep the submit key separate. */
+  paste(id: string, text: string, fromUser = true): void {
+    const s = this.sessions.get(id)
+    if (s && s.info.agent !== 'shell' && s.screen.modes.bracketedPasteMode && /[\r\n]/.test(text)) {
+      // A copied escape or interrupt must not close the paste or cancel pending input.
+      text = '\x1b[200~' + text.replace(/[\x03\x1b\x9b]/g, '') + '\x1b[201~'
+    }
+    this.write(id, text, fromUser)
+  }
+
   /** Types `text` into each session, then presses Enter a moment later (so TUIs see a submit, not a paste). */
   broadcast(ids: string[], text: string): number {
     let sent = 0
     for (const id of ids) {
       const s = this.sessions.get(id)
       if (!s?.pty) continue
-      this.write(id, text)
-      setTimeout(() => this.write(id, '\r'), 80)
+      this.paste(id, text)
+      setTimeout(() => this.write(id, '\r'), enterDelay(text))
       sent++
     }
     return sent

@@ -49,10 +49,10 @@ afterAll(() => {
   for (const dir of made) rmSync(dir, { recursive: true, force: true })
 })
 
-function start(prompt = '> ', quietAfterSec = 60) {
+function start(prompt = '> ', quietAfterSec = 60, program = AGENT) {
   const base = temp()
   const script = join(temp(), 'agent.cjs')
-  writeFileSync(script, AGENT)
+  writeFileSync(script, program)
   const logs = new Map<string, string>()
   const c = new Checkpoints({ baseDir: () => base, emitChanged: () => undefined, log: () => undefined })
   const agent = { kind: 'gemini', name: 'g', short: 'g', command: 'g', args: [script], monogram: 'G', color: '#000000', signals: 'output', installed: true, path: process.execPath, version: null } as DetectedAgent
@@ -101,6 +101,31 @@ function start(prompt = '> ', quietAfterSec = 60) {
   }
   return { manager, c, pane }
 }
+
+it('a multiline broadcast reaches a paste-aware terminal as one prompt in one step', async () => {
+  const program = String.raw`
+const { appendFileSync, writeFileSync } = require('node:fs')
+process.stdin.setRawMode(true)
+process.stdout.write('\x1b[?2004hhello\r\n> ')
+let text = '', n = 0
+process.stdin.on('data', (chunk) => {
+  text += chunk.toString()
+  if (!text.endsWith('\r')) return
+  const line = text.slice(0, -1)
+  text = ''
+  writeFileSync('file-' + ++n, line)
+  appendFileSync(process.env.AGENT_LOG, JSON.stringify(line) + '\n')
+  process.stdout.write('done\r\n> ')
+})
+`
+  const { manager, pane } = start('> ', 60, program)
+  const { id, lines, steps } = await pane()
+  manager.broadcast([id], 'fix totals\nkeep tax')
+  const saved = await steps(2)
+  expect(lines()).toEqual(['first', '\x1b[200~fix totals\nkeep tax\x1b[201~'])
+  expect(saved[1]?.files).toEqual(['file-2'])
+  expect(manager.lastPrompt(id)).toBe('fix totals\nkeep tax')
+})
 
 type Way = (manager: SessionManager, id: string) => Promise<void> | void
 const ways: [string, Way][] = [

@@ -99,6 +99,38 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+describe('sending text to an agent', () => {
+  it('brackets a broadcast only while the program has paste mode enabled', async () => {
+    const { manager, id, print, pane } = await setup()
+    await print('\x1b[?2004h> ')
+    manager.broadcast([id], 'one\ntwo')
+    expect(pane.written).toEqual(['\x1b[200~one\ntwo\x1b[201~'])
+    expect(manager.lastPrompt(id)).toBe('')
+    // Older agents ignore an Enter that comes too soon after a paste.
+    await vi.advanceTimersByTimeAsync(199)
+    expect(pane.written).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(pane.written.at(-1)).toBe('\r')
+    expect(manager.lastPrompt(id)).toBe('one\ntwo')
+    await print('\x1b[?2004l')
+    manager.broadcast([id], 'old\nagent')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(pane.written.slice(-2)).toEqual(['old\nagent', '\r'])
+  })
+
+  it('hands off a multiline brief as one paste followed by one Enter', async () => {
+    const { id, relay, type } = await setup()
+    type('tidy this\r')
+    const moved = relay.continueIn(id, 'gemini')
+    await vi.waitFor(() => expect(ptys).toHaveLength(2))
+    const next = ptys[1]!
+    next.print('\x1b[?2004h> ')
+    await vi.advanceTimersByTimeAsync(5_000)
+    await moved
+    expect(next.written).toEqual([expect.stringMatching(/^\x1b\[200~[\s\S]*tidy this[\s\S]*\x1b\[201~$/), '\r'])
+  })
+})
+
 describe('a scheduled resume and the message on the screen', () => {
   it('stays scheduled, for the same time, while the pane keeps drawing under a relative reset time', async () => {
     const { id, relay, limit, print, pane } = await setup()

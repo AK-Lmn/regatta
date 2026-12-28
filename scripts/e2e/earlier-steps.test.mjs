@@ -1,6 +1,6 @@
 // Checkpoints after a restart: the steps of yesterday's panes are listed for the project and come off in order.
 
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { launch } from './lib.mjs'
@@ -132,11 +132,12 @@ export default async function earlierSteps() {
       await t.waitForState(0, 'working', 6000)
       await win.waitForTimeout(1200)
       // Another git holds the index until the turn is over.
-      writeFileSync(lock, '')
+      const held = openSync(lock, 'wx')
       await t.waitForState(0, 'idle', 12000)
       await win.locator('[data-testid=pane] button[aria-label="Pane actions"]').first().click()
       await win.locator('[data-testid=pane] button', { hasText: 'Checkpoints' }).first().click()
       await win.locator('[data-testid=checkpoint-blocked]', { hasText: 'Checkpoint failed' }).waitFor({ timeout: 15000 })
+      closeSync(held)
       rmSync(lock)
       await win.locator('[data-testid=checkpoints-project]').click()
       await ask('add a footer')

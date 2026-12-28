@@ -30,6 +30,7 @@ function fakeSessions(
     lastPrompt: (id: string) => map.get(id)?.title === 'ask-me' ? 'fix the failing auth test' : '',
     screenText: (id: string) => (map.has(id) ? 'Test Agent 1.0\n> fix the tests\nDone. 21 tests pass.' : ''),
     size: (id: string) => (map.has(id) ? { cols: 120, rows: 30 } : { cols: 100, rows: 30 }),
+    paste: (id: string, data: string, fromUser = true) => manager.write(id, data, fromUser),
     write: (id: string, data: string, fromUser = true) => {
       manager.written.push({ id, text: data, fromUser })
     },
@@ -201,7 +202,7 @@ describe('RelayService: continue in another agent', () => {
     expect(s.get('aaa')?.limit).toBeNull()
     expect(emitted.at(-1)).toBeNull()
 
-    await new Promise((done) => setTimeout(done, 150))
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
     const typed = s.written.map((w) => w.text).join('')
     expect(typed).toContain('Continuing work that Test Agent started. It stopped at its usage limit.')
     expect(typed).toContain('What the user asked last:\nfix the failing auth test')

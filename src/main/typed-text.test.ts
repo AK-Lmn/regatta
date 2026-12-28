@@ -33,6 +33,42 @@ describe('typedText', () => {
     expect(read([...report, 'typed\r'])).toBe('typed\r')
   })
 
+  it('keeps pasted breaks distinct from submit keys across every split', () => {
+    const paste = '\x1b[200~one\r\ntwo\rthree\nfour\x1b[201~'
+    for (let i = 1; i < paste.length; i++) {
+      const writes = [paste.slice(0, i), paste.slice(i)]
+      expect(read([...writes, '\r'])).toBe('one\ntwo\nthree\nfour\r')
+    }
+    expect(read([paste, '\n'])).toBe('one\ntwo\nthree\nfour\r')
+    expect(read(['\x1b[200~unfinished', ' and\rmore'], 2000)).toBe('unfinished and\rmore')
+  })
+
+  it('always takes a line break that comes alone for the Enter key', () => {
+    expect(read(['\x1b[200~lost end mark', '\r'])).toBe('lost end mark\r')
+    expect(read(['\x1b[200~lost', 't', 'y', 'p', 'e', 'd', '\r'], 200)).toBe('losttyped\r')
+    expect(read(['\x1b[200~cut\x1b[20', '1~', '\r'], 60)).toMatch(/\r$/)
+  })
+
+  it('keeps a paste together when its chunks arrive on a slow machine', () => {
+    // Two writes 100 ms apart: the paste idle timeout must cover the gap.
+    expect(read(['\x1b[200~one', '\rtwo\x1b[201~'], 100)).toBe('one\ntwo')
+    // The end marker arrives in a later chunk within the key split window.
+    expect(read(['\x1b[200~one\rtwo\x1b[20', '1~'], 10)).toBe('one\ntwo')
+    // Paste content split across three slow chunks, then Enter.
+    expect(read(['\x1b[200~one\r', 'two\x1b[201~', '\r'], 100)).toBe('one\ntwo\r')
+  })
+
+  it('treats a paste that ends with a line break as draft, not submit', () => {
+    expect(read(['\x1b[200~one\rtwo\r\x1b[201~', '\r'])).toBe('one\ntwo\n\r')
+    expect(read(['\x1b[200~one\n\x1b[201~', '\r'])).toBe('one\n\r')
+  })
+
+  it('reads a line feed outside a paste as a submit key', () => {
+    // Without bracketed paste mode the terminal sends plain text; LF acts as Enter.
+    expect(read(['one\ntwo\r'])).toBe('one\rtwo\r')
+    expect(read(['one\rtwo\n'])).toBe('one\rtwo\r')
+  })
+
   it('keeps text that only looks like the start of a key', () => {
     expect(read(['\x1bO', 'a\r'])).toBe('Oa\r')
     expect(read(['\x1b', 'O', 'p', 'e', 'n\r'])).toBe('Open\r')
