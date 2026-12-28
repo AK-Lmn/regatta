@@ -1444,6 +1444,19 @@ describe('removeOwnedWorktree', () => {
     }, 30000)
   }
 
+  it.skipIf(process.platform !== 'darwin')('rejects processesInside when the ps command listing fails', async () => {
+    const { path } = await lanePair()
+    const bin = temp('regatta-safety-ps-')
+    writeFileSync(join(bin, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    const saved = process.env['PATH']
+    process.env['PATH'] = `${bin}:${saved}`
+    try {
+      await expect(processesInside(path)).rejects.toThrow(/ps did not finish cleanly/)
+    } finally {
+      process.env['PATH'] = saved
+    }
+  }, 30000)
+
   it.skipIf(process.platform !== 'darwin')('treats an lsof that times out or fills its buffer as unknown', async () => {
     const { path } = await lanePair()
     const bin = temp('regatta-safety-lsof-')

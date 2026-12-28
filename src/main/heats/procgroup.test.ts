@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { processesInside, stopAllGroups, supervise } from './procgroup'
 
@@ -151,6 +151,67 @@ describe('processesInside', () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 200))
     expect(await processesInside(dir)).toEqual([])
+  }, 30000)
+  it.skipIf(process.platform === 'win32')('matches arguments at path boundaries, including options, overlap and a same-prefix neighbour', async () => {
+    const parent = mkdtempSync(join(tmpdir(), 'regatta-inside-args-'))
+    const lane = join(parent, 'lane')
+    const nested = join(lane, 'nested')
+    const neighbour = `${lane}-neighbour`
+    const outside = join(parent, 'outside')
+    for (const dir of [nested, neighbour, outside]) mkdirSync(dir, { recursive: true })
+    made.push(parent)
+    const nestedScript = join(nested, 'server.js')
+    const optionScript = join(lane, 'option.js')
+    const neighbourScript = join(neighbour, 'server.js')
+    for (const script of [nestedScript, optionScript, neighbourScript]) writeFileSync(script, 'setInterval(() => {}, 1000)\n')
+    const children = [
+      spawn(process.execPath, [nestedScript], { cwd: outside, stdio: 'ignore' }),
+      spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', `--option=${optionScript}`], { cwd: outside, stdio: 'ignore' }),
+      spawn(process.execPath, [neighbourScript], { cwd: outside, stdio: 'ignore' }),
+      spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', lane], { cwd: outside, stdio: 'ignore' })
+    ]
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      const lanePids = (await processesInside(lane)).map((p) => p.pid)
+      expect(lanePids).toContain(children[0]!.pid)
+      expect(lanePids).toContain(children[1]!.pid)
+      expect(lanePids).toContain(children[3]!.pid)
+      expect(lanePids).not.toContain(children[2]!.pid)
+      const nestedPids = (await processesInside(nested)).map((p) => p.pid)
+      expect(nestedPids).toContain(children[0]!.pid)
+      expect(nestedPids).not.toContain(children[1]!.pid)
+      expect(nestedPids).not.toContain(children[2]!.pid)
+      expect(nestedPids).not.toContain(children[3]!.pid)
+      const neighbourPids = (await processesInside(neighbour)).map((p) => p.pid)
+      expect(neighbourPids).toContain(children[2]!.pid)
+      expect(neighbourPids).not.toContain(children[0]!.pid)
+    } finally {
+      for (const child of children) child.kill('SIGKILL')
+    }
+  }, 30000)
+
+  it.skipIf(process.platform === 'win32' || realpathSync('/tmp') === '/tmp')('resolves /tmp and /private/tmp in both directions for command arguments', async () => {
+    const real = mkdtempSync(join(realpathSync('/tmp'), 'regatta-inside-tmp-'))
+    const alias = join('/tmp', basename(real))
+    made.push(real)
+    const outside = mkdtempSync(join(tmpdir(), 'regatta-inside-outside-'))
+    made.push(outside)
+    const script = join(real, 'server.js')
+    writeFileSync(script, 'setInterval(() => {}, 1000)\n')
+    const children = [
+      spawn(process.execPath, [join(alias, 'server.js')], { cwd: outside, stdio: 'ignore' }),
+      spawn(process.execPath, [script], { cwd: outside, stdio: 'ignore' })
+    ]
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      for (const folder of [real, alias]) {
+        const pids = (await processesInside(folder)).map((p) => p.pid)
+        expect(pids).toContain(children[0]!.pid)
+        expect(pids).toContain(children[1]!.pid)
+      }
+    } finally {
+      for (const child of children) child.kill('SIGKILL')
+    }
   }, 30000)
 })
 

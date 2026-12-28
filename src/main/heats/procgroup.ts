@@ -4,7 +4,8 @@
 
 import { execFile } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { readdirSync, readlinkSync, realpathSync } from 'node:fs'
+import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** How long a group gets to stop after SIGTERM before it is killed with SIGKILL. */
 export const KILL_GRACE_MS = 3000
@@ -235,29 +236,113 @@ export function supervise(child: ChildProcess, opts: SuperviseOptions = {}): Gro
   }
 }
 
-/** One process that uses something inside a folder: its working folder, or a file it has open. */
+/** One process that uses something inside a folder: its working folder, an open file, or an argument. */
 export interface ProcessInside {
   pid: number
   /** The path inside the folder, as the system reports it. */
   path: string
-  kind: 'cwd' | 'file'
+  kind: 'cwd' | 'file' | 'argument'
 }
 
-/** A listing of every open file of every process is quick; this long means lsof is stuck. */
+/** A listing of every open file of every process is quick; this long means the listing tool is stuck. */
 const LSOF_TIMEOUT_MS = 30_000
 /** The whole listing must fit: output that was cut off is not an answer. */
 const LSOF_MAX_BYTES = 256 * 1024 * 1024
 
+/** Runs one complete process-listing tool and remembers its pid so the check does not count itself. */
+function runListingTool(
+  tool: 'lsof' | 'ps',
+  args: string[],
+  limits: { timeoutMs?: number; maxBytes?: number }
+): Promise<{ out: string; pid: number }> {
+  return new Promise((resolvePromise, reject) => {
+    // Without a UTF-8 locale (a Finder launch has none) the tools can write path bytes as escapes or replacements.
+    const env = { ...process.env, LC_ALL: 'en_US.UTF-8' }
+    let child: ChildProcess
+    child = execFile(
+      tool,
+      args,
+      { env, timeout: limits.timeoutMs ?? LSOF_TIMEOUT_MS, maxBuffer: limits.maxBytes ?? LSOF_MAX_BYTES },
+      (err, stdout) => {
+        // Anything but a clean exit (an error, a signal, a timeout, a full buffer) leaves the listing in doubt.
+        if (err) reject(new Error(`${tool} did not finish cleanly: ${err.message}`))
+        else resolvePromise({ out: String(stdout), pid: child.pid ?? -1 })
+      }
+    )
+  })
+}
+
+/** A process disappeared, or its owner keeps this proc entry from us. Both were invisible to the old scan too. */
+function processReadUnavailable(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException).code
+  return code === 'ENOENT' || code === 'ESRCH' || code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR'
+}
+
+/** UTF-8 that round-trips exactly; a replacement character would make a path comparison untrustworthy. */
+function readProcessUtf8(path: string): string {
+  const bytes = readFileSync(path)
+  const text = bytes.toString('utf8')
+  if (!Buffer.from(text, 'utf8').equals(bytes)) throw new Error(`${path} was not valid UTF-8`)
+  return text
+}
+
+/** Absolute path with its deepest existing ancestor resolved through links, even when the final path is gone. */
+function canonicalArgumentPath(path: string): string {
+  let current = resolve(path)
+  const rest: string[] = []
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...rest)
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return resolve(path)
+      rest.unshift(basename(current))
+      current = parent
+    }
+  }
+}
+
+/** The path spellings of a lane, including both sides of the usual /tmp symlink. */
+function lanePathAliases(folder: string, real: string): string[] {
+  let tmpReal = '/tmp'
+  try {
+    tmpReal = realpathSync('/tmp')
+  } catch {
+    // The resolved lane and its absolute spelling still compare below.
+  }
+  const out = new Set<string>()
+  const queue = [resolve(folder), real]
+  for (let index = 0; index < queue.length; index++) {
+    const path = queue[index]!
+    if (out.has(path)) continue
+    out.add(path)
+    for (const base of ['/tmp', tmpReal]) {
+      if (base === '/' || (path !== base && !path.startsWith(`${base}/`))) continue
+      const other = base === '/tmp' ? tmpReal : '/tmp'
+      queue.push(`${other}${path.slice(base.length)}`)
+    }
+  }
+  return [...out]
+}
+
+/** proc adds " (deleted)" to an fd target whose file was unlinked but is still in use. */
+function processTargetPath(raw: string): string {
+  return raw.endsWith(' (deleted)') ? raw.slice(0, -' (deleted)'.length) : raw
+}
+
 /**
- * Processes that use something inside `folder`: a working folder at or below it, or any open file
- * (including a running program and memory-mapped files) below it, whichever session or process
- * group they belong to. A server an agent started with setsid is not in the agent's group, and one
- * whose working folder is elsewhere can still hold a file here open.
+ * Processes that use something inside `folder`: a working folder or open/mapped file at or below it,
+ * or a command-line argument that names the folder or something below it. This includes a Python,
+ * Node or shell script started by absolute path while its working folder is elsewhere. On Linux the
+ * command line is read as well as cwd and descriptors. On macOS complete
+ * lsof and ps listings are combined; ps supplies the raw command line because it has no NUL-separated
+ * argument format, so that comparison is deliberately conservative at whitespace and quote boundaries.
  *
- * Uses one complete `lsof -nP -F pfn` on macOS and /proc on Linux. Throws when the answer is not
- * complete: lsof failing to start, exiting with an error, being killed, timing out, or filling its
- * output buffer. Callers keep the folder then; an unknown is never an empty list. On Windows it
- * answers nothing (an open file blocks the removal there by itself).
+ * The current Regatta process and the listing tools themselves do not count. Agent-started programs do.
+ * Throws when the answer is not complete: a listing tool failing, timing out or filling its buffer,
+ * an unreadable global /proc listing, or an unexpected per-process read error. A process that vanished
+ * or refuses another user's read stays invisible, as before. Callers keep the folder on an unknown.
+ * On Windows it answers nothing (an open file blocks the removal there by itself).
  */
 export async function processesInside(
   folder: string,
@@ -269,6 +354,51 @@ export async function processesInside(
   const fold = caseInsensitive ? (name: string): string => name.normalize('NFC').toLowerCase() : (name: string): string => name
   const prefix = fold(real)
   const under = (path: string, base: string): boolean => path === base || path.startsWith(base.endsWith('/') ? base : `${base}/`)
+  const aliases = lanePathAliases(folder, real)
+  const foldedAliases = aliases.map(fold)
+  const canonicalCache = new Map<string, string>()
+  const canonical = (path: string): string => {
+    const cached = canonicalCache.get(path)
+    if (cached !== undefined) return cached
+    const resolved = canonicalArgumentPath(path)
+    canonicalCache.set(path, resolved)
+    return resolved
+  }
+  const absoluteInside = (raw: string): string | null => {
+    if (!isAbsolute(raw)) return null
+    const normalized = resolve(raw)
+    if (foldedAliases.some((base) => under(fold(normalized), base))) return normalized
+    const resolved = canonical(normalized)
+    return foldedAliases.some((base) => under(fold(resolved), base)) ? resolved : null
+  }
+  const procInside = (raw: string): string | null => absoluteInside(processTargetPath(raw))
+  const argumentInside = (arg: string): string | null => {
+    const direct = absoluteInside(arg)
+    if (direct !== null) return direct
+    if (arg.startsWith('-')) {
+      const equals = arg.indexOf('=')
+      if (equals > 1) return absoluteInside(arg.slice(equals + 1))
+    }
+    return null
+  }
+  // ps joins arguments with spaces and does not preserve their quoting. Match only at a plausible
+  // argument boundary, and never at a path character: a neighbour sharing the lane's first letters stays outside.
+  const commandArgumentInside = (command: string): string | null => {
+    const foldedCommand = fold(command)
+    for (const alias of aliases) {
+      const needle = fold(alias)
+      let from = 0
+      for (;;) {
+        const at = foldedCommand.indexOf(needle, from)
+        if (at < 0) break
+        const before = at === 0 ? '' : foldedCommand[at - 1]!
+        const after = foldedCommand[at + needle.length] ?? ''
+        if ((at === 0 || /[\s="'`]/.test(before)) && (after === '' || after === '/' || /[\s"'`]/.test(after))) return alias
+        from = at + 1
+      }
+    }
+    return null
+  }
   // lsof writes some characters as escapes: the folder is compared both as it really is and as lsof would write it.
   const writtenPrefix = fold(encodeLsofName(real))
   const inside = (raw: string): boolean => {
@@ -283,56 +413,83 @@ export async function processesInside(
     for (const name of readdirSync('/proc')) {
       if (!/^\d+$/.test(name)) continue
       const pid = Number(name)
+      if (pid === process.pid) continue
       let cwd: string | null = null
       try {
         cwd = readlinkSync(`/proc/${name}/cwd`)
-      } catch {
-        // Gone, or another user's: not visible, like the same process in lsof.
+      } catch (err) {
+        if (!processReadUnavailable(err)) throw err
       }
-      if (cwd !== null && under(fold(cwd), prefix)) found.push({ pid, path: cwd, kind: 'cwd' })
+      if (cwd !== null) {
+        const path = procInside(cwd)
+        if (path !== null) found.push({ pid, path, kind: 'cwd' })
+      }
+      try {
+        for (const arg of readProcessUtf8(`/proc/${name}/cmdline`).split('\0')) {
+          const path = argumentInside(arg)
+          if (path !== null) {
+            found.push({ pid, path, kind: 'argument' })
+            break
+          }
+        }
+      } catch (err) {
+        if (!processReadUnavailable(err)) throw err
+      }
       let fds: string[] = []
       try {
         fds = readdirSync(`/proc/${name}/fd`)
-      } catch {
-        continue
+      } catch (err) {
+        if (!processReadUnavailable(err)) throw err
       }
       for (const fd of fds) {
         try {
-          const target = readlinkSync(`/proc/${name}/fd/${fd}`)
-          if (target.startsWith('/') && under(fold(target), prefix)) found.push({ pid, path: target, kind: 'file' })
-        } catch {
-          // The descriptor closed meanwhile.
+          const path = procInside(readlinkSync(`/proc/${name}/fd/${fd}`))
+          if (path !== null) found.push({ pid, path, kind: 'file' })
+        } catch (err) {
+          if (!processReadUnavailable(err)) throw err
         }
       }
     }
     return found
   }
-  const out = await new Promise<string>((resolve, reject) => {
-    // Without a UTF-8 locale (a Finder launch has none) lsof writes "é" as the text \xc3\xa9, which would never match.
-    const env = { ...process.env, LC_ALL: 'en_US.UTF-8' }
-    execFile('lsof', ['-nP', '-w', '-F', 'pfn'], { env, timeout: limits.timeoutMs ?? LSOF_TIMEOUT_MS, maxBuffer: limits.maxBytes ?? LSOF_MAX_BYTES }, (err, stdout) => {
-      // Anything but a clean exit (an error, a signal, a timeout, a full buffer) leaves the listing in doubt.
-      if (err) reject(new Error(`lsof did not finish cleanly: ${err.message}`))
-      else resolve(String(stdout))
-    })
-  })
+
+  const lsof = await runListingTool('lsof', ['-nP', '-w', '-F', 'pfn'], limits)
+  const excluded = new Set<number>([process.pid, lsof.pid])
   let pid = 0
   let fd = ''
   let listed = false
-  for (const line of out.split('\n')) {
+  let skip = false
+  for (const line of lsof.out.split('\n')) {
     if (line.startsWith('p')) {
       pid = Number(line.slice(1))
       fd = ''
       listed = true
+      skip = excluded.has(pid)
     } else if (line.startsWith('f')) {
       fd = line.slice(1)
-    } else if (line.startsWith('n') && pid > 0) {
+    } else if (line.startsWith('n') && pid > 0 && !skip) {
       const name = line.slice(1)
       // Sockets, pipes and the like have names that are not paths.
       if (name.startsWith('/') && inside(name)) found.push({ pid, path: decodeLsofName(name).text, kind: fd === 'cwd' ? 'cwd' : 'file' })
     }
   }
-  if (!listed || !out.endsWith('\n')) throw new Error('lsof listed no processes, or its output was cut off')
+  if (!listed || !lsof.out.endsWith('\n')) throw new Error('lsof listed no processes, or its output was cut off')
+
+  const ps = await runListingTool('ps', ['-axo', 'pid=,command='], limits)
+  // Do not carry the finished lsof pid into this listing: the kernel could already have reused it.
+  const psExcluded = new Set<number>([process.pid, ps.pid])
+  let psListed = false
+  for (const line of ps.out.split('\n')) {
+    if (!line.trim()) continue
+    const match = line.match(/^\s*(\d+)\s+(.*)$/)
+    if (!match) throw new Error('ps output was cut off or could not be parsed')
+    psListed = true
+    pid = Number(match[1])
+    if (psExcluded.has(pid)) continue
+    const path = commandArgumentInside(match[2]!)
+    if (path !== null) found.push({ pid, path, kind: 'argument' })
+  }
+  if (!psListed || !ps.out.endsWith('\n')) throw new Error('ps listed no processes, or its output was cut off')
   return found
 }
 

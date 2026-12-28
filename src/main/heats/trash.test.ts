@@ -222,6 +222,54 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
     expect(sh(['rev-parse', 'HEAD'], result.trashPath!)).toBe(sh(['rev-parse', 'HEAD'], repo))
   })
 
+  const absoluteScripts = [
+    {
+      name: 'Python',
+      command: 'python3',
+      args: (script: string) => [script],
+      source: "import os, pathlib, time\npathlib.Path(os.environ['READY_FILE']).write_text('ready')\ntime.sleep(30)\n"
+    },
+    {
+      name: 'Node',
+      command: process.execPath,
+      args: (script: string) => [script],
+      source: "require('node:fs').writeFileSync(process.env.READY_FILE, 'ready'); setInterval(() => {}, 1000)\n"
+    },
+    {
+      name: 'bash',
+      command: '/bin/bash',
+      args: (script: string) => ['-c', 'source "$1"; sleep 30', 'bash', script],
+      source: ': > "$READY_FILE"\n'
+    }
+  ]
+  for (const item of absoluteScripts) {
+    it.skipIf(process.platform === 'win32')(`keeps a lane whose ${item.name} script runs by absolute path with cwd outside`, async () => {
+      const { worktreesDir, path, record } = await makeLane(`absolute-${item.name.toLowerCase()}-lane`)
+      const outside = temp('regatta-trash-script-outside-')
+      const ready = join(outside, 'ready')
+      const script = join(path, 'server.script')
+      writeFileSync(script, item.source)
+      const child = spawn(item.command, item.args(script), {
+        cwd: outside,
+        env: { ...process.env, READY_FILE: ready },
+        stdio: 'ignore'
+      })
+      children.push(child)
+      try {
+        for (let i = 0; i < 400 && !existsSync(ready); i++) await new Promise((r) => setTimeout(r, 15))
+        expect(existsSync(ready)).toBe(true)
+        const result = await trashOwnedWorktree(record)
+        expect(result.status, result.reason ?? undefined).toBe('kept')
+        expect(result.reason).toContain('is in use by')
+        expect(result.reason).toContain(String(child.pid))
+        expect(existsSync(path)).toBe(true)
+        expect(await listTrash(worktreesDir)).toEqual([])
+      } finally {
+        child.kill('SIGKILL')
+      }
+    }, 30000)
+  }
+
   it('preserves untracked files, ignored files, permissions, xattrs, nested repositories, and inodes across the move', async () => {
     const { path, record } = await makeLane('survive-lane')
 
