@@ -1,6 +1,8 @@
-// Reading the visible rows of a hidden terminal screen. A logical line that the terminal
-// wrapped onto several physical rows is joined back into one row, so a question that wraps
-// in a narrow pane is still searched as one row.
+// Reading the visible rows of a hidden terminal screen. For agents that print plain lines
+// (aider), a logical line that the terminal wrapped onto several physical rows is joined back
+// into one row, so a question that wraps in a narrow pane is still searched as one row. Agents
+// that draw their own lines keep their rows as they are: the isWrapped bit can survive an
+// in-place repaint, and joining then corrupts the screen.
 
 /** The part of a terminal buffer the reader needs. */
 export interface RowBuffer {
@@ -11,17 +13,17 @@ export interface RowBuffer {
 }
 
 /** The visible rows as one string, and the cursor's row in it (-1 when the cursor is off screen). */
-export function readRows(buf: RowBuffer, rowCount: number): { text: string; cursorRow: number } {
+export function readRows(buf: RowBuffer, rowCount: number, joinWrapped = false): { text: string; cursorRow: number } {
   const lines: string[] = []
   let cursorRow = -1
   const cursorY = buf.baseY + buf.cursorY
   for (let y = buf.viewportY; y < buf.viewportY + rowCount; y++) {
     const line = buf.getLine(y)
     // Keep the blank at the edge of a row that goes on below, or two words grow together.
-    const goesOn = y + 1 < buf.viewportY + rowCount && buf.getLine(y + 1)?.isWrapped === true
+    const goesOn = joinWrapped && y + 1 < buf.viewportY + rowCount && buf.getLine(y + 1)?.isWrapped === true
     const text = line?.translateToString(!goesOn) ?? ''
     // A wrapped row continues the row above it; the first visible row cannot be joined.
-    if (line?.isWrapped && lines.length > 0) lines[lines.length - 1] = lines[lines.length - 1]! + text
+    if (joinWrapped && line?.isWrapped && lines.length > 0) lines[lines.length - 1] = lines[lines.length - 1]! + text
     else lines.push(text)
     if (y === cursorY) cursorRow = lines.length - 1
   }

@@ -154,9 +154,10 @@ export interface SessionDeps {
   }
 }
 
-/** The visible rows of a session's hidden screen, joined into one string. */
+/** The visible rows of a session's hidden screen, joined into one string. Only aider prints plain
+ * lines that the terminal wraps; every other agent draws its own lines, so their rows stay as they are. */
 function readScreen(session: Session): string {
-  return readRows(session.screen.buffer.active, session.screen.rows).text
+  return readRows(session.screen.buffer.active, session.screen.rows, session.info.agent === 'aider').text
 }
 
 export class SessionManager {
@@ -313,7 +314,11 @@ export class SessionManager {
   }
 
   private analyzeScreen(session: Session): void {
-    const { text: screen, cursorRow } = readRows(session.screen.buffer.active, session.screen.rows)
+    const { text: screen, cursorRow } = readRows(
+      session.screen.buffer.active,
+      session.screen.rows,
+      session.info.agent === 'aider'
+    )
     this.applyStatus(session, session.tracker.onScreen(screen, cursorRow))
     // Whatever was typed is gone, for example a key that ended a program.
     this.noteDraft(session, session.tracker.atBarePrompt())

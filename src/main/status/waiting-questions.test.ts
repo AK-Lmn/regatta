@@ -953,3 +953,147 @@ describe('review repairs', () => {
     expect(elapsed).toBeLessThan(100)
   })
 })
+
+// Second review round. The paired patterns now match the whole row between decoration, so a
+// finished answer that quotes the question or the choice words in prose, a list or a table stays
+// quiet. The OpenCode wide layout puts its key hints on the action row after a gap, and the
+// remembered question for an action row includes the rows above it.
+describe('review repairs, second round', () => {
+  // The four examples from the review: finished answers where the question and choice words
+  // appear in prose rows. Main read these as idle; the first head read them as waiting.
+  it('review example 1: "Apply this change?" and "1. Allow once" in prose stay quiet', () => {
+    const status = run('gemini', 'output', {
+      flow: 'idle',
+      screen: 'Apply this change? was the title in the dialog.\n1. Allow once was the correct choice in the example.\nAll done.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('review example 2: "Permission required" and "1. Allow once" in prose stay quiet', () => {
+    const status = run('opencode', 'output', {
+      flow: 'idle',
+      screen: 'Permission required is the header.\n1. Allow once is the first action.\nAll done.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('review example 3: Codex question and pointed choice in prose stay quiet', () => {
+    const status = run('codex', 'notify', {
+      flow: 'idle',
+      screen: 'Would you like to run the following command? is documented.\n› 1. Yes means approval in the example.\nAll done.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('review example 4: "Question 1/2" and a pointed option in prose stay quiet', () => {
+    const status = run('codex', 'notify', {
+      flow: 'idle',
+      screen: 'Question 1/2 means the first of two.\n› 1. Option 1 was the example.\nAll done.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  // Ten more prose rows, invented: numbered, pointed and in a table. None may count as waiting.
+  it('ten more prose rows that quote the dialog words stay quiet', () => {
+    const screens: Array<[AgentKind, SignalSource, string]> = [
+      ['gemini', 'output', 'The steps are:\n1. Apply this change? appears first.\n2. Allow once is picked.\n> '],
+      ['gemini', 'output', 'See the table below.\n| Question | Choice |\n| Apply this change? | Allow once |\n> '],
+      ['gemini', 'output', '❯ Apply this change? is what the dialog asks.\n> '],
+      ['qwen', 'output', '1. Are you sure you want to proceed? is the question.\n2. Enter to confirm is the footer.\n> '],
+      ['qwen', 'output', '› Yes, allow once was the picked choice.\n> '],
+      ['codex', 'notify', 'The dialog asks:\n  Would you like to grant these permissions? is the title.\n> '],
+      ['codex', 'notify', '1. Question 1/2 (2 unanswered) is the header text.\n> '],
+      ['opencode', 'output', 'The row reads: △ Permission required is shown first.\n> '],
+      ['opencode', 'output', 'Allow once  Always allow  Reject are the three actions listed.\n> '],
+      ['opencode', 'output', '| Field 1 of 2 · 0/2 completed | is the form header |\n> ']
+    ]
+    for (const [agent, signals, screen] of screens) {
+      const status = run(agent, signals, { flow: 'idle', screen })
+      expect(status.state, `screen: ${JSON.stringify(screen)}`).not.toBe('waiting')
+    }
+  })
+
+  // Review 2: the OpenCode wide layout puts the key hints on the same row as the buttons,
+  // after a gap of at least three blanks (permission.tsx, justifyContent="space-between").
+  it('opencode: reads the wide action row with its key hints after a gap', () => {
+    const status = run('opencode', 'output', {
+      flow: 'submit',
+      screen: '  Allow once  Always allow  Reject             ⇆ select  enter confirm'
+    })
+    expect(status.state).toBe('waiting')
+  })
+
+  it('opencode: the wide action row with only two choices and hints reads as waiting', () => {
+    const status = run('opencode', 'output', {
+      flow: 'submit',
+      screen: '  Allow once  Reject                   ⇆ select  enter confirm'
+    })
+    expect(status.state).toBe('waiting')
+  })
+
+  it('opencode: action words followed by prose after fewer than three blanks stay quiet', () => {
+    const status = run('opencode', 'output', {
+      flow: 'idle',
+      screen: 'Allow once  Reject is the list of actions.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  // Review 3: the remembered question for an action row includes the non-blank rows directly
+  // above it, so a permission for another file counts as a new question.
+  it('opencode: a permission for another file after an answer counts as a new question', () => {
+    const s = new StatusTracker('opencode', 'output', { now: () => 1_000_000 })
+    s.onInput('do the task\r')
+    s.onScreen('△ Permission required\n  → Edit src/a.ts\nAllow once  Always allow  Reject')
+    expect(s.get().state).toBe('waiting')
+    s.onInput('\r')
+    expect(s.get().state).toBe('working')
+    // The next permission is for a different file: the rows above the action row differ.
+    s.onScreen('△ Permission required\n  → Edit src/b.ts\nAllow once  Always allow  Reject')
+    expect(s.get().state).toBe('waiting')
+  })
+
+  it('opencode: the same dialog drawn again in the same place stays answered (known limit)', () => {
+    const s = new StatusTracker('opencode', 'output', { now: () => 1_000_000 })
+    s.onInput('do the task\r')
+    s.onScreen('△ Permission required\n  → Edit src/a.ts\nAllow once  Always allow  Reject')
+    expect(s.get().state).toBe('waiting')
+    s.onInput('\r')
+    expect(s.get().state).toBe('working')
+    // The very same dialog drawn again in the same place cannot be told apart from the old one.
+    s.onScreen('△ Permission required\n  → Edit src/a.ts\nAllow once  Always allow  Reject')
+    expect(s.get().state).not.toBe('waiting')
+  })
+
+  // Every real screen that counted before must still count. These are the exact rows from the
+  // released sources, with links beside each fixture at the top of this file.
+  it('all real dialog screens from the released sources still read as waiting', () => {
+    const cases: Array<[AgentKind, SignalSource, string]> = [
+      ['codex', 'notify', CODEX_DIALOG],
+      ['codex', 'notify', CODEX_DIALOG_CLIPPED],
+      ['codex', 'notify', CODEX_PERMISSIONS],
+      ['codex', 'notify', CODEX_FORM],
+      ['gemini', 'output', GEMINI_SHELL],
+      ['gemini', 'output', GEMINI_EDIT],
+      ['gemini', 'output', GEMINI_MCP],
+      ['opencode', 'output', OPENCODE_PERMISSION],
+      ['opencode', 'output', OPENCODE_PERMISSION_SAVE],
+      ['opencode', 'output', OPENCODE_PERMISSION_DIFF],
+      ['opencode', 'output', OPENCODE_FORM],
+      ['qwen', 'output', QWEN_LOADING],
+      ['qwen', 'output', QWEN_LOADING_CUT],
+      ['qwen', 'output', QWEN_CONFIRM],
+      ['qwen', 'output', QWEN_EDIT],
+      ['qwen', 'output', QWEN_EXEC],
+      ['qwen', 'output', QWEN_SHELL],
+      ['aider', 'output', AIDER_CREATE],
+      ['aider', 'output', AIDER_SHELL],
+      ['aider', 'output', AIDER_URL],
+      ['aider', 'output', AIDER_LINT]
+    ]
+    for (const [agent, signals, screen] of cases) {
+      const status = run(agent, signals, { flow: 'submit', screen })
+      expect(status.state, `agent ${agent} screen: ${JSON.stringify(screen)}`).toBe('waiting')
+    }
+  })
+})

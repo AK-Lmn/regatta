@@ -135,12 +135,20 @@ export class StatusTracker {
     this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
 
     // An answered question that left the screen no longer suppresses a new one with the same words.
-    if (this.answeredQuestion !== null && !recent.some((r) => r.text.trim().startsWith(this.answeredQuestion!))) {
-      this.answeredQuestion = null
+    // A question can span several rows (an OpenCode action row with the rows above it), so the
+    // first row of the remembered text is what a visible copy starts with.
+    if (this.answeredQuestion !== null) {
+      const firstLine = this.answeredQuestion.split('\n')[0]!
+      if (!recent.some((r) => r.text.trim().startsWith(firstLine))) {
+        this.answeredQuestion = null
+      }
     }
     // Every copy that was there when the user answered is answered. One more copy below them is a new question.
-    const copies = (question: string | null): number =>
-      question === null ? 0 : filled.filter((r) => r.text.trim().startsWith(question)).length
+    const copies = (question: string | null): number => {
+      if (question === null) return 0
+      const firstLine = question.split('\n')[0]!
+      return filled.filter((r) => r.text.trim().startsWith(firstLine)).length
+    }
     this.answeredCopies = Math.min(this.answeredCopies, copies(this.answeredQuestion))
     const asksAgain = copies(this.answeredQuestion) > this.answeredCopies
 
@@ -160,8 +168,21 @@ export class StatusTracker {
         continue
       }
       sawQuestion = true
-      if (this.questionIsLive(line.text, line.row, pattern, below, cursorRow, asksAgain)) {
-        this.liveQuestion = line.text.trim()
+      // For an action row the row alone does not say what the permission is for, so the identity
+      // includes the non-blank rows directly above it in the visible part. The very same dialog
+      // drawn again in the same place cannot be told apart from the old one.
+      let identity = line.text.trim()
+      if (pattern.actionRow) {
+        const above: string[] = []
+        for (let j = k - 1; j >= 0; j--) {
+          const t = texts[j]!.trim()
+          if (t === '') break
+          above.unshift(t)
+        }
+        identity = [...above, identity].join('\n')
+      }
+      if (this.questionIsLive(identity, line.row, pattern, below, cursorRow, asksAgain)) {
+        this.liveQuestion = identity
         this.visibleCopies = copies(this.liveQuestion)
         return this.set('waiting', pattern.label, 'output')
       }
@@ -318,9 +339,13 @@ export class StatusTracker {
     asksAgain: boolean
   ): boolean {
     const onCursor = row === cursorRow
-    const resumed = (pattern.with ? matchBusy(below) : matchWorking(below)) !== null
+    const resumed = (pattern.with || pattern.withActionRow ? matchBusy(below) : matchWorking(below)) !== null
+    // An action row is identified by its whole context (the rows above it too), so the answered
+    // check compares the full identity; other questions compare the row text by prefix.
     const answered =
-      this.answeredQuestion !== null && !asksAgain && text.trim().startsWith(this.answeredQuestion)
+      this.answeredQuestion !== null &&
+      !asksAgain &&
+      (pattern.actionRow ? text === this.answeredQuestion : text.startsWith(this.answeredQuestion))
     return onCursor || (!resumed && !answered)
   }
 
