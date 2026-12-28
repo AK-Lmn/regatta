@@ -78,6 +78,8 @@ describe('isTerminalReport', () => {
       expect(typeof isTerminalReport(part.repeat(1_000_000 / part.length))).toBe('boolean')
       expect(typeof isTerminalReport(part.repeat(4000 / part.length) + 'x')).toBe('boolean')
     }
-    expect(performance.now() - start).toBeLessThan(500)
+    // Eight times the old bound: a backtracking blowup takes minutes, a busy machine needs the room,
+    // and the bound stays under the default test timeout so this assertion is what fails.
+    expect(performance.now() - start).toBeLessThan(4000)
   })
 })
