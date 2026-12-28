@@ -18,6 +18,12 @@ const REPORT_START = /\x1b(?:\[M[^\x00-\x1f]{0,2}|[\]P][ -~]{0,1024}\x1b?)$/y
 
 /** The parts of one key press arrive together. Whatever comes later was typed after the Escape key. */
 const SPLIT_MS = 50
+/**
+ * A paste can arrive in several writes, so it stays open much longer than one key press.
+ * A lost closing marker must still not swallow later Enter presses for good.
+ * 1000 ms covers slow chunked pastes on a cold machine yet recovers before a user notices.
+ */
+const PASTE_IDLE_MS = 1000
 
 /** Removes key sequences, including split ones. CR means submit, LF is a line inside a paste. */
 export function typedText(held: HeldKey, data: string, now: number): string {
@@ -27,7 +33,7 @@ export function typedText(held: HeldKey, data: string, now: number): string {
   else out = held.text.slice(1)
   held.text = ''
   // A lost closing marker must not swallow later Enter presses.
-  if (held.pasting && now - held.at > SPLIT_MS) held.pasting = held.pastedCR = false
+  if (held.pasting && now - held.at > PASTE_IDLE_MS) held.pasting = held.pastedCR = false
 
   let i = 0
   while (i < input.length) {
