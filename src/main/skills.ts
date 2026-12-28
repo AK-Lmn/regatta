@@ -228,10 +228,19 @@ function parseBlockScalar(lines: string[], folded: boolean): string {
 
   const paragraphs: string[] = []
   let current: string[] = []
+  const foldParagraph = (paragraph: string[]): string =>
+    paragraph
+      .map((line, i) => {
+        if (i === 0) return line
+        // More-indented lines (for example code) keep the break on either side.
+        const separated = /^[ \t]/.test(line) || /^[ \t]/.test(paragraph[i - 1]!)
+        return (separated ? '\n' : ' ') + line
+      })
+      .join('')
   for (const line of dedented) {
     if (line === '') {
       if (current.length > 0) {
-        paragraphs.push(current.join(' '))
+        paragraphs.push(foldParagraph(current))
         current = []
       } else if (paragraphs.length > 0) {
         paragraphs.push('')
@@ -240,6 +249,6 @@ function parseBlockScalar(lines: string[], folded: boolean): string {
       current.push(line)
     }
   }
-  if (current.length > 0) paragraphs.push(current.join(' '))
+  if (current.length > 0) paragraphs.push(foldParagraph(current))
   return paragraphs.join('\n')
 }
