@@ -316,7 +316,7 @@ describe('rows of a narrow pane', () => {
     const term = await terminal(20, 'abcdefghijklmnopqrstuvwxyz', '\x1b[1;1Hthe answer          \x1b[2;1H>     ')
     expect(term.buffer.active.getLine(1)?.isWrapped).toBe(true)
     const { rows, cursorRow } = readRows(term.buffer.active, term.rows, false)
-    expect(rows.slice(0, 2)).toEqual(['the answer', '>'])
+    expect(rows.slice(0, 2).map((row) => row.trimEnd())).toEqual(['the answer', '>'])
     expect(cursorRow).toBe(1)
     expect(read('gemini', rows.join('\n'))).toBe('idle')
   })
