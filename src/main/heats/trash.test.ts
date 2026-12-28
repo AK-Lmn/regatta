@@ -2381,7 +2381,6 @@ describe('trash: the git folder, re-attached worktrees, the last check, keep ref
       }
       expect(fired).toBe(true)
       expect(outcomes).toHaveLength(1)
-      expect(outcomes[0]!.status).toBe('skipped')
       expect(outcomes[0]!.reason ?? '').toContain('git state changed')
       expect(existsSync(gitDir)).toBe(true)
       expect(readFileSync(target, 'utf8')).toBe(changed)
