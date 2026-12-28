@@ -229,6 +229,7 @@ describe('Checkpoints', () => {
     expect(list[1]?.label).toBe('first')
   })
 
+  // The concurrent snapshots run real Git and lsof, which can take over five seconds on a busy computer.
   it('handles two sessions sharing a folder without corrupting git state', async () => {
     const baseDir = temp('regatta-chk-base-')
     const cwd = makeRepo()
@@ -257,5 +258,5 @@ describe('Checkpoints', () => {
     const listB = checkpoints.list('sess-b')
     expect(listA.length).toBeGreaterThanOrEqual(1)
     expect(listB.length).toBeGreaterThanOrEqual(1)
-  })
+  }, 30_000)
 })
