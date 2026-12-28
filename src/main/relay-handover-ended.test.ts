@@ -132,6 +132,22 @@ describe.concurrent('a handover whose new agent ends', () => {
     expect(h.manager.get(second.id)?.notice).toBeUndefined()
   })
 
+  it('keeps the brief when the person cleared the line and sent something else', async () => {
+    // Regatta's own Enter waits behind the opening checkpoint, and the brief stands in the input.
+    const h = await setup({ holdEnterOf: 'fake' })
+    const { id } = await h.relay.continueIn(h.oldId, 'fake')
+    await vi.waitUntil(() => flat(h.manager.screenText(id)).includes('Carryonfromhere.'), { timeout: 25_000, interval: 50 })
+    await wait(400)
+    // Ctrl-U empties the line, so the agent gets only what is typed after it.
+    h.manager.write(id, '\x15')
+    h.manager.write(id, 'show git status')
+    h.manager.write(id, '\r')
+    h.releaseStart()
+    await vi.waitUntil(() => h.manager.get(id)?.notice?.text.includes('Check whether it was sent'), { timeout: 15_000, interval: 50 })
+    expect(h.manager.get(id)?.notice?.brief).toContain('Carry on from here.')
+    expect(h.manager.get(h.oldId)?.limit).not.toBeNull()
+  })
+
   it('says the brief was not sent when the agent dies after the paste but before Enter', async () => {
     // The Test Agent's box is known, so the brief goes out by itself once the box has settled. Its Enter
     // waits in the input queue behind the opening checkpoint, which this test never finishes.

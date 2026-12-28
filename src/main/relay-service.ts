@@ -80,7 +80,7 @@ export class RelayService {
       this.cancelPlan(id)
       this.interruptHandover(id)
     }
-    this.deps.sessions.onUserSubmit = (id, text) => this.personSubmitted(id, text)
+    this.deps.sessions.onUserSubmit = (id, text, edited) => this.personSubmitted(id, text, edited)
     // A pane whose process ended can never finish its handover: say what happened instead of waiting forever.
     this.deps.sessions.onSessionExit = (id) => this.handoverEnded(id)
     this.deps.sessions.onSessionRemoved = (id) => {
@@ -288,17 +288,19 @@ export class RelayService {
   /**
    * The person sent something in the pane while the brief was theirs to send. When it was the brief, the
    * handover is done: no note may say it was not sent, and no button may send it again. The old pane keeps
-   * its card, because what stood in the input is only known from the keys.
+   * its card, because what stood in the input is only known from the keys. After keys that change the line,
+   * such as Ctrl-U, it is not known at all, and the note asks the person to check.
    */
-  private personSubmitted(id: string, text: string): void {
+  private personSubmitted(id: string, text: string, edited: boolean): void {
     const handover = this.handovers.get(id)
     if (handover?.phase !== 'offered' && handover?.phase !== 'placed') return
     const { sessions } = this.deps
     // Enter on a question answers the question, whatever stands in the input.
-    if (sessions.get(id)?.status.state !== 'waiting' && sentBrief(text, handover.brief)) {
+    const sent = sessions.get(id)?.status.state !== 'waiting' && sentBrief(text, handover.brief)
+    if (sent && !edited) {
       this.handovers.delete(id)
       sessions.notify(id, null)
-    } else if (handover.phase === 'placed') {
+    } else if (sent || handover.phase === 'placed') {
       this.handovers.delete(id)
       sessions.notify(id, { text: 'The handover brief stood in this pane when you pressed Enter. Check whether it was sent.', brief: handover.brief })
     }

@@ -12,7 +12,7 @@ import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { readRows } from './status/rows'
 import { StatusTracker } from './status/tracker'
-import { enterDelay, isTerminalReport, typedText, type HeldKey } from './typed-text'
+import { editsLine, enterDelay, isTerminalReport, typedText, type HeldKey } from './typed-text'
 
 const execFile = promisify(execFileCb)
 
@@ -50,6 +50,8 @@ interface QueuedInput {
   submit: boolean
   /** The line Enter submitted, for the step label and the slash-command rule. */
   submitted: string
+  /** A key such as Ctrl-U may have changed the line, so the agent may have got another text than `submitted`. */
+  edited: boolean
   control?: WriteControl
 }
 
@@ -83,6 +85,8 @@ interface Session {
   onlyAnswersKeys: boolean
   /** Some of the text typed since the last Enter was no answer to a question of the agent. */
   drafted: boolean
+  /** Since the last Enter a key such as Ctrl-U or an arrow came, so `typed` may not be what stands in the input. */
+  edited: boolean
   /** Claude Code can report turn boundaries through hooks (UserPromptSubmit and Stop). */
   hookCapable: boolean
   /** A hook event has arrived, so the hooks are known to work and now mark the step boundaries. */
@@ -173,8 +177,11 @@ export class SessionManager {
   private ticker: NodeJS.Timeout
   /** Told when the user types into a pane. The relay service uses it to cancel a scheduled resume. */
   onUserInput: ((id: string) => void) | null = null
-  /** Told once a submit of the user has reached the agent, with the text it sent, while the status is still the one before it. */
-  onUserSubmit: ((id: string, text: string) => void) | null = null
+  /**
+   * Told once a submit of the user has reached the agent, while the status is still the one before it. `edited` means
+   * that keys such as Ctrl-U were used, so the agent may have got something else than `text`.
+   */
+  onUserSubmit: ((id: string, text: string, edited: boolean) => void) | null = null
   /** Told when a pane's process exits, once its status says so. The relay service uses it to finish a handover the dead pane cannot complete. */
   onSessionExit: ((id: string) => void) | null = null
   /** Told when a pane goes away. */
@@ -246,6 +253,7 @@ export class SessionManager {
       state: 'starting',
       onlyAnswersKeys: false,
       drafted: false,
+      edited: false,
       hookCapable: agent.kind === 'claude' && agent.signals === 'hooks',
       hookSeen: false,
       inputQueue: [],
@@ -574,7 +582,7 @@ export class SessionManager {
       s.stepFor = null
     }
     s.pty.write(job.data)
-    if (job.fromUser && job.submit) this.onUserSubmit?.(s.info.id, job.submitted)
+    if (job.fromUser && job.submit) this.onUserSubmit?.(s.info.id, job.submitted, job.edited)
     this.applyStatus(s, s.tracker.onInput(job.data, job.submit))
     job.control?.delivered?.()
   }
@@ -587,6 +595,7 @@ export class SessionManager {
     s.inputQueue.length = 0
     s.typed = ''
     s.drafted = false
+    s.edited = false
     s.heldKey = { text: '', at: 0 }
   }
 
@@ -648,7 +657,10 @@ export class SessionManager {
       }
       if (s.typed === '') s.drafted = false
     }
-    const job: QueuedInput = { data, fromUser, submit: typed.includes('\r'), submitted, control }
+    const submit = typed.includes('\r')
+    const edited = s.edited || (!isTerminalReport(data) && editsLine(data.slice(interruptAt + 1)))
+    s.edited = edited && !submit
+    const job: QueuedInput = { data, fromUser, submit, submitted, edited, control }
     // Pressing Enter on an idle agent starts its work. The opening checkpoint must exist before the
     // agent can touch a file, so the Enter (and anything typed after it) waits for the snapshot.
     const waits = job.submit && this.mustWait(s)

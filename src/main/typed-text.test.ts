@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isTerminalReport, typedText, type HeldKey } from './typed-text'
+import { editsLine, isTerminalReport, typedText, type HeldKey } from './typed-text'
 
 /** Reads the writes, `gap` milliseconds apart. */
 function read(writes: string[], gap = 0): string {
@@ -117,5 +117,15 @@ describe('isTerminalReport', () => {
     // Eight times the old bound: a backtracking blowup takes minutes, a busy machine needs the room,
     // and the bound stays under the default test timeout so this assertion is what fails.
     expect(performance.now() - start).toBeLessThan(4000)
+  })
+})
+
+describe('editsLine', () => {
+  it.each(['\x15', '\x17', '\x01', '\t', '\x1b[D', '\x1b[3~', '\x1b\x7f', 'abc\x0b'])('knows that %j can change the line unseen', (data) => {
+    expect(editsLine(data)).toBe(true)
+  })
+
+  it.each(['abc', '\r', '\n', '\x7f', '\b', '\x1b[200~one\r\ttwo\x1b[201~', 'é 日本'])('knows that %j is followed', (data) => {
+    expect(editsLine(data)).toBe(false)
   })
 })
