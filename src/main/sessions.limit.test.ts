@@ -195,6 +195,8 @@ describe('a scheduled resume and the message on the screen', () => {
     await print('Usage limit reached. Try again in 1h.\r\n')
     const moved = relay.continueIn(id, 'gemini')
     await vi.waitFor(() => expect(ptys).toHaveLength(2))
+    // The new agent opens its input (its own switch to bracketed paste), so the brief goes out as one paste.
+    ptys[1]!.print('\x1b[?2004h> ')
     await vi.advanceTimersByTimeAsync(5_000)
     await moved
     expect(ptys[1]!.written.join('')).toContain(`What the user asked last:\n${request}\n`)

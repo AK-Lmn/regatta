@@ -20,19 +20,47 @@ function fakeSessions(
   sessions: SessionInfo[],
   created: SessionInfo[] = [],
   emitted: (LimitInfo | null)[] = []
-): SessionManager & { written: Written[]; dismissed: string[] } {
+): SessionManager & { written: Written[]; dismissed: string[]; notices: { id: string; notice: string | null }[]; notReady: Set<string>; hold: boolean; held: { id: string; data: string; fromUser: boolean; control?: { cancelled?: () => boolean; delivered?: () => void } }[]; release: () => void } {
   const map = new Map(sessions.map((s) => [s.id, s]))
   const manager = {
     written: [] as Written[],
     dismissed: [] as string[],
+    notices: [] as { id: string; notice: string | null }[],
+    /** Panes whose agent has not switched bracketed paste on yet. */
+    notReady: new Set<string>(),
+    /** When true, writes wait in `held` instead of reaching the pane, like input queued behind a checkpoint. */
+    hold: false,
+    held: [] as { id: string; data: string; fromUser: boolean; control?: { cancelled?: () => boolean; delivered?: () => void } }[],
     onUserInput: null as ((id: string) => void) | null,
     get: (id: string) => map.get(id),
     lastPrompt: (id: string) => map.get(id)?.title === 'ask-me' ? 'fix the failing auth test' : '',
     screenText: (id: string) => (map.has(id) ? 'Test Agent 1.0\n> fix the tests\nDone. 21 tests pass.' : ''),
     size: (id: string) => (map.has(id) ? { cols: 120, rows: 30 } : { cols: 100, rows: 30 }),
-    paste: (id: string, data: string, fromUser = true) => manager.write(id, data, fromUser),
-    write: (id: string, data: string, fromUser = true) => {
+    pasteReady: (id: string) => map.has(id) && !manager.notReady.has(id),
+    notify: (id: string, notice: string | null) => {
+      manager.notices.push({ id, notice })
+      const info = map.get(id)
+      if (info) info.notice = notice
+    },
+    paste: (id: string, data: string, fromUser = true, control?: { cancelled?: () => boolean; delivered?: () => void }) =>
+      manager.write(id, data, fromUser, control),
+    write: (id: string, data: string, fromUser = true, control?: { cancelled?: () => boolean; delivered?: () => void }) => {
+      if (manager.hold) {
+        manager.held.push({ id, data, fromUser, control })
+        return
+      }
+      if (control?.cancelled?.()) return
       manager.written.push({ id, text: data, fromUser })
+      control?.delivered?.()
+    },
+    /** Lets the held writes reach the pane, in order, like a drained input queue. */
+    release: () => {
+      manager.hold = false
+      for (const job of manager.held.splice(0)) {
+        if (job.control?.cancelled?.()) continue
+        manager.written.push({ id: job.id, text: job.data, fromUser: job.fromUser })
+        job.control?.delivered?.()
+      }
     },
     dismissLimit: (id: string) => {
       const info = map.get(id)
@@ -69,7 +97,7 @@ function fakeSessions(
       return info
     }
   }
-  return manager as unknown as SessionManager & { written: Written[]; dismissed: string[] }
+  return manager as unknown as SessionManager & { written: Written[]; dismissed: string[]; notices: { id: string; notice: string | null }[]; notReady: Set<string>; hold: boolean; held: { id: string; data: string; fromUser: boolean; control?: { cancelled?: () => boolean; delivered?: () => void } }[]; release: () => void }
 }
 
 function session(id: string, limit: LimitInfo | null): SessionInfo {
@@ -265,6 +293,91 @@ exec '${realGit}' "$@"
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
+  })
+
+  it('waits for the new agent to switch bracketed paste on before typing the brief', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 5000 })
+    const moving = relay.continueIn('aaa', 'codex')
+    await new Promise((done) => setTimeout(done, 300))
+    // Nothing is typed while the agent has not opened its input, and the old card stays.
+    expect(s.written).toEqual([])
+    expect(s.get('aaa')?.limit).not.toBeNull()
+    s.notReady.delete('new01')
+    await moving
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
+    const typed = s.written.map((w) => w.text).join('')
+    expect(typed).toContain('Carry on from here.')
+    expect(s.get('aaa')?.limit).toBeNull()
+    expect(s.notices).toEqual([])
+  })
+
+  it('tells the user and keeps the brief when the new agent never opens its input', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 300 })
+    await relay.continueIn('aaa', 'codex')
+    await new Promise((done) => setTimeout(done, 600))
+    // Nothing was typed: a raw brief would reach the agent as loose lines.
+    expect(s.written).toEqual([])
+    expect(s.notices.at(-1)?.id).toBe('new01')
+    expect(s.notices.at(-1)?.notice).toContain('did not get ready for input')
+    expect(s.notices.at(-1)?.notice).toContain('Carry on from here.')
+    // The old pane keeps its card, so the handover can be tried again.
+    expect(s.get('aaa')?.limit).not.toBeNull()
+    expect(s.dismissed).toEqual([])
+  })
+
+  it('types nothing into the new pane when the user types there first', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 5000 })
+    await relay.continueIn('aaa', 'codex')
+    s.onUserInput?.('new01')
+    s.notReady.delete('new01')
+    await new Promise((done) => setTimeout(done, 300))
+    expect(s.written).toEqual([])
+    expect(s.notices.at(-1)?.notice).toContain('Carry on from here.')
+    expect(s.get('aaa')?.limit).not.toBeNull()
+  })
+
+  it('types nothing when the new pane is closed while the brief is waiting', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 5000 })
+    await relay.continueIn('aaa', 'codex')
+    s.onSessionRemoved?.('new01')
+    s.notReady.delete('new01')
+    await new Promise((done) => setTimeout(done, 300))
+    expect(s.written).toEqual([])
+    // The pane is gone, so there is no one to tell; the old pane keeps its card.
+    expect(s.notices).toEqual([])
+    expect(s.get('aaa')?.limit).not.toBeNull()
+  })
+
+  it('presses Enter only after the brief has gone out', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
+    // The brief is one write, and the Enter comes after it, never before.
+    expect(s.written.map((w) => w.text)).toEqual([expect.stringContaining('Carry on from here.'), '\r'])
+    expect(s.written.every((w) => w.fromUser === false)).toBe(true)
+  })
+
+  it('presses Enter only after the brief has gone out, even when the brief waited in the queue', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.hold = true
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    await relay.continueIn('aaa', 'codex')
+    await new Promise((done) => setTimeout(done, 500))
+    // The brief still waits in the queue, so no Enter may have been written after it.
+    expect(s.written).toEqual([])
+    expect(s.held.map((h) => h.data)).toEqual([expect.stringContaining('Carry on from here.')])
+    s.release()
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
+    expect(s.written.map((w) => w.text)).toEqual([expect.stringContaining('Carry on from here.'), '\r'])
   })
 
   it('ignores inherited git routing variables when reading status and diff for the brief', async () => {

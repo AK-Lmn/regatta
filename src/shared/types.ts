@@ -83,6 +83,8 @@ export interface SessionInfo {
   draft?: boolean
   /** A prompt has waited a moment by now, because the undo point of its step is still being made. */
   saving?: boolean
+  /** A notice shown in the pane, for example a handover brief that could not be delivered and is kept here. */
+  notice?: string | null
   /** Claude Code's transcript file for this session, from its hook payloads. */
   transcriptPath: string | null
   /** The sign-in this pane runs with (an AccountInfo id); null for agents without accounts. */

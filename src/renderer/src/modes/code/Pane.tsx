@@ -195,6 +195,15 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
           Making an undo point before {AGENTS[session.agent].name} starts.
         </div>
       )}
+      {session.notice && !ended && (
+        <div
+          data-testid="pane-notice"
+          role="status"
+          className="absolute inset-x-3 bottom-3 max-h-1/2 overflow-y-auto rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] text-muted shadow-xl backdrop-blur animate-fade-up whitespace-pre-wrap"
+        >
+          {session.notice}
+        </div>
+      )}
       {ended && (
         <div className="absolute inset-x-3 bottom-3 flex items-center gap-2 rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up">
           <span className="text-muted">
