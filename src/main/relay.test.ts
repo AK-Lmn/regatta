@@ -202,9 +202,15 @@ describe('detectLimit: a wait or a date the clock time alone does not tell', () 
 })
 
 describe('formatResetTime', () => {
+  const wallClock = (value: Date): string => value.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+
   it('says the day when the time is a day or more away', () => {
-    expect(formatResetTime(new Date(2026, 9, 20, 17, 0).getTime(), NOW)).toMatch(/20/)
-    expect(formatResetTime(new Date(2026, 9, 15, 3, 0).getTime(), NOW)).not.toMatch(/15/)
+    const later = new Date(2026, 9, 20, 17, 0)
+    const expected = later.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+    expect(formatResetTime(later.getTime(), NOW)).toBe(expected)
+
+    const soon = new Date(2026, 9, 15, 3, 0)
+    expect(formatResetTime(soon.getTime(), NOW)).toBe(wallClock(soon))
   })
 
   it('does not take the length of a turn or of a command for the wait', () => {
@@ -215,8 +221,10 @@ describe('formatResetTime', () => {
   })
 
   it('writes a wall clock time', () => {
-    expect(formatResetTime(new Date(2026, 9, 14, 18, 30).getTime())).toContain('6:30')
-    expect(formatResetTime(new Date(2026, 9, 14, 0, 5).getTime())).toContain('12:05')
+    const evening = new Date(2026, 9, 14, 23, 30)
+    const midnight = new Date(2026, 9, 15, 0, 5)
+    expect(formatResetTime(evening.getTime(), NOW)).toBe(wallClock(evening))
+    expect(formatResetTime(midnight.getTime(), NOW)).toBe(wallClock(midnight))
   })
 })
 

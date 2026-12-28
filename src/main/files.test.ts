@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { chmodSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +7,7 @@ import { listDir, readFile, writeFile } from './files'
 let root = ''
 let outside = ''
 
-beforeAll(() => {
+beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'rg-files-'))
   outside = mkdtempSync(join(tmpdir(), 'rg-files-out-'))
 
@@ -30,7 +30,7 @@ beforeAll(() => {
   symlinkSync(outside, join(root, 'escape'), 'dir')
 })
 
-afterAll(() => {
+afterEach(() => {
   rmSync(root, { recursive: true, force: true })
   rmSync(outside, { recursive: true, force: true })
 })

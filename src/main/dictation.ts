@@ -34,6 +34,8 @@ export interface DictationDeps {
   dataDir: string
   env: () => Record<string, string>
   emit: (status: DictationStatus) => void
+  /** Bound on each cleanup step in fetchToFile, in milliseconds. Defaults to 2000. Tests inject a short value. */
+  cleanupMs?: number
 }
 
 interface ActiveDownload {
@@ -129,7 +131,7 @@ export class Dictation {
       await this.fetchToFile(this.modelUrl(id), part, controller.signal, (received, total) => {
         this.downloadState = { id, received, total }
         this.emitSnapshot()
-      })
+      }, this.deps.cleanupMs)
       if (statSync(part).size < MIN_MODEL_BYTES) {
         rmSync(part, { force: true })
         this.lastError = 'That download was too small to be a model. Try again.'
@@ -218,56 +220,144 @@ export class Dictation {
     url: string,
     dest: string,
     signal: AbortSignal,
-    onProgress: (received: number, total: number) => void
+    onProgress: (received: number, total: number) => void,
+    cleanupMs = 2000
   ): Promise<void> {
+    // Waits for a promise at most `ms`; the timer is cleared afterwards and a late
+    // rejection of `p` is absorbed here, so it never becomes an unhandled rejection.
+    const bounded = <T>(p: Promise<T>, ms: number): Promise<T | undefined> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      return Promise.race([
+        p.then(
+          (value) => value,
+          () => undefined
+        ),
+        new Promise<undefined>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(undefined), ms)
+        })
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer)
+      })
+    }
     return new Promise<void>((resolve, reject) => {
       if (signal.aborted) {
         reject(new Error('The download was cancelled.'))
         return
       }
-      const onAbort = (): void => reject(new Error('The download was cancelled.'))
-      signal.addEventListener('abort', onAbort, { once: true })
       void (async () => {
+        let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+        let body: ReadableStream<Uint8Array> | null = null
         const file = createWriteStream(dest)
-        // Opening and writing report failures as events; with no listener one would crash the app.
-        file.on('error', (err) => reject(err))
+
+        // One interrupt promise for both cancel and file errors, so a file error goes
+        // through the same ordered cleanup as a cancel instead of rejecting at once.
+        let interruptReason: Error | null = null
+        let notifyInterrupt: () => void = () => {}
+        const interrupted = new Promise<void>((resolveInterrupt) => {
+          notifyInterrupt = resolveInterrupt
+        })
+        const onAbort = (): void => {
+          interruptReason = new Error('The download was cancelled.')
+          notifyInterrupt()
+        }
+        const onFileError = (err: Error): void => {
+          interruptReason = err
+          notifyInterrupt()
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        file.on('error', onFileError)
+
+        // Races an operation against the interrupt. A late settle of `op` is absorbed
+        // by the handlers attached here, so it never becomes an unhandled rejection.
+        const race = <T>(
+          op: Promise<T>
+        ): Promise<{ ok: true; value: T } | { ok: false; reason: Error }> =>
+          Promise.race([
+            op.then(
+              (value) => ({ ok: true as const, value }),
+              (err: Error) => ({ ok: false as const, reason: err })
+            ),
+            interrupted.then(() => ({
+              ok: false as const,
+              reason: interruptReason ?? new Error('The download failed. Try again.')
+            }))
+          ])
+
+        // Ordered cleanup, each step bounded so a primitive that never settles cannot
+        // lock out later downloads for good: stop the body, close the file, then settle.
+        // The file error listener stays attached: removing it before destroy() could
+        // crash the process on a late error event, and after the interrupt promise has
+        // resolved it is a harmless no-op.
+        const cleanup = async (err: Error): Promise<void> => {
+          signal.removeEventListener('abort', onAbort)
+          if (reader) await bounded(reader.cancel(err), cleanupMs)
+          else if (body) await bounded(body.cancel(err), cleanupMs)
+          if (!file.closed) {
+            await bounded(
+              new Promise<void>((resolveClose) => {
+                file.once('close', resolveClose)
+                file.destroy()
+              }),
+              cleanupMs
+            )
+          }
+        }
+
         try {
-          const res = await fetch(url, { signal, redirect: 'follow' })
-          if (!res.ok || !res.body) throw new Error(`The download failed (HTTP ${res.status}).`)
+          const fetching = fetch(url, { signal, redirect: 'follow' })
+          const answer = await race(fetching)
+          if (!answer.ok) {
+            // The file failed first: an answer that still comes must not keep its connection open.
+            void fetching.then((late) => late.body?.cancel()).catch(() => {})
+            throw answer.reason
+          }
+          const res = answer.value
+          if (signal.aborted) throw new Error('The download was cancelled.')
+          if (!res.ok || !res.body) {
+            // Cancel the body so a non-OK answer does not leave its socket open.
+            if (res.body) await bounded(res.body.cancel(), cleanupMs)
+            throw new Error(`The download failed (HTTP ${res.status}).`)
+          }
+          body = res.body
           const total = Number(res.headers.get('content-length') ?? 0)
-          const reader = res.body.getReader()
+          reader = body.getReader()
           let received = 0
           let lastEmit = 0
           for (;;) {
-            const { done, value } = await reader.read()
+            const read = await race(reader.read())
+            if (!read.ok) throw read.reason
+            const { done, value } = read.value
             if (done) break
             received += value.byteLength
-            await new Promise<void>((resolveChunk, rejectChunk) => {
-              file.write(value, (err) => {
-                if (err) rejectChunk(err)
-                else resolveChunk()
+            const write = await race(
+              new Promise<void>((resolveChunk, rejectChunk) => {
+                file.write(value, (err) => {
+                  if (err) rejectChunk(err)
+                  else resolveChunk()
+                })
               })
-            })
+            )
+            if (!write.ok) throw write.reason
             const now = Date.now()
             if (now - lastEmit >= PROGRESS_EMIT_MS) {
               lastEmit = now
               onProgress(received, Number.isFinite(total) ? total : 0)
             }
           }
-          await new Promise<void>((resolveEnd, rejectEnd) => {
-            file.on('error', rejectEnd)
-            file.end(() => resolveEnd())
-          })
+          const end = await race(
+            new Promise<void>((resolveEnd, rejectEnd) => {
+              // Node hands the last write's failure to this callback, possibly before the 'error' event.
+              file.end((err?: Error | null) => (err ? rejectEnd(err) : resolveEnd()))
+            })
+          )
+          if (!end.ok) throw end.reason
+          if (signal.aborted) throw new Error('The download was cancelled.')
           signal.removeEventListener('abort', onAbort)
           resolve()
         } catch (err) {
-          signal.removeEventListener('abort', onAbort)
-          try {
-            file.destroy()
-          } catch {
-            // The stream is already gone.
-          }
-          reject(err instanceof Error ? err : new Error('The download failed. Try again.'))
+          const error = err instanceof Error ? err : new Error('The download failed. Try again.')
+          await cleanup(error)
+          reject(error)
         }
       })()
     })

@@ -4,9 +4,25 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { DictationStatus } from '../shared/dictation'
 import { Dictation, cleanTranscript } from './dictation'
+
+// Track the 'close' event of every write stream the product opens, so a test can assert
+// that the file was closed before the download returned.
+const { fileCloseEvents } = vi.hoisted(() => ({ fileCloseEvents: [] as string[] }))
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  return {
+    ...actual,
+    createWriteStream: (path: Parameters<typeof actual.createWriteStream>[0], options?: Parameters<typeof actual.createWriteStream>[1]) => {
+      const stream = actual.createWriteStream(path, options)
+      stream.on('close', () => fileCloseEvents.push(String(path)))
+      return stream
+    }
+  }
+})
 
 const cleanup: string[] = []
 let binDir = ''
@@ -36,7 +52,8 @@ afterAll(() => {
 
 function makeDictation(
   dataDir: string,
-  extraEnv: Record<string, string> = {}
+  extraEnv: Record<string, string> = {},
+  cleanupMs?: number
 ): { dictation: Dictation; emitted: DictationStatus[] } {
   const emitted: DictationStatus[] = []
   const dictation = new Dictation({
@@ -44,7 +61,8 @@ function makeDictation(
     env: () => ({ PATH: '', ...extraEnv }),
     emit: (status) => {
       emitted.push(status)
-    }
+    },
+    cleanupMs
   })
   return { dictation, emitted }
 }
@@ -363,6 +381,176 @@ describe('download', () => {
     expect(status.download).toBeNull()
     expect(existsSync(join(dataDir, 'models', 'ggml-base.en.bin.part'))).toBe(false)
     expect(existsSync(join(dataDir, 'models', 'ggml-base.en.bin'))).toBe(false)
+  })
+
+  it('waits for the aborted fetch to clean up before returning', async () => {
+    let rejectRead: (reason: Error) => void = () => {}
+    let notifyReadStarted: () => void = () => {}
+    let cancelCalled = false
+    let cancelFinished = false
+    let releaseCancel: () => void = () => {}
+    const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
+    // The test holds cancel() open: the returned promise resolves only when the test releases it.
+    const cancelHeld = new Promise<void>((resolve) => { releaseCancel = resolve })
+    const fetchMock = (): Promise<Response> => Promise.resolve({
+      ok: true,
+      headers: new Headers({ 'Content-Length': String(11 * 1024 * 1024) }),
+      body: {
+        getReader: () => ({
+          read: () => new Promise<Uint8Array>((_, reject) => {
+            rejectRead = reject
+            notifyReadStarted()
+          }),
+          cancel: () => {
+            cancelCalled = true
+            return cancelHeld.then(() => { cancelFinished = true })
+          }
+        })
+      }
+    } as unknown as Response)
+    vi.stubGlobal('fetch', fetchMock)
+    fileCloseEvents.length = 0
+    try {
+      const dataDir = tempDir('regatta-dict-data-')
+      // The limit for the clean-up is far away, so a slow machine cannot reach it before cancel() is released.
+      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' }, 600_000)
+      const pending = dictation.download('base.en')
+      let closedWhenSettled: number | null = null
+      void pending.then(() => { closedWhenSettled = fileCloseEvents.length })
+      await readStarted
+      dictation.cancelDownload()
+      // Let the abort propagate: the pending read rejects, cleanup starts and calls cancel(), which is held.
+      await vi.waitUntil(() => cancelCalled, { timeout: 2000 })
+      // Give every queued continuation a chance to run before checking for an early return.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      // While cancel() is held, the download must NOT have settled.
+      expect(closedWhenSettled).toBeNull()
+      expect(cancelFinished).toBe(false)
+      // Release cancel(). The download now settles, and the file close must come first.
+      releaseCancel()
+      const status = await pending
+      expect(cancelFinished).toBe(true)
+      expect(status.error).toMatch(/cancelled/)
+      expect(status.download).toBeNull()
+      // The file was already closed at the moment the download settled.
+      expect(closedWhenSettled).toBeGreaterThan(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('a cancel() that never settles does not block later downloads', async () => {
+    let notifyReadStarted: () => void = () => {}
+    const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
+    const fetchMock = (): Promise<Response> => Promise.resolve({
+      ok: true,
+      headers: new Headers({ 'Content-Length': String(11 * 1024 * 1024) }),
+      body: {
+        getReader: () => ({
+          read: () => new Promise<Uint8Array>(() => { notifyReadStarted() }),
+          // cancel() never settles: the bounded cleanup must not wait for it forever.
+          cancel: () => new Promise<void>(() => {})
+        })
+      }
+    } as unknown as Response)
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const dataDir = tempDir('regatta-dict-data-')
+      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' }, 100)
+      const pending = dictation.download('base.en')
+      await readStarted
+      dictation.cancelDownload()
+      // The download settles within the bounded cleanup time, not never.
+      const status = await pending
+      expect(status.error).toMatch(/cancelled/)
+      expect(status.download).toBeNull()
+      // Swap in a fetch that completes, so the second download can finish.
+      vi.stubGlobal('fetch', (): Promise<Response> => {
+        const chunk = new Uint8Array(11 * 1024 * 1024)
+        return Promise.resolve({
+          ok: true,
+          headers: new Headers({ 'Content-Length': String(chunk.byteLength) }),
+          body: {
+            getReader: () => {
+              let sent = false
+              return {
+                read: () => {
+                  if (sent) return Promise.resolve({ done: true, value: undefined })
+                  sent = true
+                  return Promise.resolve({ done: false, value: chunk })
+                },
+                cancel: () => Promise.resolve()
+              }
+            }
+          }
+        } as unknown as Response)
+      })
+      // A second download can start and finish now.
+      const second = await dictation.download('large-v3-turbo-q5_0')
+      expect(second.error).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('a read() that ignores the abort does not block later downloads', async () => {
+    let notifyReadStarted: () => void = () => {}
+    let cancelCalled = false
+    const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
+    const fetchMock = (): Promise<Response> => Promise.resolve({
+      ok: true,
+      headers: new Headers({ 'Content-Length': String(11 * 1024 * 1024) }),
+      body: {
+        getReader: () => ({
+          // read() never settles and ignores the abort signal entirely.
+          read: () => new Promise<Uint8Array>(() => { notifyReadStarted() }),
+          cancel: () => {
+            cancelCalled = true
+            return Promise.resolve()
+          }
+        })
+      }
+    } as unknown as Response)
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const dataDir = tempDir('regatta-dict-data-')
+      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' }, 100)
+      const pending = dictation.download('base.en')
+      await readStarted
+      dictation.cancelDownload()
+      // The abort race reaches cancel() even though read() never settles.
+      const status = await pending
+      expect(cancelCalled).toBe(true)
+      expect(status.error).toMatch(/cancelled/)
+      expect(status.download).toBeNull()
+      // Swap in a fetch that completes, so the second download can finish.
+      vi.stubGlobal('fetch', (): Promise<Response> => {
+        const chunk = new Uint8Array(11 * 1024 * 1024)
+        return Promise.resolve({
+          ok: true,
+          headers: new Headers({ 'Content-Length': String(chunk.byteLength) }),
+          body: {
+            getReader: () => {
+              let sent = false
+              return {
+                read: () => {
+                  if (sent) return Promise.resolve({ done: true, value: undefined })
+                  sent = true
+                  return Promise.resolve({ done: false, value: chunk })
+                },
+                cancel: () => Promise.resolve()
+              }
+            }
+          }
+        } as unknown as Response)
+      })
+      // A second download can start and finish now.
+      const second = await dictation.download('large-v3-turbo-q5_0')
+      expect(second.error).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('allows only one download at a time', async () => {

@@ -26,6 +26,8 @@ vi.mock('@xterm/xterm', () => ({
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class {} }))
 
 it('replays output once when live batches straddle the window snapshot', async () => {
+  vi.resetModules()
+  output.length = 0
   vi.useFakeTimers()
   const listeners = new Map<string, (payload: EventChannels[keyof EventChannels]) => void>()
   const manager = new SessionManager({
