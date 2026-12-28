@@ -47,7 +47,8 @@ person moves a card to Done.
   in the column, and its latest line. Clicking opens the place it lives (the task, the Skipper
   view, the night report, the flow run, the pane).
 - Card actions by kind: Run (task to do), Stop (running), Retry (failed task or heat), Send back
-  (to review back to waiting, with a note for the next run), Merge (a winner), Mark done, Mark done
-  without merging, Archive (hide from the board).
+  (to review back to waiting, with a note for the next run), Merge (a winner), Open in Skipper to
+  choose (a heat or task in review without a single winner), Approve (a flow run waiting for
+  approval), Mark done (a task, without merging its heat), Archive (hide from the board).
 - The board is derived from the engines' own state; it stores only archived ids and send-back
   notes.

@@ -52,9 +52,8 @@ accounts and subscriptions.
   numbers; clicking opens the file at that line.
 - **Quick actions (Cmd+K):** one searchable list of every command: switch mode, start any agent,
   pick a layout, open Inbox, Broadcast, Settings, panels, change folder.
-- **Settings:** sections General, Appearance, Agents, Skills, Plugins, MCP, Usage, Notifications,
-  Dictation, Remote, Storage, Labs, Account. Phase 1 makes General, Appearance, Agents and
-  Notifications real; the rest explain what is coming.
+- **Settings:** sections General, Appearance, Agents, Skills, Services, MCP, Agent tools, Usage,
+  Notifications, Dictation, Servers, Storage, Labs, About.
 - **Notifications:** when an agent starts needing you, or finishes, while Regatta is in the
   background, a desktop notification says which one and why; clicking it opens that pane.
 - **Shortcuts:** Cmd+K quick actions, Cmd+B broadcast, Cmd+I inbox, Cmd+, settings, Cmd+T new pane
