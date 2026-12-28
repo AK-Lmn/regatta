@@ -3,8 +3,9 @@
 import { spawn } from 'node:child_process'
 import { accessSync, chmodSync, constants, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { launch, repo } from './lib.mjs'
 
 /** Every file of Regatta below these folders with its text and time. What Chromium keeps in the profile is its own. */
@@ -145,10 +146,33 @@ export default async function secondStart() {
   }
   const results = await t.close()
 
+  // Several starts at the same moment, with a lock that a crash left behind in every other round: exactly one stays open.
+  const alive = (child) => child.exitCode === null && child.signalCode === null
+  const rounds = []
+  for (let round = 0; round < 6; round++) {
+    const data = mkdtempSync(join(tmpdir(), 'regatta-e2e-together-'))
+    if (round % 2) symlinkSync(`${hostname()}-999999`, join(data, 'SingletonLock'))
+    const starts = Array.from({ length: 5 }, () => spawn(electron, ['.'], { cwd: repo, env: { ...env, REGATTA_USER_DATA: data, REGATTA_CWD: '' }, stdio: 'ignore' }))
+    try {
+      for (let i = 0; i < 300 && starts.filter(alive).length > 1; i++) await sleep(100)
+      // The last one may only be late to end.
+      await sleep(1000)
+      rounds.push(starts.filter(alive).length)
+    } finally {
+      for (const child of starts.filter(alive)) {
+        const ended = new Promise((resolve) => child.once('exit', resolve))
+        child.kill('SIGKILL')
+        await ended
+      }
+      rmSync(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    }
+  }
+
   // A lock that a crash left behind, on a computer that had another name then, must not keep the app from starting.
   const profile = mkdtempSync(join(tmpdir(), 'regatta-e2e-lock-'))
   symlinkSync('another-computer-4242', join(profile, 'SingletonLock'))
   const after = await launch('second-start-crash', { profile })
+  after.check('of five starts at the same moment exactly one stays open', rounds.every((open) => open === 1), `open copies: ${rounds.join(' ')}`)
   after.check('a lock left by a crash does not keep the app from starting', (await after.app.windows()).length === 1)
   const last = await after.close()
   rmSync(profile, { recursive: true, force: true })
