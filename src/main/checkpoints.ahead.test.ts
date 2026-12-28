@@ -670,4 +670,55 @@ describe('taking turns in one checkpoint store', () => {
     const after = aloneTree(cwd).trim()
     expect(store(base, 'for-each-ref', '--format=%(tree)', 'refs/regatta/s/').trim().split('\n').sort()).toEqual([before, after].sort())
   })
+
+  /** A `git` that waits at the commands that match `when`, until the test lets it go. */
+  const holding = (when: string): { script: string; reached: () => Promise<void>; go: () => void } => {
+    const gate = temp('regatta-hold-')
+    return {
+      script: `case " $cmd $* " in ${when}) : > '${gate}/at'; while [ ! -e '${gate}/go' ]; do sleep 0.02; done;; esac`,
+      reached: async () => void (await vi.waitUntil(() => existsSync(join(gate, 'at')), { timeout: 10_000 })),
+      go: () => writeFileSync(join(gate, 'go'), '')
+    }
+  }
+
+  it('protects the next prompt when the limit of this one passes in the last calls of its snapshot', async () => {
+    const cwd = plain(3)
+    const { c } = make()
+    const hold = holding('*" -o -i "*')
+    await withGit(hold.script, async () => {
+      const first = c.stepStart('s1', 'fake', cwd, 'first').catch(() => undefined)
+      await hold.reached()
+      c.markUnprotected('s1', 'the opening snapshot was still running after 30 seconds')
+      hold.go()
+      await first
+    })
+    await c.stepEnd('s1')
+    await c.stepStart('s1', 'fake', cwd, 'second')
+    writeFileSync(join(cwd, 'second.txt'), 'second\n')
+    await c.stepEnd('s1')
+    const second = c.list('s1').find((s) => s.label === 'second')!
+    expect(second.unprotected).toBeUndefined()
+    expect(second.files.map((f) => f.path)).toEqual(['second.txt'])
+  })
+
+  it('offers no roll back of a turn when the next one began before its last snapshot was through', async () => {
+    const cwd = plain(3)
+    const { c } = make()
+    await c.stepStart('s1', 'fake', cwd, 'first')
+    writeFileSync(join(cwd, 'first.txt'), 'first\n')
+    const hold = holding('" add "*|" update-index "*|" write-tree "*')
+    await withGit(hold.script, async () => {
+      const end = c.stepEnd('s1')
+      await hold.reached()
+      const next = c.stepStart('s1', 'fake', cwd, 'second').catch(() => undefined)
+      c.markUnprotected('s1', 'the opening snapshot was still running after 30 seconds')
+      writeFileSync(join(cwd, 'second.txt'), 'second\n')
+      hold.go()
+      await Promise.all([end, next])
+    })
+    const first = c.list('s1').find((s) => s.label === 'first')!
+    expect(first.unprotected).toMatch(/30 seconds/)
+    expect((await c.rollback(first.id)).refused).toMatch(/not protected/)
+    expect(readFileSync(join(cwd, 'second.txt'), 'utf8')).toBe('second\n')
+  })
 })

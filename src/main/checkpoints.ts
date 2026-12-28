@@ -1916,9 +1916,11 @@ export class Checkpoints {
       if (fd !== undefined) marked = this.mark(fd, '1')
       const locked = { ...ctx, storeLock: fd }
       const folder = await this.writeFolderNow(locked, stop)
-      this.tooBig.delete(ctx.shadowDir)
       this.late.delete(ctx.shadowDir)
-      return await finish(locked, folder)
+      const done = await finish(locked, folder)
+      // Last, since the limit of the prompt can pass while `finish` runs, and `markUnprotected` sets this again.
+      this.tooBig.delete(ctx.shadowDir)
+      return done
     } catch (err) {
       // A folder that was recorded in time before is late once because the computer is busy: the next prompt tries again.
       const busy = err instanceof GitTimeoutError && !this.late.has(ctx.shadowDir) && existsSync(join(ctx.shadowDir, 'index'))
@@ -2767,6 +2769,12 @@ export class Checkpoints {
       }
       close()
       await this.addGarbage(ctx, replaced)
+      if (open.unprotected) {
+        // The next turn began before this snapshot was through, so it can hold files of that turn.
+        this.recordBroken(open, 'unprotected', open.unprotected)
+        await this.dropRefs(ctx, [open.id])
+        return
+      }
       const all = await this.leftOutBy(ctx, open.skipped, after)
       // Git can omit a folder entirely or leave its old index entries in place. Neither side of
       // such a diff proves a change. Keep these paths out of the step, including for older readers.
