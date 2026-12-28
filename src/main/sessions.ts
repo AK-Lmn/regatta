@@ -695,6 +695,17 @@ export class SessionManager {
     this.sessions.get(id)?.pty?.kill()
   }
 
+  /** The foreground process name of the pane's terminal, or null when the process exited or the name is unknown. */
+  foregroundProcess(id: string): string | null {
+    const s = this.sessions.get(id)
+    if (!s?.pty) return null
+    try {
+      return s.pty.process || null
+    } catch {
+      return null
+    }
+  }
+
   remove(id: string): void {
     const s = this.sessions.get(id)
     if (!s) return

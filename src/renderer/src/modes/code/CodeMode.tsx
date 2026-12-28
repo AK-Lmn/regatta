@@ -23,6 +23,7 @@ function StatusStrip(): React.JSX.Element {
     return JSON.stringify(c)
   })
   const workspace = useSessions((s) => s.workspace)
+  const mode = useUi((s) => s.mode)
   const parsed = JSON.parse(counts) as Partial<Record<SessionState, number>>
   const items = STRIP_ORDER.filter((st) => parsed[st])
   // null while the first read is on its way, so the note does not flash for a git folder.
@@ -43,13 +44,14 @@ function StatusStrip(): React.JSX.Element {
     }
   }, [workspace?.root])
   // Someone can run git init in a pane, so a folder without git is asked again until it has one.
+  // The check stops while the Code view is hidden, because the strip is not seen then.
   useEffect(() => {
-    if (isGit !== false) return
+    if (isGit !== false || mode !== 'code') return
     const timer = setInterval(() => {
       void bridge.invoke('git:status').then((status) => status !== null && setIsGit(true)).catch(() => undefined)
     }, 10_000)
     return () => clearInterval(timer)
-  }, [isGit])
+  }, [isGit, mode])
   return (
     <div className="flex h-[26px] shrink-0 items-center gap-3 border-b border-line px-4 text-[11.5px] text-muted" data-testid="status-strip">
       {items.length === 0 && <span className="text-faint">No agents running</span>}

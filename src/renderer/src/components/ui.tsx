@@ -1,6 +1,7 @@
 // Small UI primitives shared by every mode.
 
 import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type Ref } from 'react'
+import { createPortal } from 'react-dom'
 
 function cx(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -67,14 +68,54 @@ interface PopoverProps {
 /** Width of the pane actions menu, wide enough for every label and hint in it, including "Checkpoints…" with its hint. */
 export const PANE_MENU_WIDTH = 260
 
-/** A click-to-open panel anchored under its button. Closes on outside click or Escape. */
+/**
+ * A click-to-open panel anchored under its button, portaled to the window so a narrow pane
+ * cannot clip it. Placed next to its button and kept inside the window. Closes on outside
+ * click, Escape, and follows a resize.
+ */
 export function Popover({ button, children, align = 'start', width = 260, testId }: PopoverProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
-  const ref = useRef<HTMLDivElement>(null)
+  const buttonRef = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
+
+  // Place the menu next to its button, inside the window, whenever it opens or the window changes.
+  useEffect(() => {
+    if (!open) return
+    const place = (): void => {
+      const btn = buttonRef.current
+      const menu = menuRef.current
+      if (!btn || !menu) return
+      const rect = btn.getBoundingClientRect()
+      const menuWidth = menu.offsetWidth
+      const menuHeight = menu.offsetHeight
+      const margin = 8
+      let left = align === 'end' ? rect.right - menuWidth : rect.left
+      // Keep the menu inside the window horizontally.
+      left = Math.max(margin, Math.min(left, window.innerWidth - menuWidth - margin))
+      let top = rect.bottom + 6
+      // Flip above the button when there is not enough room below.
+      if (top + menuHeight > window.innerHeight - margin) {
+        top = Math.max(margin, rect.top - menuHeight - 6)
+      }
+      setPos({ top, left })
+    }
+    // Place after the menu has rendered so its size is known.
+    const frame = requestAnimationFrame(place)
+    window.addEventListener('resize', place)
+    return () => {
+      cancelAnimationFrame(frame)
+      window.removeEventListener('resize', place)
+    }
+  }, [open, align])
+
   useEffect(() => {
     if (!open) return
     const onDown = (e: MouseEvent): void => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
+      const target = e.target as Node
+      if (buttonRef.current?.contains(target)) return
+      if (menuRef.current?.contains(target)) return
+      setOpen(false)
     }
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setOpen(false)
@@ -86,22 +127,25 @@ export function Popover({ button, children, align = 'start', width = 260, testId
       window.removeEventListener('keydown', onKey)
     }
   }, [open])
+
   return (
-    <div ref={ref} className="relative no-drag">
+    <div ref={buttonRef} className="relative no-drag">
       {button({ open, toggle: () => setOpen((o) => !o) })}
-      {open && (
-        <div
-          data-testid={testId}
-          style={{ width }}
-          className={cx(
-            'absolute top-[calc(100%+6px)] z-50 rounded-xl border border-line-strong bg-raised/95 p-1.5 backdrop-blur-xl',
-            'shadow-[0_18px_50px_-12px_rgba(0,0,0,0.75)] animate-pop-in origin-top',
-            align === 'end' ? 'right-0' : 'left-0'
-          )}
-        >
-          {children(() => setOpen(false))}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            data-testid={testId}
+            style={{ width, top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? 'visible' : 'hidden' }}
+            className={cx(
+              'fixed z-50 rounded-xl border border-line-strong bg-raised/95 p-1.5 backdrop-blur-xl',
+              'shadow-[0_18px_50px_-12px_rgba(0,0,0,0.75)] animate-pop-in origin-top'
+            )}
+          >
+            {children(() => setOpen(false))}
+          </div>,
+          document.body
+        )}
     </div>
   )
 }

@@ -62,6 +62,8 @@ export interface InvokeChannels {
   'session:snapshot': (id: string) => { data: string; end: number }
   'session:kill': (id: string) => void
   'session:remove': (id: string) => void
+  /** The foreground process name of the pane's terminal, or null when unknown or exited. */
+  'session:foreground': (id: string) => string | null
   'session:restart': (id: string) => SessionInfo
   'session:broadcast': (ids: string[], text: string) => number
   /** Restarts a pane with another sign-in. */
@@ -335,6 +337,7 @@ export const INVOKE_CHANNELS = [
   'session:snapshot',
   'session:kill',
   'session:remove',
+  'session:foreground',
   'session:restart',
   'session:broadcast',
   'session:setAccount',

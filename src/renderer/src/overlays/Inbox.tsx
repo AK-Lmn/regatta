@@ -77,13 +77,16 @@ export function InboxPanel({ onClose }: { onClose: () => void }): React.JSX.Elem
   const finished = sessions.filter((s) => s.status.state === 'done' || s.status.state === 'failed')
   const closable = idleOrDone(sessions)
   const [confirmIdle, setConfirmIdle] = useState(false)
+  const [confirmFinished, setConfirmFinished] = useState(false)
 
   const closeFinished = (): void => {
-    for (const s of finished) void useSessions.getState().removeSession(s.id)
+    // The Inbox asks its own single question; the store must not start a chain of further ones.
+    for (const s of finished) void useSessions.getState().removeSession(s.id, { force: true })
+    setConfirmFinished(false)
   }
 
   const closeIdle = (): void => {
-    for (const s of closable) void useSessions.getState().removeSession(s.id)
+    for (const s of closable) void useSessions.getState().removeSession(s.id, { force: true })
     setConfirmIdle(false)
   }
 
@@ -119,9 +122,21 @@ export function InboxPanel({ onClose }: { onClose: () => void }): React.JSX.Elem
       onClose={onClose}
       testId="inbox-panel"
       footer={
-        <Button variant="subtle" size="sm" data-testid="inbox-close-finished" disabled={finished.length === 0} onClick={closeFinished}>
-          Close finished ({finished.length})
-        </Button>
+        confirmFinished ? (
+          <div className="flex items-center gap-2" data-testid="inbox-close-finished-bar">
+            <span className="flex-1 text-[12.5px] text-muted">Close {plural(finished.length, 'finished pane', 'finished panes')}?</span>
+            <Button variant="accent" size="sm" data-testid="inbox-close-finished-confirm" onClick={closeFinished}>
+              Close
+            </Button>
+            <Button variant="ghost" size="sm" data-testid="inbox-close-finished-cancel" onClick={() => setConfirmFinished(false)}>
+              Cancel
+            </Button>
+          </div>
+        ) : (
+          <Button variant="subtle" size="sm" data-testid="inbox-close-finished" disabled={finished.length === 0} onClick={() => setConfirmFinished(true)}>
+            Close finished ({finished.length})
+          </Button>
+        )
       }
     >
       {header}
