@@ -278,14 +278,6 @@ function processReadUnavailable(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ESRCH' || code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR'
 }
 
-/** UTF-8 that round-trips exactly; a replacement character would make a path comparison untrustworthy. */
-function readProcessUtf8(path: string): string {
-  const bytes = readFileSync(path)
-  const text = bytes.toString('utf8')
-  if (!Buffer.from(text, 'utf8').equals(bytes)) throw new Error(`${path} was not valid UTF-8`)
-  return text
-}
-
 /** Absolute path with its deepest existing ancestor resolved through links, even when the final path is gone. */
 function canonicalArgumentPath(path: string): string {
   let current = resolve(path)
@@ -432,7 +424,8 @@ export async function processesInside(
         if (path !== null) found.push({ pid, path, kind: 'cwd' })
       }
       try {
-        for (const arg of readProcessUtf8(`/proc/${name}/cmdline`).split('\0')) {
+        // Bytes that are not UTF-8 cannot belong to the lane's path. One program with such a name must not keep every lane.
+        for (const arg of readFileSync(`/proc/${name}/cmdline`, 'utf8').split('\0')) {
           const path = argumentInside(arg)
           if (path !== null) {
             found.push({ pid, path, kind: 'argument' })
@@ -449,7 +442,7 @@ export async function processesInside(
         if (!processReadUnavailable(err)) throw err
       }
       try {
-        for (const line of readProcessUtf8(`/proc/${name}/maps`).split('\n')) {
+        for (const line of readFileSync(`/proc/${name}/maps`, 'utf8').split('\n')) {
           if (!line.trim()) continue
           const match = line.match(/^\S+\s+\S+\s+\S+\s+\S+\s+\d+\s+(.*)$/)
           if (!match) throw new Error(`could not parse /proc/${name}/maps`)
