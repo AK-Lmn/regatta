@@ -82,7 +82,8 @@ what the user chose after being shown it; that is the user's own action, like em
      question, so a lane whose agent left a detached background job or a server running inside it stays where it is,
      with one plain sentence naming the program; the engine keeps the lane on its card and a later discard tries
      again: the card offers Try removing again (on a merged heat too), a retry that works clears the old reason,
-     and Settings > Storage lists the kept lane, since the engine runs nothing in it any more. (Temporary worktrees
+     and Settings > Storage lists a kept lane, since the engine runs nothing in it any more (a folder held for a
+     program that would not stop stays claimed there). (Temporary worktrees
      are the documented exception below: they are never shown and are force-removed
      once their identity is confirmed.)
    - **Commits are never asked about, they are kept.** `keepWorktreeHistory` makes one keep commit (Regatta's

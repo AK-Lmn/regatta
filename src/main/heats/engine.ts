@@ -195,23 +195,23 @@ export class HeatEngine {
    * folders kept because a program may still use them, and a merge's scratch worktree. For Settings >
    * Storage, so it does not offer them for removal. Worktrees being created right now count too:
    * git lists them from inside `git worktree add`, before the engine can record their ownership.
-   * Excluded: what a finished heat kept (its `leftovers` flag), which the engine no longer runs
-   * anything in, so Storage may list it and the heat's card offers to try removing it again.
+   * One exception: lane worktrees a finished heat kept (its `leftovers` flag) are not claimed through
+   * `owned` any more, because the engine runs nothing in them (only an explicit retry touches them,
+   * under the repository lock), so Storage may list them and its own checks decide; the heat's card
+   * offers to try removing them again. Folders held for a program that would not stop, and the
+   * baseline, stay claimed either way.
    */
   busyPaths(): string[] {
     const paths = new Set<string>()
     for (const runtime of this.runtimes.values()) {
-      // A heat whose cleanup kept something runs nothing in those folders any more (only an explicit
-      // retry touches them, under the repository lock), so they are not claimed here: Settings >
-      // Storage may list what was kept, and its own checks decide. The card offers the retry.
-      const finished = runtime.heat.leftovers === true
-      if (!finished) {
+      // A heat whose cleanup kept something runs nothing in its owned lanes any more (see above).
+      if (runtime.heat.leftovers !== true) {
         for (const own of runtime.owned.values()) paths.add(own.worktree)
-        if (runtime.baselineOwn) paths.add(runtime.baselineOwn.worktree)
-        for (const path of runtime.held.keys()) paths.add(path)
       }
       for (const path of runtime.pending) paths.add(path)
+      if (runtime.baselineOwn) paths.add(runtime.baselineOwn.worktree)
       for (const path of runtime.checkTrees) paths.add(path)
+      for (const path of runtime.held.keys()) paths.add(path)
       if (runtime.merging) {
         try {
           for (const name of readdirSync(runtime.dir)) if (name.startsWith('merge-')) paths.add(join(runtime.dir, name))

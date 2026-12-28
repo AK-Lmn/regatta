@@ -949,7 +949,9 @@ describe('dependencies are copied into a worktree, never linked', () => {
       expect(existsSync(run.worktree!)).toBe(false)
       expect(readdirSync(h.worktrees)).toEqual(['.regatta-trash'])
       expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-      expect(regattaBranches(h.repo)).toEqual([])
+      // Merged, the tested commit is on the user's branch now, so Empty trash deletes the run
+      // branch. Discarded, it is on no other branch or tag, so Empty trash keeps the branch.
+      expect(regattaBranches(h.repo)).toEqual(how === 'merge' ? [] : [run.branch!])
       expect(readdirSync(join(h.worktrees, '.regatta-trash'))).toEqual([])
       expect(digest(join(h.repo, 'node_modules'))).toBe(before)
     }

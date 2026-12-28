@@ -351,7 +351,9 @@ describe('merging and discarding after a restart', () => {
       expect(existsSync(run.worktree!)).toBe(false)
       expect(readdirSync(harness.worktrees)).toEqual(['.regatta-trash'])
       expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-      expect(branches(harness.repo)).toEqual([])
+      // Merged, the tested commit is on the user's branch now, so Empty trash deletes the run
+      // branch. Discarded, it is on no other branch or tag, so Empty trash keeps the branch.
+      expect(branches(harness.repo)).toEqual(how === 'merge' ? [] : [run.branch!])
       expect(readdirSync(join(harness.worktrees, '.regatta-trash'))).toEqual([])
       expect(readFileSync(join(harness.repo, 'node_modules', 'pkg', 'index.js'), 'utf8')).toBe('module.exports = 1\n')
     }
