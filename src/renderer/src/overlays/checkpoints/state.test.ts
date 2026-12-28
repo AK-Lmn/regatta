@@ -135,16 +135,19 @@ describe('viewResult and fileLabel', () => {
 
 describe('stepTime', () => {
   const at = (year: number, month: number, day: number, hour = 14): number => new Date(year, month - 1, day, hour, 32).getTime()
-  const time = new Date(at(2026, 1, 2)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const wallClock = (value: Date): string => value.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const time = wallClock(new Date(at(2026, 1, 2)))
 
   it('says the time today, and the day of anything older', () => {
     const now = at(2026, 1, 2, 23)
     expect(stepTime(at(2026, 1, 2), now)).toBe(time)
     expect(stepTime(at(2026, 1, 1), now)).toBe(`Yesterday, ${time}`)
-    const older = stepTime(at(2025, 12, 30), now)
-    expect(older).toContain('30')
-    expect(older).toContain('2025')
-    expect(stepTime(at(2026, 1, 2), at(2026, 1, 9))).not.toContain('2026')
+    const olderAt = new Date(at(2025, 12, 30))
+    const olderDate = olderAt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+    expect(stepTime(olderAt.getTime(), now)).toBe(`${olderDate}, ${wallClock(olderAt)}`)
+    const thisYearAt = new Date(at(2026, 1, 2))
+    const thisYearDate = thisYearAt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })
+    expect(stepTime(thisYearAt.getTime(), at(2026, 1, 9))).toBe(`${thisYearDate}, ${time}`)
   })
 
   it('knows the day before one that is an hour shorter or longer', () => {
