@@ -195,7 +195,7 @@ function StepRow({
 
       {confirming && (view.canRollback || view.canRetry) && (
         <div role="group" aria-label="Roll back" className="mt-2 rounded-lg border border-line-strong bg-panel/60 p-2.5">
-          <p role="status" data-testid="checkpoint-plan" className={cx('text-[12px] leading-relaxed', plan?.refused ? 'text-st-waiting' : 'text-muted')}>
+          <p role="status" data-testid="checkpoint-plan" className={cx('text-[12px] leading-relaxed [overflow-wrap:anywhere]', plan?.refused ? 'text-st-waiting' : 'text-muted')}>
             {plan?.refused ?? planned?.text ?? 'Checking the files…'}
           </p>
           {plan?.unrecorded && (
