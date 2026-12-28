@@ -106,12 +106,15 @@ describe('sending text to an agent', () => {
     manager.broadcast([id], 'one\ntwo')
     expect(pane.written).toEqual(['\x1b[200~one\ntwo\x1b[201~'])
     expect(manager.lastPrompt(id)).toBe('')
-    await vi.advanceTimersByTimeAsync(100)
+    // Older agents ignore an Enter that comes too soon after a paste.
+    await vi.advanceTimersByTimeAsync(199)
+    expect(pane.written).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
     expect(pane.written.at(-1)).toBe('\r')
     expect(manager.lastPrompt(id)).toBe('one\ntwo')
     await print('\x1b[?2004l')
     manager.broadcast([id], 'old\nagent')
-    await vi.advanceTimersByTimeAsync(100)
+    await vi.advanceTimersByTimeAsync(200)
     expect(pane.written.slice(-2)).toEqual(['old\nagent', '\r'])
   })
 

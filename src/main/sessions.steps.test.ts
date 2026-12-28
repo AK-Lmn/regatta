@@ -345,7 +345,7 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     expect(manager.broadcast([id], 'to\nall')).toBe(1)
     await flush()
     expect(written()).toEqual(['two'])
-    await new Promise((r) => setTimeout(r, 150))
+    await new Promise((r) => setTimeout(r, 250))
     gate.resolve()
     await vi.waitUntil(() => written().length === 9)
     expect(written()).toEqual(['two', ...pieces, 'to\nall', '\r'])

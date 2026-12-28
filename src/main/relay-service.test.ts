@@ -202,7 +202,7 @@ describe('RelayService: continue in another agent', () => {
     expect(s.get('aaa')?.limit).toBeNull()
     expect(emitted.at(-1)).toBeNull()
 
-    await new Promise((done) => setTimeout(done, 150))
+    await vi.waitFor(() => expect(s.written.at(-1)?.text).toBe('\r'))
     const typed = s.written.map((w) => w.text).join('')
     expect(typed).toContain('Continuing work that Test Agent started. It stopped at its usage limit.')
     expect(typed).toContain('What the user asked last:\nfix the failing auth test')
