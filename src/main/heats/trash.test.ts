@@ -29,11 +29,12 @@ import { supportsRelativeWorktrees } from '../../../test/git-features'
 
 // Hooks on rmSync and openSync, so a test can make something happen at the exact moment Empty trash deletes a
 // path or writes a file, and on renameSync and rmdirSync (`other`) so a crash sweep can stop at any step. They pass
-// every call through untouched unless a test sets `rmHook.fire`, `rmHook.open` or `rmHook.other`.
+// every call through untouched unless a test sets `rmHook.fire`, `rmHook.open`, `rmHook.other` or `rmHook.readDir`.
 const rmHook = vi.hoisted(() => ({
   fire: null as null | ((path: string) => void),
   open: null as null | ((path: string, flags: unknown) => void),
-  other: null as null | ((op: 'rename' | 'rmdir', path: string) => void)
+  other: null as null | ((op: 'rename' | 'rmdir', path: string) => void),
+  readDir: null as null | ((path: string) => void)
 }))
 vi.mock('node:fs', async (orig) => {
   const actual = await orig<typeof import('node:fs')>()
@@ -47,6 +48,10 @@ vi.mock('node:fs', async (orig) => {
       rmHook.other?.('rmdir', String(path))
       return actual.rmdirSync(path, opts)
     },
+    readdirSync: ((...args: unknown[]) => {
+      rmHook.readDir?.(String(args[0]))
+      return Reflect.apply(actual.readdirSync, undefined, args)
+    }) as typeof actual.readdirSync,
     openSync: (path: Parameters<typeof actual.openSync>[0], flags?: Parameters<typeof actual.openSync>[1], mode?: Parameters<typeof actual.openSync>[2]) => {
       rmHook.open?.(String(path), flags)
       return actual.openSync(path, flags ?? 'r', mode)
@@ -2335,6 +2340,49 @@ describe('trash: the git folder, re-attached worktrees, the last check, keep ref
       const again = (await emptyTrash(worktreesDir, withRepoLock)).outcomes
       expect(again[0]!.status).toBe('deleted')
       expect(sh(['rev-list', '--all'], repo)).toContain(late)
+    })
+  }
+
+  for (const name of ['gitdir', 'commondir', 'config.worktree'] as const) {
+    it(`keeps the git folder when ${name} changes after the final attachment check`, async () => {
+      const { repo, worktreesDir, branch, record } = await makeLane(`late-${name.replace(/[^a-z]/g, '')}-lane`)
+      const gitDir = realpathSync(record.identity!.split('|')[0]!)
+      const target = join(gitDir, name)
+      if (name === 'config.worktree') writeFileSync(target, '# initial\n')
+      const res = await trashOwnedWorktree(record)
+      expect(res.status).toBe('trashed')
+      const entryPath = dirname(res.trashPath!)
+      const metaFile = join(realpathSync(entryPath), 'entry.json')
+      const changed =
+        name === 'gitdir'
+          ? `${join(temp('regatta-trash-late-gitdir-'), 'copy', '.git')}\n`
+          : name === 'commondir'
+            ? `${join(repo, '.git')}\n`
+            : '# changed\n'
+      let armed = false
+      let fired = false
+      rmHook.fire = (p) => {
+        if (p === metaFile) armed = true
+      }
+      rmHook.readDir = (p) => {
+        if (!armed || fired || p !== gitDir) return
+        fired = true
+        writeFileSync(target, changed)
+      }
+      let outcomes
+      try {
+        outcomes = (await emptyTrash(worktreesDir, withRepoLock)).outcomes
+      } finally {
+        rmHook.fire = null
+        rmHook.readDir = null
+      }
+      expect(fired).toBe(true)
+      expect(outcomes).toHaveLength(1)
+      expect(outcomes[0]!.status).toBe('skipped')
+      expect(outcomes[0]!.reason ?? '').toContain('git state changed')
+      expect(existsSync(gitDir)).toBe(true)
+      expect(readFileSync(target, 'utf8')).toBe(changed)
+      expect(branchThere(repo, branch)).toBe(true)
     })
   }
 

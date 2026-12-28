@@ -1809,9 +1809,10 @@ export async function keepWorktreeHistory(
 }
 
 /**
- * Byte snapshot of the worktree-local git state (the names at its top level, `HEAD`, pseudo refs, `logs/**`
- * and `refs/**`) inside `<common dir>/worktrees/<id>`. Re-read as the very last step before each deletion of
- * Empty trash (the worktree folder, the entry folder, the git folder) so any commit written after
+ * Byte snapshot of the worktree-local git state (the names at its top level, `HEAD`, pseudo refs, `logs/**`,
+ * `refs/**`, and the exact bytes of `gitdir`, `commondir` and `config.worktree`) inside
+ * `<common dir>/worktrees/<id>`. Re-read as the very last step before each deletion of Empty trash (the
+ * worktree folder, the entry folder, the git folder) so any commit or reattachment written after
  * `keepWorktreeHistory` stops it.
  */
 function worktreeGitStateSnapshot(gitDir: string): string | null {
@@ -1830,6 +1831,17 @@ function worktreeGitStateSnapshot(gitDir: string): string | null {
       parts.push(`HEAD:${readFileSync(headPath, 'utf8')}`)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null
+    }
+    for (const name of ['gitdir', 'commondir', 'config.worktree']) {
+      const path = join(gitDir, name)
+      try {
+        const st = lstatSync(path)
+        if (st.isSymbolicLink() || !st.isFile()) return null
+        parts.push(`${name}:${readFileSync(path).toString('base64')}`)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null
+        parts.push(`${name}:<absent>`)
+      }
     }
     for (const ref of pseudoRefs(gitDir).sort((a, b) => a.name.localeCompare(b.name))) {
       parts.push(`PSEUDO:${ref.name}:${ref.text}`)
