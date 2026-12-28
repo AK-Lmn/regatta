@@ -114,15 +114,31 @@ export function stepTime(ms: number, now: number): string {
   return `${date}, ${time}`
 }
 
-/** What the confirmation says about the plan the engine made: how many files change and how many stay. */
+/** Names the files a roll back would leave, each with the reason it stays, up to three then a count. */
+function keptSentence(kept: RollbackFile[]): string {
+  const shown = kept.slice(0, 3)
+  const names = shown.map((f) => (f.note ? `${f.path} (${f.note})` : f.path))
+  const last = kept.length > shown.length ? `${kept.length - shown.length} more` : names.length > 1 ? names.pop()! : null
+  const text = last === null ? names[0]! : `${names.join(', ')} and ${last}`
+  return kept.length === 1 ? ` 1 file stays: ${text}.` : ` ${kept.length} files stay: ${text}.`
+}
+
+/** What the confirmation says about the plan the engine made: how many files change, and which stay and why. */
 export function planText(files: RollbackFile[]): { text: string; changes: string[] } {
   const changes = files.filter((f) => f.action !== 'kept').map((f) => f.path)
-  const stay = files.length - changes.length
-  if (changes.length === 0) return { text: stay === 1 ? 'The file stays as it is.' : `All ${stay} files stay as they are.`, changes }
+  const kept = files.filter((f) => f.action === 'kept')
+  if (changes.length === 0) {
+    if (kept.length === 0) return { text: 'No files would change.', changes }
+    const shown = kept.slice(0, 3)
+    const names = shown.map((f) => (f.note ? `${f.path} (${f.note})` : f.path))
+    const last = kept.length > shown.length ? `${kept.length - shown.length} more` : names.length > 1 ? names.pop()! : null
+    const text = last === null ? names[0]! : `${names.join(', ')} and ${last}`
+    return { text: kept.length === 1 ? `The file stays: ${text}.` : `All ${kept.length} files stay: ${text}.`, changes }
+  }
   const go = changes.length === 1 ? '1 file goes back to how it was before it.' : `${changes.length} files go back to how they were before it.`
   const deleted = files.filter((f) => f.action !== 'kept' && f.note === 'will be deleted').length
   const gone = deleted === 0 ? '' : deleted < changes.length ? ` ${deleted} of them will be deleted.` : deleted === 1 ? ' It will be deleted.' : ' All of them will be deleted.'
-  const rest = stay === 0 ? '' : stay === 1 ? ' 1 file stays as it is.' : ` ${stay} files stay as they are.`
+  const rest = kept.length === 0 ? '' : keptSentence(kept)
   return { text: `Roll back this step? ${go}${gone}${rest}`, changes }
 }
 
