@@ -28,6 +28,7 @@ vi.mock('@lydell/node-pty', () => ({
 
 const { SessionManager } = await import('./sessions')
 const { RelayService } = await import('./relay-service')
+import { GEMINI } from './status/input-box.screens'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -124,7 +125,7 @@ describe('sending text to an agent', () => {
     const moved = relay.continueIn(id, 'gemini')
     await vi.waitFor(() => expect(ptys).toHaveLength(2))
     const next = ptys[1]!
-    next.print('\x1b[?2004h> ')
+    next.print('\x1b[?2004h' + GEMINI.replaceAll('\n', '\r\n'))
     await vi.advanceTimersByTimeAsync(5_000)
     await moved
     expect(next.written).toEqual([expect.stringMatching(/^\x1b\[200~[\s\S]*tidy this[\s\S]*\x1b\[201~$/), '\r'])
@@ -195,8 +196,7 @@ describe('a scheduled resume and the message on the screen', () => {
     await print('Usage limit reached. Try again in 1h.\r\n')
     const moved = relay.continueIn(id, 'gemini')
     await vi.waitFor(() => expect(ptys).toHaveLength(2))
-    // The new agent opens its input (its own switch to bracketed paste), so the brief goes out as one paste.
-    ptys[1]!.print('\x1b[?2004h> ')
+    ptys[1]!.print('\x1b[?2004h' + GEMINI.replaceAll('\n', '\r\n'))
     await vi.advanceTimersByTimeAsync(5_000)
     await moved
     expect(ptys[1]!.written.join('')).toContain(`What the user asked last:\n${request}\n`)

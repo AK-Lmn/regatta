@@ -142,6 +142,8 @@ export interface InvokeChannels {
   'relay:resumeLater': (sessionId: string) => void
   'relay:cancel': (sessionId: string) => void
   'relay:continueIn': (sessionId: string, agent: AgentKind) => SessionInfo
+  /** Sends the handover brief that a pane's notice offers. */
+  'relay:sendBrief': (sessionId: string) => void
   'usage:summary': () => UsageSummary
   'night:state': () => NightState
   'night:addTask': (task: Omit<NightTask, 'id' | 'createdAt'>) => NightState
@@ -406,6 +408,7 @@ export const INVOKE_CHANNELS = [
   'relay:resumeLater',
   'relay:cancel',
   'relay:continueIn',
+  'relay:sendBrief',
   'usage:summary',
   'night:state',
   'night:addTask',

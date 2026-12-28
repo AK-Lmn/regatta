@@ -97,6 +97,8 @@ export interface PaneNotice {
   text: string
   /** Kept with the notice so the user keeps it; a Copy button copies only this, not the sentence. */
   brief?: string
+  /** The brief has not reached the pane, so the notice has a button that sends it. */
+  send?: boolean
 }
 
 /** A sign-in for Claude Code or Codex. The computer's own sign-in has the id "<cli>:system". */

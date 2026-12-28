@@ -7,7 +7,7 @@ import type { SessionManager } from './sessions'
 import { withoutRepoRouting } from './env'
 import { buildBrief } from './relay'
 import { enterDelay } from './typed-text'
-import { choiceListWaits } from './status/dialogs'
+import { inputBoxOpen, knowsInputBox } from './status/input-box'
 
 /** How long after the reset time the agent is told to carry on. */
 const RESUME_DELAY_MS = 30_000
@@ -18,17 +18,15 @@ const MAX_TIMER_MS = 2 ** 31 - 1
 /** Git never needs longer than this to describe the work so far. */
 const GIT_TIMEOUT_MS = 5_000
 
-/** How long a fresh pane gets to open its input (its own switch to bracketed paste) before the brief is given up on. */
+/** How long a fresh pane gets to show its input box before the person is asked to send the brief. */
 const READY_TIMEOUT_MS = 30_000
-/** An open input must stay one for this long. An answered question can be on its way out, or another one on its way in. */
-const SETTLE_MS = 400
-/** The same while nobody could tell yet what the first screen shows. */
-const STARTING_SETTLE_MS = 4_000
+/** The input box must stay on the screen this long. A question can still come up right after the first drawing. */
+const SETTLE_MS = 1_000
 
 export interface RelayDeps {
   sessions: SessionManager
   emitLimit: (id: string, limit: LimitInfo | null) => void
-  /** Longest a new pane gets to open its input before the handover brief is given up on (default 30 s). */
+  /** Longest a new pane gets to show its input box before the person is asked to send the brief (default 30 s). */
   readyCeilingMs?: number
 }
 
@@ -45,15 +43,16 @@ interface ContinuePlan {
   consumed: boolean
 }
 
-/** A carry-over brief on its way into a new pane, until it is delivered or given up on. */
-interface HandoverPlan {
-  cancelled: boolean
-  /** The pane was closed, so there is no one left to tell. */
-  closed: boolean
-  /** Where the brief is: still waiting for the input, accepted but not yet with the agent, or standing in its input. */
-  phase: 'waiting' | 'sending' | 'delivered'
-  /** Kept for the note when the brief stands in the pane but was not sent. */
+/** A handover brief on its way into a new pane. */
+interface Handover {
+  /** The pane that hit its limit. It keeps its card until the brief was sent. */
+  fromId: string
   brief: string
+  /**
+   * Waiting for the input box, left to the person (the note has the button), given to the pane, or standing
+   * in its input with Enter still to come.
+   */
+  phase: 'watching' | 'offered' | 'sending' | 'typed'
 }
 
 function sameLimit(plan: ContinuePlan, limit: LimitInfo): boolean {
@@ -62,23 +61,19 @@ function sameLimit(plan: ContinuePlan, limit: LimitInfo): boolean {
 
 export class RelayService {
   private readonly plans = new Map<string, ContinuePlan>()
-  /** Carry-over briefs still on their way into a new pane, by that pane's id. */
-  private readonly handovers = new Map<string, HandoverPlan>()
+  /** By the new pane's id. A write belongs to one entry, so it is cancelled once the entry is another one or gone. */
+  private readonly handovers = new Map<string, Handover>()
 
   constructor(private readonly deps: RelayDeps) {
     // Typing in the pane cancels a resume the user was waiting for, and a brief still on its way.
     this.deps.sessions.onUserInput = (id) => {
       this.cancelPlan(id)
-      // Keys typed while the agent waits for an answer (a trust question, a sign-in) answer that
-      // question; they must not cancel the brief, which goes out once the question is answered.
-      // onUserInput runs before the input reaches the agent, so the status still says "waiting" here.
-      if (this.deps.sessions.get(id)?.status.state === 'waiting') return
-      this.cancelHandover(id)
+      this.interruptHandover(id)
     }
     this.deps.sessions.onSessionRemoved = (id) => {
       this.cancelPlan(id)
       this.plans.delete(id)
-      this.cancelHandover(id, true)
+      this.handovers.delete(id)
     }
   }
 
@@ -157,8 +152,8 @@ export class RelayService {
   }
 
   /**
-   * Opens a new pane with another agent in the same folder, sends it a brief built from
-   * records, and forgets the old pane's limit.
+   * Opens a new pane with another agent in the same folder and hands it a brief built from records.
+   * The old pane keeps its limit until the brief was sent.
    */
   async continueIn(sessionId: string, agent: AgentKind): Promise<SessionInfo> {
     if (agent === 'shell') throw new Error('Pick an agent, not the Terminal')
@@ -176,8 +171,7 @@ export class RelayService {
     })
     const { cols, rows } = this.deps.sessions.size(sessionId)
     const created = await this.deps.sessions.create({ agent, cols, rows, cwd: from.cwd })
-    // The brief goes out once the new agent has opened its input. The old pane keeps its card until then.
-    void this.deliverBrief(sessionId, created.id, AGENTS[agent].name, brief)
+    this.watchInput(created.id, { fromId: sessionId, brief, phase: 'watching' })
     return created
   }
 
@@ -217,111 +211,90 @@ export class RelayService {
   }
 
   /**
-   * Sends the carry-over brief as ONE paste, once the new agent has switched bracketed paste on,
-   * its own sign that its input is ready. An agent that never does gets nothing typed: a raw brief
-   * would reach it as loose lines, each with its own Enter. Instead the user is told in the pane and
-   * keeps the brief there. Enter is pressed only after the text has gone out, also when the text
-   * waited in the input queue. The old pane's card is dropped only once Enter has gone out, so the
-   * brief counts as sent; when the user types in between, the pane says the text stands there but
-   * was not sent.
+   * Sends the brief once the agent's normal input box has stood on the screen for a moment. Nothing else may
+   * get it: typed into a question or a sign-in, it would answer that. So after a question, without a box in
+   * time, or with an agent whose box nobody knows, sending is left to the person.
    */
-  private async deliverBrief(fromId: string, id: string, agentName: string, brief: string): Promise<void> {
-    const plan: HandoverPlan = { cancelled: false, closed: false, phase: 'waiting', brief }
-    this.handovers.set(id, plan)
-    const status = await this.waitForInput(id, plan)
-    if (status !== 'ready') {
-      this.handovers.delete(id)
-      const seconds = Math.round((this.deps.readyCeilingMs ?? READY_TIMEOUT_MS) / 1000)
-      if (status === 'timeout') {
-        this.deps.sessions.notify(id, {
-          text: `${agentName} did not get ready for input within ${seconds} seconds, so the handover brief was not sent. Nothing was typed into this pane.`,
-          brief
-        })
-      } else if (status === 'cancelled') {
-        this.deps.sessions.notify(id, {
-          text: 'You typed in this pane before the handover brief was sent, so the brief was not typed.',
-          brief
-        })
-      }
-      // 'closed': the pane is gone, so there is no one to tell. The old pane keeps its card.
+  private watchInput(id: string, handover: Handover): void {
+    this.handovers.set(id, handover)
+    const ceiling = this.deps.readyCeilingMs ?? READY_TIMEOUT_MS
+    const startedAt = Date.now()
+    let openSince: number | null = null
+    const check = (): void => {
+      const info = this.deps.sessions.get(id)
+      if (!info || this.handovers.get(id) !== handover) return
+      const { agent, status } = info
+      const { name } = AGENTS[agent]
+      const now = Date.now()
+      const open = this.deps.sessions.pasteReady(id) && inputBoxOpen(agent, this.deps.sessions.screenText(id).split('\n'))
+      openSince = open ? (openSince ?? now) : null
+      if (!knowsInputBox(agent)) this.offerBrief(id, handover, `Regatta cannot tell when ${name} is ready, so the handover brief was not sent.`)
+      else if (status.state === 'waiting') this.offerBrief(id, handover, `${name} asked something first, so the handover brief was not sent.`)
+      else if (openSince !== null && now - openSince >= SETTLE_MS) this.sendHandover(id, handover)
+      else if (openSince === null && now - startedAt >= ceiling) {
+        this.offerBrief(id, handover, `${name} did not show its input box within ${Math.round(ceiling / 1000)} seconds, so the handover brief was not sent.`)
+      } else setTimeout(check, 100)
+    }
+    check()
+  }
+
+  /** Leaves the brief to the person: a note in the pane with the text and a button that sends it. */
+  private offerBrief(id: string, { fromId, brief }: Handover, text: string): void {
+    this.handovers.set(id, { fromId, brief, phase: 'offered' })
+    this.deps.sessions.notify(id, { text, brief, send: true })
+  }
+
+  /** The person pressed the button. A second click finds nothing left to send. */
+  sendBrief(id: string): void {
+    const handover = this.handovers.get(id)
+    const info = this.deps.sessions.get(id)
+    if (handover?.phase !== 'offered' || !info) return
+    if (!this.deps.sessions.pasteReady(id)) {
+      // Without paste every line of the brief would be a message of its own.
+      this.offerBrief(id, handover, `${AGENTS[info.agent].name} does not take pasted text yet, so the handover brief was not sent.`)
       return
     }
-    plan.phase = 'sending'
-    this.deps.sessions.paste(id, brief, false, {
-      cancelled: () => plan.cancelled,
+    this.deps.sessions.notify(id, null)
+    this.sendHandover(id, handover)
+  }
+
+  /** Types the brief as one paste and presses Enter once it has gone out, also when it had to wait in the input queue. */
+  private sendHandover(id: string, handover: Handover): void {
+    const { sessions } = this.deps
+    const cancelled = (): boolean => this.handovers.get(id) !== handover
+    handover.phase = 'sending'
+    sessions.paste(id, handover.brief, false, {
+      cancelled,
       delivered: () => {
-        // The text has gone out; only now is Enter pressed, even when the text waited in the queue.
-        plan.phase = 'delivered'
+        handover.phase = 'typed'
         setTimeout(() => {
-          if (plan.cancelled) return
-          this.deps.sessions.write(id, '\r', false, {
-            cancelled: () => plan.cancelled,
+          if (cancelled()) return
+          sessions.write(id, '\r', false, {
+            cancelled,
             delivered: () => {
-              // Only now has the brief been sent, so only now is the old pane's card done.
-              this.deps.sessions.dismissLimit(fromId)
               this.handovers.delete(id)
+              sessions.dismissLimit(handover.fromId)
             }
           })
-        }, enterDelay(brief))
+        }, enterDelay(handover.brief))
       }
     })
   }
 
-  /**
-   * Waits until the agent has switched bracketed paste on and shows no question, for a moment without a break.
-   * Pasting the brief into a question (a trust question, a sign-in) would answer it. The time a question stands
-   * there does not count towards the ceiling: the brief goes out after the answer, whenever that is. While the
-   * pane is still starting, a choice list at its lowest rows also blocks (a first screen nobody knows), but
-   * that time does count towards the ceiling, so the note appears instead of waiting for ever.
-   */
-  private waitForInput(id: string, plan: HandoverPlan): Promise<'ready' | 'closed' | 'cancelled' | 'timeout'> {
-    const ceiling = this.deps.readyCeilingMs ?? READY_TIMEOUT_MS
-    return new Promise((done) => {
-      let counted = 0
-      let openFor = 0
-      let last = Date.now()
-      const check = (): void => {
-        const now = Date.now()
-        const passed = now - last
-        last = now
-        const state = this.deps.sessions.get(id)?.status.state
-        if (plan.closed || !state) { done('closed'); return }
-        if (plan.cancelled) { done('cancelled'); return }
-        if (state !== 'waiting') counted += passed
-        const blocked = state === 'starting' && choiceListWaits(this.deps.sessions.screenText(id).split('\n'))
-        const open = state !== 'waiting' && !blocked && this.deps.sessions.pasteReady(id)
-        openFor = open ? openFor + passed : 0
-        if (open && openFor >= (state === 'starting' ? STARTING_SETTLE_MS : SETTLE_MS)) { done('ready'); return }
-        if (!open && counted >= ceiling) { done('timeout'); return }
-        setTimeout(check, 100)
-      }
-      check()
-    })
-  }
-
-  /** Stops a brief that is still on its way into a pane, so nothing is typed into it later. */
-  private cancelHandover(id: string, closed = false): void {
-    const plan = this.handovers.get(id)
-    if (!plan) return
-    plan.cancelled = true
-    if (closed) plan.closed = true
-    this.handovers.delete(id)
-    if (closed) return
-    // The user typed first, so the brief will not go out (a queued write checks cancelled again when
-    // it is delivered). Say what happened: while it still waits, waitForInput tells it; once the
-    // paste was accepted, this is the only place left to tell it.
-    if (plan.phase === 'delivered') {
-      // The brief stands in the pane's input, but Enter never went out. The old pane keeps its card.
-      this.deps.sessions.notify(id, {
-        text: 'The handover brief stands in this pane but was not sent, because you typed before Enter went out.',
-        brief: plan.brief
-      })
-    } else if (plan.phase === 'sending') {
-      this.deps.sessions.notify(id, {
-        text: 'You typed in this pane before the handover brief was sent, so the brief was not typed.',
-        brief: plan.brief
-      })
+  /** The person typed in the pane while the brief was on its way, so nothing more of it may go out by itself. */
+  private interruptHandover(id: string): void {
+    const handover = this.handovers.get(id)
+    if (!handover || handover.phase === 'offered') return
+    if (handover.phase !== 'typed') {
+      this.offerBrief(id, handover, 'You typed in this pane first, so the handover brief was not sent.')
+      return
     }
+    // The text is in the input already. Without a button it cannot get there twice.
+    this.handovers.delete(id)
+    this.deps.sessions.notify(id, {
+      text: 'The handover brief stands in this pane but was not sent, because you typed before Enter went out.',
+      brief: handover.brief
+    })
   }
 
   /** Runs git in the session's folder. Empty on failure: a brief is never worth an error. */

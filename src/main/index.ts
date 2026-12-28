@@ -576,6 +576,7 @@ else if (!isFirst) {
   handle('relay:resumeLater', (id) => relay.resumeLater(id))
   handle('relay:cancel', (id) => relay.cancel(id))
   handle('relay:continueIn', (id, agent) => relay.continueIn(id, agent))
+  handle('relay:sendBrief', (id) => relay.sendBrief(id))
   handle('usage:summary', () => readUsage({ sessions: () => s.list(), home: () => app.getPath('home'), codexHomes: () => accounts.codexHomes() }))
   handle('night:state', () => night.getState())
   handle('night:addTask', (task) => night.addTask(task))

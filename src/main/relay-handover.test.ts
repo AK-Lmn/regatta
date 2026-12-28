@@ -1,42 +1,35 @@
-// The carry-over brief of "Continue in <agent>": a slow-starting agent must get it as one paste,
-// and an agent that never opens its input must get nothing typed, with the user told and the brief kept.
-// Drives the real SessionManager and RelayService against fake agent programs in a real terminal.
+// The handover brief of "Continue in <agent>": it goes out by itself only into the agent's normal input box, as one
+// paste. In front of anything else nothing is typed and the pane offers it with a button.
+// Drives the real SessionManager, with its real status tracker, and RelayService against a fake agent in a real terminal.
 
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
-import type { DetectedAgent } from '../shared/types'
+import { afterAll, describe, expect, it, vi } from 'vitest'
+import type { AgentKind, DetectedAgent } from '../shared/types'
 import { Checkpoints } from './checkpoints'
 import { RelayService } from './relay-service'
 import { SessionManager } from './sessions'
+import { CODEX, GEMINI, GEMINI_API_KEY, GEMINI_SIGN_IN, QWEN, QWEN_SIGN_IN, READY, UNKNOWN_MENU } from './status/input-box.screens'
 
 vi.setConfig({ testTimeout: 60_000 })
 
 /**
- * A fake agent CLI. It prints its banner at once and reads its input from the start, in raw mode.
- * AGENT_PASTE_DELAY_MS says when it switches bracketed paste on (its own sign that its input is
- * ready): 0 is at once, 6000 is six seconds later, -1 is never. AGENT_LIMIT makes it print a usage
- * limit line, so the pane really carries a limit card. AGENT_QUESTION makes it show a trust
- * question ("Do you trust the files in this folder? Press enter to continue") instead of its
- * prompt first, with paste already on: the first submitted input answers the question. A bracketed
- * paste is one input; a line break outside a paste submits the line, like a readline does. Every
- * submitted input is appended to AGENT_LOG as one JSON line.
+ * A fake agent CLI. It draws the first screen of AGENT_SCREENS (a JSON file) and the next one after every submitted
+ * input. It switches bracketed paste on after AGENT_PASTE_DELAY_MS, never when that is -1. A bracketed paste is one
+ * input; a line break outside a paste submits the line. Every submitted input is appended to AGENT_LOG as a JSON line.
  */
 const AGENT = String.raw`
-const { appendFileSync } = require('node:fs')
+const { appendFileSync, readFileSync } = require('node:fs')
 const delay = Number(process.env.AGENT_PASTE_DELAY_MS)
-const log = process.env.AGENT_LOG
+const screens = JSON.parse(readFileSync(process.env.AGENT_SCREENS, 'utf8'))
 const MARKS = ['\x1b[200~', '\x1b[201~']
-process.stdout.write('Test Agent 1.0\r\n')
-if (process.env.AGENT_LIMIT) process.stdout.write("You've hit your usage limit.\r\n")
-if (process.env.AGENT_QUESTION) process.stdout.write('Do you trust the files in this folder?\r\nPress enter to continue\r\n')
-else process.stdout.write('> ')
+const draw = () => { if (screens.length) process.stdout.write('\x1b[2J\x1b[H' + screens.shift().replaceAll('\n', '\r\n')) }
 let data = '', buf = '', pasting = false
 function submit(line) {
-  appendFileSync(log, JSON.stringify(line) + '\n')
-  process.stdout.write('done\r\n> ')
+  appendFileSync(process.env.AGENT_LOG, JSON.stringify(line) + '\n')
+  draw()
 }
 function heldBack(s) {
   for (let len = Math.min(5, s.length); len > 0; len--) {
@@ -61,6 +54,7 @@ function pump() {
 }
 process.stdin.on('data', (chunk) => { data += chunk.toString(); pump() })
 process.stdin.setRawMode(true)
+draw()
 if (delay >= 0) setTimeout(() => process.stdout.write('\x1b[?2004h'), delay)
 `
 
@@ -74,148 +68,149 @@ function temp(): string {
   return dir
 }
 
-afterEach(async () => {
+afterAll(async () => {
   // Panes first, then their folders: a live process must not lose its cwd under it.
-  for (const close of open.splice(0)) await close()
-  for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true })
+  await Promise.all(open.map((close) => close()))
+  for (const dir of made) rmSync(dir, { recursive: true, force: true })
 })
 
-/** A real SessionManager and RelayService; `agent(duration)` runs the fake agent with a paste delay. */
-function harness() {
+/** Hands over from a pane at its limit to a new one of `kind` that draws `screens`, one after the other. */
+async function handover(kind: AgentKind, screens: string[], opts: { pasteDelay?: number; ceiling?: number; cols?: number } = {}) {
   const base = temp()
-  const script = join(temp(), 'agent.cjs')
+  const script = join(base, 'agent.cjs')
   writeFileSync(script, AGENT)
-  let nextDelay = '0'
-  let nextLog = join(temp(), 'log')
-  let nextLimit = ''
-  let nextQuestion = ''
-  const c = new Checkpoints({ baseDir: () => base, emitChanged: () => undefined, log: () => undefined })
-  const agent = (kind: 'gemini' | 'codex'): DetectedAgent =>
-    ({ kind, name: kind, short: kind, command: kind, args: [script], monogram: 'T', color: '#000000', signals: 'output', installed: true, path: process.execPath, version: null }) as DetectedAgent
+  let env: Record<string, string> = {}
+  const next = (name: string, show: string[], pasteDelay: number): string => {
+    writeFileSync(join(base, `${name}.json`), JSON.stringify(show))
+    env = { AGENT_SCREENS: join(base, `${name}.json`), AGENT_LOG: join(base, `${name}.log`), AGENT_PASTE_DELAY_MS: String(pasteDelay) }
+    return env['AGENT_LOG']!
+  }
+  const agent = (of: AgentKind): DetectedAgent =>
+    ({ kind: of, name: of, short: of, command: of, args: [script], monogram: 'T', color: '#000000', signals: 'output', installed: true, path: process.execPath, version: null }) as DetectedAgent
+  const checkpoints = new Checkpoints({ baseDir: () => join(base, 'checkpoints'), emitChanged: () => undefined, log: () => undefined })
   const manager = new SessionManager({
-    env: () => ({ ...(process.env as Record<string, string>), AGENT_PASTE_DELAY_MS: nextDelay, AGENT_LOG: nextLog, AGENT_LIMIT: nextLimit, AGENT_QUESTION: nextQuestion }),
-    agents: () => [agent('gemini'), agent('codex')],
+    env: () => ({ ...(process.env as Record<string, string>), ...env }),
+    agents: () => (['aider', kind] as AgentKind[]).map(agent),
     hooks: {} as never,
     workspaceRoot: () => base,
     emit: () => undefined,
-    quietAfterSec: () => 60,
+    // A first screen that stands still turns quiet long before anybody has read it.
+    quietAfterSec: () => 1,
     createWorktree: () => Promise.reject(new Error('not used')),
     steps: {
-      start: (id, kind, cwd, label) => c.stepStart(id, kind, cwd, label),
-      end: (id) => c.stepEnd(id),
-      relabel: (id, label) => c.relabelStep(id, label),
-      unprotected: (id, reason) => c.markUnprotected(id, reason)
+      start: (id, of, cwd, label) => checkpoints.stepStart(id, of, cwd, label),
+      end: (id) => checkpoints.stepEnd(id),
+      relabel: (id, label) => checkpoints.relabelStep(id, label),
+      unprotected: (id, reason) => checkpoints.markUnprotected(id, reason)
     }
   })
   open.push(async () => {
     manager.disposeAll()
-    await c.quit()
+    await checkpoints.quit()
   })
-  /** A pane of the fast agent in a git project of its own, back at its prompt. With `limit`, its screen really shows a usage limit. */
-  const oldPane = async (limit = false): Promise<{ id: string; cwd: string }> => {
-    const cwd = temp()
-    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd })
-    writeFileSync(join(cwd, 'note.txt'), 'one\n')
-    execFileSync('git', ['add', 'note.txt'], { cwd })
-    execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd })
-    writeFileSync(join(cwd, 'note.txt'), 'two\n')
-    nextDelay = '0'
-    nextLimit = limit ? '1' : ''
-    nextQuestion = ''
-    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24, cwd })
-    await vi.waitUntil(() => manager.screenText(id).includes('Test Agent'), { timeout: 15_000, interval: 100 })
-    return { id, cwd }
-  }
-  /** The log of the pane the handover opened, one parsed input per line. */
-  const inputs = (log: string): string[] =>
-    existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as string) : []
+  const cwd = temp()
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd })
+  writeFileSync(join(cwd, 'note.txt'), 'one\n')
+  execFileSync('git', ['add', 'note.txt'], { cwd })
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd })
+  next('old', ["You've hit your usage limit."], 0)
+  const old = await manager.create({ agent: 'aider', cols: opts.cols ?? 80, rows: 40, cwd })
+  await vi.waitUntil(() => manager.get(old.id)?.limit, { timeout: 15_000, interval: 50 })
+  const log = next('new', screens, opts.pasteDelay ?? 0)
+  const relay = new RelayService({ sessions: manager, emitLimit: () => undefined, readyCeilingMs: opts.ceiling })
+  const { id } = await relay.continueIn(old.id, kind)
   return {
     manager,
-    oldPane,
-    inputs,
-    /** The next pane created runs the fake agent with this paste delay and logs here. With `question` it shows a trust question first, paste already on. */
-    nextPane: (delayMs: number, question = false): string => {
-      nextDelay = String(delayMs)
-      nextLimit = ''
-      nextQuestion = question ? '1' : ''
-      nextLog = join(temp(), 'log')
-      return nextLog
-    }
+    relay,
+    id,
+    /** Every input the new agent got, one entry per submitted line. */
+    inputs: (): string[] => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string) : []),
+    card: () => manager.get(old.id)?.limit ?? null,
+    notice: () => manager.get(id)?.notice,
+    shows: (text: string) => vi.waitUntil(() => manager.screenText(id).includes(text), { timeout: 15_000, interval: 50 })
   }
 }
+type Handed = Awaited<ReturnType<typeof handover>>
 
-it('a brief carried into an agent that opens its input after six seconds arrives as one paste', async () => {
-  const h = harness()
-  const old = await h.oldPane(true)
-  // The limit is read off the screen, so the old pane really carries its card.
-  await vi.waitUntil(() => h.manager.get(old.id)?.limit !== null, { timeout: 5000, interval: 100 })
-  const log = h.nextPane(6000)
-  const relay = new RelayService({ sessions: h.manager, emitLimit: () => undefined })
-  const created = await relay.continueIn(old.id, 'codex')
-  await vi.waitUntil(() => h.inputs(log).length > 0, { timeout: 25_000, interval: 200 })
-  const lines = h.inputs(log)
-  // One input, the whole brief with its line breaks, not one input per line of the brief.
-  expect(lines).toHaveLength(1)
-  expect(lines[0]).toContain('Continuing work that')
-  expect(lines[0]).toContain('Carry on from here.')
-  expect(lines[0]).toContain('\n')
-  // The old pane's card is dropped once the brief arrived.
-  await vi.waitUntil(() => h.manager.get(old.id)?.limit === null, { timeout: 5000, interval: 100 })
-  expect(h.manager.get(created.id)?.notice).toBeUndefined()
-})
+/** The whole brief came as one input with its line breaks, Enter went out, and the old pane dropped its card. */
+async function arrived(h: Handed, before = 0): Promise<void> {
+  await vi.waitUntil(() => h.inputs().length > before, { timeout: 25_000, interval: 50 })
+  await vi.waitUntil(() => h.card() === null, { timeout: 5000, interval: 50 })
+  await wait(500)
+  expect(h.inputs()).toHaveLength(before + 1)
+  expect(h.inputs()[before]).toMatch(/^Continuing work that[^]*\n[^]*Carry on from here\.$/)
+  expect(h.notice()).toBeUndefined()
+}
 
-it('an agent that never opens its input gets nothing typed, and the user is told and keeps the brief', async () => {
-  const h = harness()
-  const old = await h.oldPane(true)
-  await vi.waitUntil(() => h.manager.get(old.id)?.limit !== null, { timeout: 5000, interval: 100 })
-  const log = h.nextPane(-1)
-  const relay = new RelayService({ sessions: h.manager, emitLimit: () => undefined, readyCeilingMs: 1500 })
-  const created = await relay.continueIn(old.id, 'codex')
+/** Nothing but `typed` reached the agent, the old pane has its card, and the new one offers the brief. */
+async function offered(h: Handed, text: string, typed: string[] = []): Promise<void> {
+  await vi.waitUntil(() => h.notice() || h.inputs().length > typed.length, { timeout: 25_000, interval: 50 })
   await wait(2500)
-  // Nothing was typed into the new pane: no loose lines, no half brief.
-  expect(h.inputs(log)).toEqual([])
-  // The user is told in the pane, and the brief is kept there for him to copy.
-  const notice = h.manager.get(created.id)?.notice
-  expect(notice?.text).toContain('did not get ready for input')
-  expect(notice?.brief).toContain('Carry on from here.')
-  // The old pane keeps its card, so the handover can be tried again.
-  expect(h.manager.get(old.id)?.limit).not.toBeNull()
-})
+  expect(h.inputs()).toEqual(typed)
+  expect(h.notice()).toMatchObject({ text: expect.stringContaining(text), brief: expect.stringContaining('Carry on from here.'), send: true })
+  expect(h.card()).not.toBeNull()
+}
 
-it('nothing is typed later when the user types into the new pane first', async () => {
-  const h = harness()
-  const old = await h.oldPane()
-  const log = h.nextPane(6000)
-  const relay = new RelayService({ sessions: h.manager, emitLimit: () => undefined })
-  const created = await relay.continueIn(old.id, 'codex')
-  // The user clicks into the new pane and types while the brief is still waiting.
-  h.manager.write(created.id, 'x', true)
-  await wait(7000)
-  expect(h.inputs(log)).toEqual([])
-  expect(h.manager.get(created.id)?.notice?.brief).toContain('Carry on from here.')
-})
+describe.concurrent('a handover', () => {
+  it.each(READY)('%s: goes out by itself at a normal start', async (kind, screen) => {
+    await arrived(await handover(kind, [screen]))
+  })
 
-it('waits while the new agent asks a question first, then sends the brief as one paste', async () => {
-  const h = harness()
-  const old = await h.oldPane(true)
-  await vi.waitUntil(() => h.manager.get(old.id)?.limit !== null, { timeout: 5000, interval: 100 })
-  // Bracketed paste is on from the first moment, but the agent shows a trust question before its prompt.
-  const log = h.nextPane(0, true)
-  const relay = new RelayService({ sessions: h.manager, emitLimit: () => undefined, readyCeilingMs: 5000 })
-  const created = await relay.continueIn(old.id, 'codex')
-  // The question is on screen and the pane says it is waiting.
-  await vi.waitUntil(() => h.manager.get(created.id)?.status.state === 'waiting', { timeout: 15_000, interval: 100 })
-  // Nothing is typed into the question, and the ceiling does not run while the pane waits.
-  await wait(7000)
-  expect(h.inputs(log)).toEqual([])
-  expect(h.manager.get(created.id)?.notice).toBeUndefined()
-  // The user answers the question; that keypress must not cancel the brief.
-  h.manager.write(created.id, '\r', true)
-  await vi.waitUntil(() => h.inputs(log).some((l) => l.includes('Carry on from here.')), { timeout: 25_000, interval: 200 })
-  const lines = h.inputs(log)
-  // The answer itself, then the whole brief as ONE input with its line breaks.
-  expect(lines[0]).toBe('')
-  const briefs = lines.filter((l) => l.includes('Carry on from here.'))
-  expect(briefs).toHaveLength(1)
-  expect(briefs[0]).toContain('\n')
+  it('waits for an agent that takes its time, and still arrives as one paste', async () => {
+    const h = await handover('codex', [CODEX], { pasteDelay: 6000 })
+    await wait(4500)
+    expect(h.inputs()).toEqual([])
+    await arrived(h)
+  })
+
+  // The three points of the review of 8f8924d.
+  it('is never typed into a menu nobody knows, also after the pane turned quiet', async () => {
+    const h = await handover('codex', [UNKNOWN_MENU], { ceiling: 5000 })
+    await vi.waitUntil(() => h.manager.get(h.id)?.status.state === 'quiet', { timeout: 10_000, interval: 50 })
+    await offered(h, 'did not show its input box within 5 seconds')
+  })
+
+  it('is never typed into the first sign-in screen of Qwen Code', async () => {
+    await offered(await handover('qwen', [QWEN_SIGN_IN, QWEN], { ceiling: 5000 }), 'did not show its input box')
+  })
+
+  it('never becomes the API key after the sign-in question of Gemini CLI', async () => {
+    const h = await handover('gemini', [GEMINI_SIGN_IN, GEMINI_API_KEY, GEMINI])
+    await h.shows('Get started')
+    // Nobody answers before the tracker has read the question.
+    await wait(500)
+    h.manager.write(h.id, '\r')
+    await h.shows('Enter Gemini API Key')
+    await offered(h, 'You typed in this pane first', [''])
+    // Also not once the key is in and the input box is there. Now it is the person who sends it.
+    h.manager.write(h.id, 'key\r')
+    await h.shows('Type your message')
+    await wait(2000)
+    expect(h.inputs()).toEqual(['', 'key'])
+    h.relay.sendBrief(h.id)
+    h.relay.sendBrief(h.id)
+    await arrived(h, 2)
+  })
+
+  it('is left to the person when a question was there first', async () => {
+    await offered(await handover('codex', ['Do you trust the files in this folder?\nPress enter to continue']), 'asked something first')
+  })
+
+  it('is left to the person when a narrow pane breaks the row of the input box', async () => {
+    await offered(await handover('gemini', [GEMINI], { cols: 30, ceiling: 4000 }), 'did not show its input box')
+  })
+
+  it('is left to the person with an agent whose input box nobody knows', async () => {
+    const h = await handover('grok', ['❯ '])
+    await offered(h, 'cannot tell when Grok is ready')
+    h.relay.sendBrief(h.id)
+    await arrived(h)
+  })
+
+  it('is never typed line by line, also when the person sends it', async () => {
+    const h = await handover('codex', [CODEX], { pasteDelay: -1, ceiling: 1500 })
+    await offered(h, 'did not show its input box')
+    h.relay.sendBrief(h.id)
+    await offered(h, 'does not take pasted text yet')
+  })
 })
