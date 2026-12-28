@@ -7,6 +7,7 @@ import type { EventChannels } from '../shared/ipc'
 import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, LimitInfo, SessionInfo, SessionState, SessionStatus, WorktreeInfo } from '../shared/types'
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
+import { readRows } from './status/rows'
 import { StatusTracker } from './status/tracker'
 import { isTerminalReport, typedText, type HeldKey } from './typed-text'
 
@@ -155,12 +156,7 @@ export interface SessionDeps {
 
 /** The visible rows of a session's hidden screen, joined into one string. */
 function readScreen(session: Session): string {
-  const buf = session.screen.buffer.active
-  const lines: string[] = []
-  for (let y = buf.viewportY; y < buf.viewportY + session.screen.rows; y++) {
-    lines.push(buf.getLine(y)?.translateToString(true) ?? '')
-  }
-  return lines.join('\n')
+  return readRows(session.screen.buffer.active, session.screen.rows).text
 }
 
 export class SessionManager {
@@ -317,9 +313,7 @@ export class SessionManager {
   }
 
   private analyzeScreen(session: Session): void {
-    const screen = readScreen(session)
-    const buf = session.screen.buffer.active
-    const cursorRow = buf.baseY + buf.cursorY - buf.viewportY
+    const { text: screen, cursorRow } = readRows(session.screen.buffer.active, session.screen.rows)
     this.applyStatus(session, session.tracker.onScreen(screen, cursorRow))
     // Whatever was typed is gone, for example a key that ended a program.
     this.noteDraft(session, session.tracker.atBarePrompt())
