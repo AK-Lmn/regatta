@@ -63,6 +63,13 @@ export interface SessionStatus {
   source: 'hook' | 'output' | 'process' | 'input' | 'timer'
 }
 
+/** The program in front in a pane's terminal. */
+export interface ForegroundProgram {
+  name: string
+  /** The pane's own shell, so no command runs in front of it. */
+  isShell: boolean
+}
+
 export interface SessionInfo {
   id: string
   agent: AgentKind
@@ -83,8 +90,6 @@ export interface SessionInfo {
   draft?: boolean
   /** A prompt has waited a moment by now, because the undo point of its step is still being made. */
   saving?: boolean
-  /** The foreground process of the pane's terminal, from node-pty. Null when the process has exited or the name is unknown. */
-  foregroundProcess?: string | null
   /** Claude Code's transcript file for this session, from its hook payloads. */
   transcriptPath: string | null
   /** The sign-in this pane runs with (an AccountInfo id); null for agents without accounts. */

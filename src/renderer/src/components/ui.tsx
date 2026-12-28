@@ -138,7 +138,7 @@ export function Popover({ button, children, align = 'start', width = 260, testId
             data-testid={testId}
             style={{ width, top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? 'visible' : 'hidden' }}
             className={cx(
-              'fixed z-50 rounded-xl border border-line-strong bg-raised/95 p-1.5 backdrop-blur-xl',
+              'fixed no-drag z-50 rounded-xl border border-line-strong bg-raised/95 p-1.5 backdrop-blur-xl',
               'shadow-[0_18px_50px_-12px_rgba(0,0,0,0.75)] animate-pop-in origin-top'
             )}
           >

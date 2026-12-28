@@ -7,7 +7,7 @@ export default async function closeConfirm() {
   const t = await launch('close-confirm', { visible: true })
   const { win } = t
 
-  // --- Point 1: a silent command in a Terminal is asked about ---
+  // A silent command in a Terminal is asked about.
 
   await t.step('silent command in a Terminal asks before closing', async () => {
     await t.startAgent('Terminal')
@@ -39,7 +39,24 @@ export default async function closeConfirm() {
     t.check('confirming closes the pane', (await win.locator('[data-testid=pane]').count()) === 0)
   })
 
-  // --- Point 2: typed but unsent text is asked about ---
+  await t.step('a script asks too, and Enter on Cancel keeps the pane', async () => {
+    await t.startAgent('Terminal')
+    await t.typeInto(0, "sh -c 'echo start; sleep 1000; echo over'")
+    await t.waitForState(0, 'quiet', 15000)
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.waitForSelector('[data-testid=close-confirm-dialog]', { timeout: 5000 })
+    await win.focus('[data-testid=close-confirm-cancel]')
+    await win.keyboard.press('Enter')
+    await win.waitForTimeout(300)
+    t.check('Enter on Cancel keeps the pane', (await win.locator('[data-testid=pane]').count()) === 1)
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.waitForSelector('[data-testid=close-confirm-dialog]', { timeout: 5000 })
+    await win.keyboard.press('Enter')
+    await win.waitForTimeout(500)
+    t.check('Enter closes the pane', (await win.locator('[data-testid=pane]').count()) === 0)
+  })
+
+  // Typed but unsent text is asked about.
 
   await t.step('unsent text asks before closing', async () => {
     await t.startAgent('Terminal')
@@ -63,7 +80,7 @@ export default async function closeConfirm() {
     await win.waitForTimeout(500)
   })
 
-  // --- Point 3: the setting applies to the X ---
+  // The setting applies to the X.
 
   await t.step('the setting asks on X for an idle pane', async () => {
     // Turn on "Ask before closing a pane".
@@ -110,7 +127,7 @@ export default async function closeConfirm() {
     t.check('the pane closed', (await win.locator('[data-testid=pane]').count()) === 0)
   })
 
-  // --- Point 4: the pane menu stays inside a narrow window ---
+  // The pane menu stays inside a narrow window.
 
   await t.step('pane menu is not clipped in a narrow pane at the right edge', async () => {
     await win.setViewportSize({ width: 960, height: 700 })

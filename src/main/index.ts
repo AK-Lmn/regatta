@@ -470,7 +470,7 @@ else if (!isFirst) {
   handle('session:snapshot', (id) => s.snapshot(id))
   handle('session:kill', (id) => s.kill(id))
   handle('session:remove', (id) => s.remove(id))
-  handle('session:foreground', (id) => s.foregroundProcess(id))
+  handle('session:foreground', (id) => s.foreground(id))
   handle('session:restart', (id) => s.restart(id))
   handle('session:broadcast', (ids, text) => s.broadcast(ids, text))
   handle('session:setAccount', (id, account) => s.setAccount(id, account))

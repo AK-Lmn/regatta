@@ -12,7 +12,8 @@ export function CloseConfirmDialog(): React.JSX.Element | null {
   useEffect(() => {
     if (!closeConfirm) return
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Enter') {
+      // On a button, Enter presses that button: Cancel must not close the pane.
+      if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) {
         e.preventDefault()
         e.stopPropagation()
         const { resolve } = useUi.getState().closeConfirm ?? {}

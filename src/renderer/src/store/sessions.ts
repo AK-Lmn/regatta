@@ -37,21 +37,6 @@ function revealPane(id: string): void {
   if (ui.maximizedId && ui.maximizedId !== id) ui.toggleMaximize(id)
 }
 
-/** Names of programs that are a shell itself, so a pane with one of them in front is at its prompt. */
-const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'pwsh', 'powershell'])
-
-/**
- * Whether closing this pane could stop work, from the state alone.
- * Quiet is never taken for finished. A shell pane needs the foreground process check in
- * `shouldAskBeforeClose`, because quiet does not mean the shell is at its prompt.
- */
-export function mayStillWork(session: SessionInfo): boolean {
-  const { state } = session.status
-  if (state === 'working' || state === 'waiting') return true
-  if (session.draft === true || session.saving === true) return true
-  return session.agent !== 'shell' && (state === 'starting' || state === 'quiet')
-}
-
 /**
  * Decides whether closing this pane needs a question, and what the question says.
  * This is the one place that decides for every way to close a pane.
@@ -72,7 +57,8 @@ export async function shouldAskBeforeClose(
   }
 
   if (state === 'working' || state === 'waiting') {
-    return { ask: true, message: 'Close this pane? The agent stops running.' }
+    const what = session.agent === 'shell' ? 'The command in it' : 'The agent'
+    return { ask: true, message: `Close this pane? ${what} stops running.` }
   }
 
   if (state === 'done' || state === 'failed') {
@@ -86,23 +72,17 @@ export async function shouldAskBeforeClose(
     }
     // quiet or starting: the state does not say whether a command is still running.
     // Look at what runs in front of the shell.
-    let fg: string | null = null
-    try {
-      fg = await bridge.invoke('session:foreground', session.id)
-    } catch {
-      fg = null
-    }
-    if (fg === null) {
+    const front = await bridge.invoke('session:foreground', session.id).catch(() => null)
+    if (!front) {
       // Unknown means ask.
       return { ask: true, message: 'Close this pane? Something may still be running.' }
     }
-    const fgBase = fg.split('/').pop() ?? fg
-    if (SHELL_NAMES.has(fgBase)) {
+    if (front.isShell) {
       // Only the shell itself in front: nothing is lost. Only the preference asks.
       return { ask: confirmPref, message: 'Close this pane?' }
     }
     // A command is running in front of the shell.
-    return { ask: true, message: `Close this pane? ${fgBase} is still running.` }
+    return { ask: true, message: `Close this pane? ${front.name} is still running.` }
   }
 
   // Non-shell agent in starting or quiet: never taken for finished.
@@ -228,6 +208,8 @@ export const useSessions = create<SessionsState>((set, get) => ({
     if (session && !opts?.force) {
       const { ask, message } = await shouldAskBeforeClose(session, get().confirmClosePane)
       if (ask) {
+        // Only one question at a time: a new one answers the old one with no.
+        useUi.getState().closeConfirm?.resolve(false)
         const confirmed = await new Promise<boolean>((resolve) => {
           useUi.getState().setCloseConfirm({
             sessionId: id,

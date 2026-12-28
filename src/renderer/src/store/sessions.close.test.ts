@@ -27,7 +27,7 @@ vi.mock('./ui', () => ({
   }
 }))
 
-import { useSessions, shouldAskBeforeClose, mayStillWork } from './sessions'
+import { useSessions, shouldAskBeforeClose } from './sessions'
 
 function session(id: string, state: SessionState, overrides: Partial<SessionInfo> = {}): SessionInfo {
   return {
@@ -57,7 +57,7 @@ beforeEach(() => {
   useSessions.setState({ confirmClosePane: false, sessions: {} as never })
 })
 
-// --- Point 2: draft and saving are protected ---
+// Draft and saving are protected
 
 it('asks before closing a pane with an unsent draft, even when idle', async () => {
   const s = session('a', 'idle', { draft: true })
@@ -73,16 +73,11 @@ it('asks before closing a pane that is saving, even when idle', async () => {
   expect(message).toContain('not been sent')
 })
 
-it('mayStillWork returns true for a pane with a draft', () => {
-  expect(mayStillWork(session('a', 'idle', { draft: true }))).toBe(true)
-  expect(mayStillWork(session('a', 'idle', { saving: true }))).toBe(true)
-})
-
-// --- Point 1: shell quiet state checks the foreground process ---
+// Shell quiet state checks the foreground process
 
 it('asks before closing a quiet shell when the foreground is not the shell', async () => {
   invoke.mockImplementation(async (channel: string) => {
-    if (channel === 'session:foreground') return 'sleep'
+    if (channel === 'session:foreground') return { name: 'sleep', isShell: false }
     return undefined
   })
   const s = session('a', 'quiet', { agent: 'shell' })
@@ -94,7 +89,7 @@ it('asks before closing a quiet shell when the foreground is not the shell', asy
 
 it('closes a quiet shell at once when the shell itself is in front', async () => {
   invoke.mockImplementation(async (channel: string) => {
-    if (channel === 'session:foreground') return '/bin/zsh'
+    if (channel === 'session:foreground') return { name: 'zsh', isShell: true }
     return undefined
   })
   const s = session('a', 'quiet', { agent: 'shell' })
@@ -102,14 +97,14 @@ it('closes a quiet shell at once when the shell itself is in front', async () =>
   expect(ask).toBe(false)
 })
 
-it('closes a quiet shell at once when bash is in front', async () => {
+it('asks for a script, which runs under the name of a shell', async () => {
   invoke.mockImplementation(async (channel: string) => {
-    if (channel === 'session:foreground') return 'bash'
+    if (channel === 'session:foreground') return { name: 'bash', isShell: false }
     return undefined
   })
-  const s = session('a', 'quiet', { agent: 'shell' })
-  const { ask } = await shouldAskBeforeClose(s, false)
-  expect(ask).toBe(false)
+  const { ask, message } = await shouldAskBeforeClose(session('a', 'quiet', { agent: 'shell' }), false)
+  expect(ask).toBe(true)
+  expect(message).toContain('bash is still running')
 })
 
 it('asks before closing a quiet shell when the foreground process is unknown', async () => {
@@ -125,7 +120,7 @@ it('asks before closing a quiet shell when the foreground process is unknown', a
 
 it('asks before closing a starting shell when a command runs in front', async () => {
   invoke.mockImplementation(async (channel: string) => {
-    if (channel === 'session:foreground') return 'node'
+    if (channel === 'session:foreground') return { name: 'node', isShell: false }
     return undefined
   })
   const s = session('a', 'starting', { agent: 'shell' })
@@ -149,7 +144,7 @@ it('closes an idle shell with an unusual prompt at once', async () => {
   expect(ask).toBe(false)
 })
 
-// --- Point 3: the preference applies at one place ---
+// The preference applies at one place
 
 it('asks for a done pane when the preference is on', async () => {
   const s = session('a', 'done')
@@ -187,7 +182,7 @@ it('still asks for a working pane when the preference is off', async () => {
   expect(ask).toBe(true)
 })
 
-// --- removeSession integration ---
+// --- removeSession integration
 
 it('removeSession shows the close dialog and closes on confirm', async () => {
   useSessions.setState({
@@ -265,7 +260,7 @@ it('removeSession asks for a pane with an unsent draft', async () => {
 
 it('removeSession asks for a quiet shell running a silent command', async () => {
   invoke.mockImplementation(async (channel: string) => {
-    if (channel === 'session:foreground') return 'sleep'
+    if (channel === 'session:foreground') return { name: 'sleep', isShell: false }
     return undefined
   })
   useSessions.setState({
@@ -283,7 +278,7 @@ it('removeSession asks for a quiet shell running a silent command', async () => 
 
 it('removeSession closes a quiet shell at its prompt without a question', async () => {
   invoke.mockImplementation(async (channel: string) => {
-    if (channel === 'session:foreground') return 'zsh'
+    if (channel === 'session:foreground') return { name: 'zsh', isShell: true }
     return undefined
   })
   useSessions.setState({

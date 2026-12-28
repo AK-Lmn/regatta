@@ -1,80 +1,73 @@
-// The foreground process name of a pane's terminal, from node-pty's process property.
+// What runs in front in a pane, asked of real shells in real terminals.
 
-import { expect, it, vi } from 'vitest'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, afterEach, expect, it, vi } from 'vitest'
 import type { DetectedAgent } from '../shared/types'
-
-// The mock reads the current value from this variable, so each test can set its own.
-let mockProcess: string | null = 'zsh'
-
-vi.mock('@lydell/node-pty', () => ({
-  spawn: () => ({
-    pid: 123,
-    get process() { return mockProcess ?? '' },
-    onData: () => {},
-    onExit: () => {},
-    kill: () => {},
-    write: () => {},
-    resize: () => {}
-  })
-}))
-
 import { SessionManager } from './sessions'
 
-function makeManager(): SessionManager {
-  const agent = {
-    kind: 'shell',
-    name: 'Terminal',
-    short: 'sh',
-    command: 'sh',
-    args: [],
-    monogram: 'T',
-    color: '#000000',
-    signals: 'output',
-    installed: true,
-    path: '/bin/sh',
-    version: null
-  } as DetectedAgent
-  return new SessionManager({
-    env: () => ({}),
+vi.setConfig({ testTimeout: 30_000 })
+
+const dir = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-front-')))
+writeFileSync(join(dir, 'build.sh'), '#!/bin/bash\necho started\nsleep 60\necho over\n', { mode: 0o755 })
+const managers: SessionManager[] = []
+
+/** A bash pane at its prompt. */
+async function pane() {
+  const agent = { kind: 'shell', name: 'Terminal', short: 'sh', command: 'bash', args: ['--norc', '--noprofile', '-i'], monogram: 'T', color: '#000000', signals: 'output', installed: true, path: '/bin/bash', version: null } as DetectedAgent
+  const manager = new SessionManager({
+    env: () => ({ ...(process.env as Record<string, string>), PS1: 'ready> ' }),
     agents: () => [agent],
     hooks: {} as never,
-    workspaceRoot: () => '/tmp',
+    workspaceRoot: () => dir,
     emit: () => undefined,
     quietAfterSec: () => 60,
-    createWorktree: async () => {
-      throw new Error('unused')
-    }
+    createWorktree: () => Promise.reject(new Error('not used'))
   })
+  managers.push(manager)
+  const { id } = await manager.create({ agent: 'shell', cols: 80, rows: 24, cwd: dir })
+  await vi.waitUntil(() => manager.screenText(id).includes('ready>'), { timeout: 15_000 })
+  return { manager, id }
 }
 
-it('returns the foreground process name from the pty', async () => {
-  mockProcess = 'zsh'
-  const manager = makeManager()
-  const { id } = await manager.create({ agent: 'shell', cols: 80, rows: 24 })
-  expect(manager.foregroundProcess(id)).toBe('zsh')
-  manager.disposeAll()
+afterEach(() => {
+  for (const manager of managers.splice(0)) manager.disposeAll()
+})
+afterAll(() => rmSync(dir, { recursive: true, force: true }))
+
+it('names the shell at its prompt', async () => {
+  const { manager, id } = await pane()
+  expect(await manager.foreground(id)).toEqual({ name: 'bash', isShell: true })
 })
 
-it('returns null for a session that does not exist', () => {
-  mockProcess = 'zsh'
-  const manager = makeManager()
-  expect(manager.foregroundProcess('missing')).toBeNull()
-  manager.disposeAll()
+it('does not take a script for the shell, although both are called bash', async () => {
+  const { manager, id } = await pane()
+  manager.write(id, './build.sh\r')
+  await vi.waitUntil(() => manager.screenText(id).includes('started'), { timeout: 15_000 })
+  expect(await manager.foreground(id)).toMatchObject({ isShell: false })
 })
 
-it('returns null when the pty process name is empty', async () => {
-  mockProcess = ''
-  const manager = makeManager()
-  const { id } = await manager.create({ agent: 'shell', cols: 80, rows: 24 })
-  expect(manager.foregroundProcess(id)).toBeNull()
-  manager.disposeAll()
+it('names a command, and leaves a job in the background out', async () => {
+  const { manager, id } = await pane()
+  manager.write(id, 'sleep 60 & echo went\r')
+  await vi.waitUntil(() => /\nwent/.test(manager.screenText(id)), { timeout: 15_000 })
+  await vi.waitUntil(async () => (await manager.foreground(id))?.isShell, { timeout: 15_000 })
+  manager.write(id, 'sleep 61\r')
+  await vi.waitUntil(async () => (await manager.foreground(id))?.name === 'sleep', { timeout: 15_000 })
+  expect(await manager.foreground(id)).toEqual({ name: 'sleep', isShell: false })
 })
 
-it('returns null when the pty has exited', async () => {
-  mockProcess = 'zsh'
-  const manager = makeManager()
-  const { id } = await manager.create({ agent: 'shell', cols: 80, rows: 24 })
+it('does not know a program that took the place of the shell as a shell', async () => {
+  const { manager, id } = await pane()
+  manager.write(id, 'exec sleep 60\r')
+  await vi.waitUntil(async () => (await manager.foreground(id))?.name === 'sleep', { timeout: 15_000 })
+  expect(await manager.foreground(id)).toEqual({ name: 'sleep', isShell: false })
+})
+
+it('says nothing about a pane that is gone', async () => {
+  const { manager, id } = await pane()
   manager.remove(id)
-  expect(manager.foregroundProcess(id)).toBeNull()
-  manager.disposeAll()
+  expect(await manager.foreground(id)).toBeNull()
+  expect(await manager.foreground('missing')).toBeNull()
 })
