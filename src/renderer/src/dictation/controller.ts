@@ -35,8 +35,11 @@ let target: Target | null = null
 let removeEsc: (() => void) | null = null
 let autoStop: number | null = null
 let hideTimer: number | null = null
+/** How long the pill stays once it can be reached, or 0 when it does not hide by itself. */
+let hideAfter = 0
 
 function clearHideTimer(): void {
+  hideAfter = 0
   if (hideTimer !== null) {
     window.clearTimeout(hideTimer)
     hideTimer = null
@@ -54,13 +57,21 @@ function stopListeningOverhead(): void {
   }
 }
 
-/** The time counts from when the pill can be reached: not while the question before a pane closes covers it. */
+/** Hides the pill after a while, but not while the question before a pane closes covers it. */
 function hideSoon(ms: number): void {
   clearHideTimer()
-  const covered = (): boolean => useUi.getState().closeConfirm !== null
-  const wait = covered() ? 250 : ms
-  hideTimer = window.setTimeout(() => (wait < ms || covered() ? hideSoon(ms) : useDictation.getState().reset()), wait)
+  hideAfter = ms
+  if (useUi.getState().closeConfirm) return
+  hideTimer = window.setTimeout(() => {
+    hideAfter = 0
+    useDictation.getState().reset()
+  }, ms)
 }
+
+// The question came or went: stop the time, or start it again in full.
+useUi.subscribe((ui, before) => {
+  if (hideAfter > 0 && Boolean(ui.closeConfirm) !== Boolean(before.closeConfirm)) hideSoon(hideAfter)
+})
 
 function openDictationSettings(): void {
   useUi.getState().openOverlay('settings')

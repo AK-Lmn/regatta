@@ -172,12 +172,16 @@ describe('dictation target', () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(bridge.send).not.toHaveBeenCalled()
     expect(useDictation.getState().keptText).toBe('Keep these words')
-    // The question covers the Copy button, so the words stay until it can be reached.
-    await vi.advanceTimersByTimeAsync(reason === 'asking before it closes' ? 60_000 : 9000)
-    expect(useDictation.getState().keptText).toBe('Keep these words')
+    // A question covers the Copy button: the words stay, and the time to copy them starts again after it.
+    const ask = { sessionId: 'first', message: '', confirmLabel: '', resolve: () => undefined }
+    if (reason !== 'asking before it closes') {
+      await vi.advanceTimersByTimeAsync(9000)
+      useUi.getState().setCloseConfirm(ask)
+    }
+    await vi.advanceTimersByTimeAsync(60_000)
     useUi.getState().setCloseConfirm(null)
     await vi.advanceTimersByTimeAsync(9000)
-    if (reason === 'asking before it closes') expect(useDictation.getState().keptText).toBe('Keep these words')
+    expect(useDictation.getState().keptText).toBe('Keep these words')
     await vi.advanceTimersByTimeAsync(2000)
     expect(useDictation.getState().keptText).toBeNull()
   }, 20000)
