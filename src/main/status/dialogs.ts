@@ -11,6 +11,16 @@
 //   Qwen Code 0.32.0     the same file, and components/LoadingIndicator.tsx
 //   OpenCode 2.6.7       packages/tui/src/routes/session/permission.tsx and form.tsx
 //   Aider 0.86.2         aider/io.py, confirm_ask
+//
+// The first screens, what an agent asks before it takes its first prompt, come from the same releases:
+//   Codex 0.180.0        codex-rs/tui/src/onboarding (trust_directory.rs, auth.rs, gcp.rs, gateway.rs,
+//                        bedrock_tests.rs) and the snapshots in codex-rs/tui/src/onboarding/snapshots,
+//                        tag rust-v0.180.0
+//   Gemini CLI 0.74.1    packages/cli/src/ui/auth/AuthDialog.tsx, components/FolderTrustDialog.tsx,
+//                        components/ThemeDialog.tsx and their own test snapshots, tag v0.74.1
+//   Qwen Code 0.32.0     the same files (its auth hint stands at AuthDialog.tsx:167), tag v0.32.0
+// Agents whose source is not public (Claude Code, Cursor, Amp, Grok) get no rows of their own here;
+// choiceListWaits below covers an unknown first screen while a pane is still starting.
 
 import type { AgentKind } from '../../shared/types'
 
@@ -88,6 +98,95 @@ const AIDER_ASKS =
 /** A list or a quote that only repeats such a line. */
 const QUOTED = /^\s*(?:[-*>|`]|\d+[.)])/
 
+// First screens: what an agent asks before it takes its first prompt. Same rules as above: every rule
+// starts at the lowest row and wants whole rows, never words inside a sentence.
+
+/** The key hint under the Codex folder trust screen, as the lowest row (trust_directory.rs, 0.180.0). */
+const CODEX_TRUST_HINT = /^enter continue(?: and create sandbox)? · esc (?:quit|back|cancel)(?: · ⌃c quit)?$/u
+/** The key hints under the Codex screens that read a text answer (auth.rs, gcp.rs, gateway.rs). */
+const CODEX_TEXT_HINTS = [/^enter set up · esc back$/u, /^tab move · enter next\/save · esc back$/u]
+/** The key hints under the Codex screens that wait for a key (auth.rs, onboarding_screen.rs, gateway.rs). */
+const CODEX_WAIT_HINTS = [
+  /^Press enter to continue$/u,
+  /^Press esc to go back$/u,
+  /^Press enter to use as default or esc to go back$/u,
+  /^Press esc to cancel$/u,
+  /^Press Ctrl\+C to quit\.$/u
+]
+
+/** The first screens of Codex 0.180.0 (codex-rs/tui/src/onboarding), or null. */
+function codexFirstScreen(rows: string[]): string | null {
+  const filled = rows.map((r) => r.trim()).filter((r) => r.length > 0)
+  const last = filled[filled.length - 1] ?? ''
+  const before = filled[filled.length - 2] ?? ''
+  // A narrow pane wraps a hint onto two rows, so read the last row and the last pair together.
+  const tails = [last, `${before} ${last}`.trim()]
+  const hinted = (res: RegExp[]): boolean => res.some((re) => tails.some((t) => re.test(t)))
+  // Every first screen draws a pointer on the choice it waits on. Without one above the hint, the
+  // rows are an answer that only quotes a hint, and patterns.ts decides as before.
+  const pointed = filled.some((r) => /^[>›❯●]\s*\S/u.test(r))
+  if (!pointed) return null
+  if (hinted([CODEX_TRUST_HINT])) return 'asked to trust this folder'
+  if (last === 'Press esc to go back' && before === 'Press enter to save') return 'asked for a text answer'
+  if (hinted(CODEX_TEXT_HINTS)) return 'asked for a text answer'
+  if (hinted(CODEX_WAIT_HINTS)) {
+    return filled.some((r) => /Sign in/i.test(r)) ? 'asked to sign in' : QUESTION
+  }
+  return null
+}
+
+/** The bottom row of the round frame Gemini CLI and Qwen Code draw their first-run questions in. */
+const ROUND_FRAME_BOTTOM = /^╰[─\s]*╯$/u
+/** The footer under a select list of Gemini CLI or Qwen Code (AuthDialog.tsx, ThemeDialog.tsx). */
+const SELECT_FOOTER = /^\(Use Enter to (?:select|apply scope)/u
+
+/** The first screens of Gemini CLI 0.74.1 and Qwen Code 0.32.0 (packages/cli/src/ui), or null. */
+function framedFirstScreen(rows: string[]): string | null {
+  const cols = rows.map((r) => unframed(r).trim()).filter((r) => r.length > 0)
+  const last = cols[cols.length - 1] ?? ''
+  // The dialog must be the last thing on the screen: its frame bottom or its select footer is the
+  // lowest row. Below an answer stands the input box instead, and then none of this may hold.
+  if (!ROUND_FRAME_BOTTOM.test(last) && !SELECT_FOOTER.test(last)) return null
+  // Markers that are whole rows of the agents' own sources and name the screen on their own.
+  if (cols.some((r) => /Terms of Services and Privacy Notice/.test(r))) return 'asked to sign in'
+  if (cols.some((r) => /Enter to select, ↑↓ to navigate/.test(r))) return 'asked to sign in'
+  if (cols.some((r) => /^[●›❯>]?\s*\d+\.\s*Trust folder \(/u.test(r))) return 'asked to trust this folder'
+  if (cols.some((r) => /Tab to configure scope/.test(r))) return 'asked to choose a theme'
+  if (cols.some((r) => SELECT_FOOTER.test(r))) return QUESTION
+  return null
+}
+
+/** One choice of a numbered list at the lowest rows; the pointer marks the chosen one. */
+const GATE_CHOICE = /^\s*([●›❯>]?)\s*(\d+)\.\s+(\S.*)$/u
+/** Rows that may stand below a waiting choice list: key hints, never an answer or an input box. */
+const KEY_HINT = /(?:\benter\b|\besc\b|\bescape\b|\btab\b|⇆|↑|↓|⌃)/iu
+
+/**
+ * Are the lowest rows a choice list somebody must answer: two or more neighbouring numbered choices
+ * with the pointer on exactly one of them, and only frame rows and key hints below them. A list inside
+ * an answer has no pointer, and a welcome text above an input box has the input box below the list,
+ * so neither blocks. Used while a pane is still starting, for first screens nobody knows.
+ */
+export function choiceListWaits(rows: string[]): boolean {
+  const filled = rows.filter((r) => r.trim().length > 0)
+  let i = filled.length - 1
+  while (i >= 0 && (FRAME.test(filled[i]!) || KEY_HINT.test(unframed(filled[i]!).trim()))) i--
+  let count = 0
+  let pointers = 0
+  let next = -1
+  for (; i >= 0; i--) {
+    const choice = GATE_CHOICE.exec(unframed(filled[i]!).trim())
+    if (!choice) break
+    const n = Number(choice[2])
+    if (next === -1) next = n - 1
+    else if (n !== next) return false
+    next = n - 1
+    if (choice[1]) pointers++
+    count++
+  }
+  return count >= 2 && pointers === 1
+}
+
 /** The question the agent waits on, from the lowest rows of its screen that are not blank, or null. */
 export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
   const last = rows[rows.length - 1]
@@ -98,12 +197,15 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
     case 'codex':
       if (CODEX_CONFIRM.test(last)) label = PERMISSION
       else if (codexForm(rows)) label = QUESTION
+      else label = codexFirstScreen(rows)
       break
     case 'gemini':
       if (confirmation(rows)) label = PERMISSION
+      else label = framedFirstScreen(rows)
       break
     case 'qwen':
       if (qwenWaits(last) || confirmation(rows)) label = PERMISSION
+      else label = framedFirstScreen(rows)
       break
     case 'opencode':
       if (OPENCODE_PERMISSION.test(last) || OPENCODE_REASON.test(last)) label = PERMISSION

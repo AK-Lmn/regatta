@@ -157,6 +157,165 @@ const AIDER_SHELL = "npm test\nRun shell command? (Y)es/(N)o/(S)kip all/(D)on't 
 const AIDER_URL = "https://example.com\nAdd URL to the chat? (Y)es/(N)o/(A)ll/(S)kip all/(D)on't ask again [Yes]: "
 const AIDER_TYPING = 'Attempt to fix lint errors? (Y)es/(N)o [Yes]: n'
 
+// First screens, before the first prompt. The Codex rows are the rendered snapshots of 0.180.0 in
+// codex-rs/tui/src/onboarding/snapshots (tag rust-v0.180.0), without their frontmatter. The Gemini and
+// Qwen rows are put together from their sources at v0.74.1 and v0.32.0 (AuthDialog.tsx,
+// FolderTrustDialog.tsx, ThemeDialog.tsx) in the select style their own ThemeDialog snapshots show.
+
+const CODEX_TRUST = `  Folder access
+  C:\\Example\\Project
+
+  Trust this folder? Codex can read, edit, and run files here,
+  subject to your permission settings. Folder settings can run code
+  automatically, even without a model request. Continue only if you
+  trust these files. Your trust decision will be saved.
+
+› 1. Trust and continue
+  2. Quit
+
+  enter continue and create sandbox · esc quit`
+
+const CODEX_TRUST_NARROW = `  Folder access
+  workspace/…/repository
+  Trust this folder? Codex can read,
+  edit, and run files here, subject to
+  your permission settings. Folder
+  settings can run code automatically,
+  even without a model request.
+  Continue only if you trust these
+  files. Your trust decision will be
+  saved.
+› 1. Trust and continue
+  2. Quit
+  enter continue · esc quit`
+
+const CODEX_TRUST_BACK = `  Folder access
+  /workspace/project
+
+  Config, hooks, and exec policies from untrusted folders stay
+  disabled. Trusted project folders can still contribute settings.
+  Skills still load, and tools follow your permission settings.
+  Opening will not change saved trust.
+
+› 1. Open restricted
+  2. Back to Agent Command Center
+
+  enter continue · esc back`
+
+const CODEX_SIGN_IN = `  Sign in with ChatGPT to use Codex as part of your paid plan
+  or connect an API key for usage-based billing
+
+> 1. Sign in with ChatGPT
+  2. Sign in with Device Code
+  3. Sign in another way
+  Press enter to continue`
+
+const CODEX_SIGN_IN_OTHER = `  Sign in another way
+
+> 1. Use an OpenAI API key
+  2. Use Amazon Bedrock
+  3. Use Google Cloud Vertex AI
+  4. Use a custom provider or gateway
+  Press enter to continue
+  Press esc to go back`
+
+const CODEX_API_KEY = `> Use your own OpenAI API key for usage-based billing
+
+  Paste or type your API key below.
+
+╭API key───────────────────────────────────────────────────────────────────────╮
+│Paste or type your API key                                                    │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  Press enter to save
+  Press esc to go back`
+
+const CODEX_GOV_CLOUD = `Using Codex with AWS GovCloud
+
+You are using Codex with AWS GovCloud. Please ensure you or your
+administrator have read the application configuration and security
+guidance before proceeding.
+
+> Acknowledge
+
+  Press enter to continue`
+
+const CODEX_WELCOME = `  Welcome to Codex, OpenAI's command-line coding agent`
+
+/** A round frame of 80 columns, as Gemini CLI and Qwen Code draw their dialogs; '' is a blank row inside it. */
+function roundFrame(rows: string[]): string {
+  const width = 78
+  const body = rows.map((r) => (r === '' ? `│${' '.repeat(width)}│` : `│ ${r.padEnd(width - 1)}│`))
+  return [`╭${'─'.repeat(width)}╮`, ...body, `╰${'─'.repeat(width)}╯`].join('\n')
+}
+
+const GEMINI_AUTH = roundFrame([
+  '',
+  '? Get started',
+  '',
+  '  How would you like to authenticate for this project?',
+  '',
+  '● 1. Sign in with Google',
+  '  2. Use Gemini API Key',
+  '  3. Vertex AI',
+  '',
+  '  (Use Enter to select)',
+  '',
+  '  Terms of Services and Privacy Notice for Gemini CLI',
+  '',
+  '  https://geminicli.com/docs/resources/tos-privacy/',
+  ''
+])
+
+const GEMINI_TRUST = roundFrame([
+  'Do you trust the files in this folder?',
+  '',
+  'Trusting a folder allows Gemini CLI to load its local configurations,',
+  'including custom commands, hooks, MCP servers, agent skills, and settings.',
+  '',
+  '● 1. Trust folder (project)',
+  "  2. Trust parent folder (workspace)",
+  "  3. Don't trust",
+  ''
+])
+
+const GEMINI_THEME = roundFrame([
+  '',
+  '> Select Theme                               Preview',
+  '▲                                            ┌─────────────────────────────────────────────────┐',
+  '   1. ANSI Dark                              │                                                 │',
+  '   2. Atom One Dark                          │ 1 # function                                    │',
+  '●  4. Default Dark (Matches terminal)        │ 3     a, b = 0, 1                               │',
+  '   5. Dracula Dark                           │ 4     for _ in range(n):                        │',
+  '▼                                            └─────────────────────────────────────────────────┘',
+  '',
+  '(Use Enter to select, Tab to configure scope, Esc to close)',
+  ''
+])
+
+const QWEN_THEME = roundFrame([
+  '',
+  '> Select Theme                               Preview',
+  '▲                                            ┌─────────────────────────────────────────────────┐',
+  '›  1. Auto Auto                              │                                                 │',
+  '   2. Qwen Light Light                       │ 1 # function                                    │',
+  '   3. Qwen Dark Dark                         │ 2 def fibonacci(n):                             │',
+  '▼                                            └─────────────────────────────────────────────────┘',
+  '',
+  '(Use Enter to select, Tab to configure scope)',
+  ''
+])
+
+const QWEN_AUTH = roundFrame([
+  'Connect a Provider',
+  '',
+  '● 1. QwenCloud',
+  '  2. Alibaba ModelStudio',
+  '  3. Third-party Providers',
+  '  4. Custom Provider',
+  '',
+  'Enter to select, ↑↓ to navigate, Esc to go back'
+])
+
 const SIGNALS: Partial<Record<AgentKind, SignalSource>> = { codex: 'notify' }
 
 function tracker(agent: AgentKind): StatusTracker {
@@ -279,6 +438,51 @@ describe('one dialog after another', () => {
     s.onInput('\r')
     s.onScreen(GEMINI_SHELL.replace('● 1', '  1').replace('  3', '● 3'))
     expect(s.get().state).toBe('working')
+  })
+})
+
+describe('first screens, before the first prompt', () => {
+  const first: Array<[AgentKind, string, string, string]> = [
+    ['codex', 'the folder trust screen', CODEX_TRUST, 'asked to trust this folder'],
+    ['codex', 'the folder trust screen in a narrow pane', CODEX_TRUST_NARROW, 'asked to trust this folder'],
+    ['codex', 'the restricted folder screen', CODEX_TRUST_BACK, 'asked to trust this folder'],
+    ['codex', 'the sign-in menu', CODEX_SIGN_IN, 'asked to sign in'],
+    ['codex', 'the sign-in menu another way', CODEX_SIGN_IN_OTHER, 'asked to sign in'],
+    ['codex', 'the API key entry', CODEX_API_KEY, 'asked for a text answer'],
+    ['codex', 'the GovCloud warning', CODEX_GOV_CLOUD, 'asked a question'],
+    ['gemini', 'the authentication dialog', GEMINI_AUTH, 'asked to sign in'],
+    ['gemini', 'the folder trust dialog', GEMINI_TRUST, 'asked to trust this folder'],
+    ['gemini', 'the theme dialog', GEMINI_THEME, 'asked to choose a theme'],
+    ['qwen', 'the theme dialog', QWEN_THEME, 'asked to choose a theme'],
+    ['qwen', 'the provider dialog', QWEN_AUTH, 'asked to sign in']
+  ]
+  it.each(first)('%s waits on %s: %s', (agent, _name, screen, reason) => {
+    const s = tracker(agent)
+    s.onScreen(screen)
+    expect(s.get().state).toBe('waiting')
+    expect(s.get().reason).toBe(reason)
+  })
+
+  it.each(first)('%s does not wait on its own rules when an input box stands below: %s', (agent, _name, screen) => {
+    const s = tracker(agent)
+    s.onInput('do the task\r')
+    s.onScreen(`${screen}\n> `)
+    if (/press enter to (?:continue|confirm)/i.test(screen)) {
+      // patterns.ts has always read these words as a question, wherever they stand; that is older
+      // behavior, not one of the first-screen rules, which are anchored on the lowest row.
+      expect(s.get().reason).toBe('press Enter to continue')
+    } else {
+      expect(s.get().state).not.toBe('waiting')
+    }
+  })
+
+  it('codex does not wait on its welcome screen', () => {
+    expect(read('codex', CODEX_WELCOME)).not.toBe('waiting')
+  })
+
+  it('gemini does not wait on a framed answer with a pointed list and no dialog marker', () => {
+    const screen = roundFrame(['Here is what I found:', '', '● 1. First result', '  2. Second result', ''])
+    expect(read('gemini', screen)).not.toBe('waiting')
   })
 })
 
