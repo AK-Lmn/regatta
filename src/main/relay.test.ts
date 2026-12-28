@@ -221,10 +221,10 @@ describe('formatResetTime', () => {
   })
 
   it('writes a wall clock time', () => {
-    const evening = new Date(2026, 9, 14, 18, 30)
-    const midnight = new Date(2026, 9, 14, 0, 5)
-    expect(formatResetTime(evening.getTime())).toBe(wallClock(evening))
-    expect(formatResetTime(midnight.getTime())).toBe(wallClock(midnight))
+    const evening = new Date(2026, 9, 14, 23, 30)
+    const midnight = new Date(2026, 9, 15, 0, 5)
+    expect(formatResetTime(evening.getTime(), NOW)).toBe(wallClock(evening))
+    expect(formatResetTime(midnight.getTime(), NOW)).toBe(wallClock(midnight))
   })
 })
 
