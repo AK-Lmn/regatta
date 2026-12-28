@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { Check, X } from 'lucide-react'
 import type { HeatState, LaneState } from '@shared/heats'
 import { bridge } from '../../lib/bridge'
+import { cleanError } from '../../lib/format'
 import { useNow } from '../../lib/useNow'
 import { useHeats } from '../../store/heats'
 import { AgentBadge } from '../../components/marks'
@@ -147,7 +148,7 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
     try {
       await bridge.invoke('heats:cancel', heat.id)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     } finally {
       setBusy(false)
     }
@@ -157,7 +158,7 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
     setBusy(true)
     setError(null)
     try { await bridge.invoke('heats:continue', heat.id) }
-    catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+    catch (err) { setError(cleanError(err)) }
     finally { setBusy(false) }
   }
 
@@ -168,7 +169,7 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
       const result = await bridge.invoke('heats:merge', heat.id, laneId)
       useHeats.getState().setMerged(heat.id, result.summary)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     } finally {
       setBusy(false)
     }
@@ -181,7 +182,7 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
     try {
       await bridge.invoke('heats:discard', heat.id)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     } finally {
       setBusy(false)
     }

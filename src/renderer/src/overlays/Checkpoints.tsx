@@ -5,7 +5,7 @@ import { ChevronRight, RotateCcw, Undo2 } from 'lucide-react'
 import { AGENTS } from '@shared/agents'
 import type { CheckpointStep, RollbackFile, RollbackResult } from '@shared/checkpoints'
 import { bridge } from '../lib/bridge'
-import { basename } from '../lib/format'
+import { basename, cleanError } from '../lib/format'
 import { useSessions } from '../store/sessions'
 import { useUi } from '../store/ui'
 import { SlideOver } from '../components/overlay'
@@ -301,7 +301,7 @@ function ResultCard({
 
 /** A request that threw (for example the step is gone) is shown as a refusal, never as a silent nothing. */
 function failedResult(stepId: string, err: unknown): RollbackResult {
-  const reason = err instanceof Error ? err.message : String(err)
+  const reason = cleanError(err)
   return { stepId, files: [], verified: false, summary: reason, refused: reason }
 }
 
