@@ -5,6 +5,7 @@
 // With --chat it answers one message on standard output (see chatWork below).
 
 import readline from 'node:readline'
+import { PassThrough } from 'node:stream'
 import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync, appendFileSync, rmSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -210,7 +211,16 @@ if (parsed.headless) {
   out('\x1b[1;36mTest Agent\x1b[0m 1.0  \x1b[2m(no AI, for trying Regatta)\x1b[0m\r\n')
   out('Type a task. Try \x1b[1mask\x1b[0m for a question, \x1b[1mquit\x1b[0m to exit.\r\n\r\n> ')
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true, prompt: '' })
+  // Real agent TUIs take a multi-line input as one piece, keep it on screen, and switch bracketed
+  // paste on when their input is ready; Regatta waits for that switch before sending a brief into
+  // a fresh pane. Node's readline submits at every line break, so the stand-in flattens line breaks
+  // in terminal input into spaces before readline sees them and switches paste on here. Typed input
+  // never contains a line break, so ordinary typing reaches readline unchanged.
+  const flattened = new PassThrough()
+  process.stdin.setRawMode(true)
+  process.stdin.on('data', (chunk) => flattened.write(chunk.toString().replace(/\n/g, ' ')))
+  const rl = readline.createInterface({ input: flattened, output: process.stdout, terminal: true, prompt: '' })
+  out('\x1b[?2004h')
 
   rl.on('line', async (line) => {
     const text = line.trim()
