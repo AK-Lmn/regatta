@@ -35,8 +35,11 @@ let target: Target | null = null
 let removeEsc: (() => void) | null = null
 let autoStop: number | null = null
 let hideTimer: number | null = null
+/** How long the pill stays once it can be reached, or 0 when it does not hide by itself. */
+let hideAfter = 0
 
 function clearHideTimer(): void {
+  hideAfter = 0
   if (hideTimer !== null) {
     window.clearTimeout(hideTimer)
     hideTimer = null
@@ -54,10 +57,21 @@ function stopListeningOverhead(): void {
   }
 }
 
+/** Hides the pill after a while, but not while the question before a pane closes covers it. */
 function hideSoon(ms: number): void {
   clearHideTimer()
-  hideTimer = window.setTimeout(() => useDictation.getState().reset(), ms)
+  hideAfter = ms
+  if (useUi.getState().closeConfirm) return
+  hideTimer = window.setTimeout(() => {
+    hideAfter = 0
+    useDictation.getState().reset()
+  }, ms)
 }
+
+// The question came or went: stop the time, or start it again in full.
+useUi.subscribe((ui, before) => {
+  if (hideAfter > 0 && Boolean(ui.closeConfirm) !== Boolean(before.closeConfirm)) hideSoon(hideAfter)
+})
 
 function openDictationSettings(): void {
   useUi.getState().openOverlay('settings')
@@ -240,20 +254,22 @@ function deliver(text: string): void {
   if (held && held.kind === 'box' && held.el.isConnected) {
     insertIntoBox(held.el, text)
     ui.set({ phase: 'added', message: 'Added to your message', keptText: null, level: 0 })
-  } else if (session && session.exitCode === null && session.status.state !== 'failed' && session.status.state !== 'done') {
+  } else if (session && !useUi.getState().closeConfirm && session.exitCode === null && session.status.state !== 'failed' && session.status.state !== 'done') {
     bridge.send('session:write', session.id, text.replace(/\n/g, ' '))
     ui.set({ phase: 'added', message: `Added to ${AGENTS[session.agent].name}`, keptText: null, level: 0 })
   } else {
     ui.set({ phase: 'added', message: 'Here is what you said', keptText: text, level: 0 })
   }
-  hideSoon(2500)
+  // Long enough to reach the Copy button when the words went nowhere.
+  hideSoon(useDictation.getState().keptText === null ? 2500 : 10_000)
 }
 
 /** Remembers where the words should land: the focused text box, the focused pane, or nowhere. */
 function captureTarget(): Target {
   const box = focusedBox()
   if (box) return { kind: 'box', el: box }
-  if (useUi.getState().mode === 'code') {
+  // The question before a pane closes covers the panes: words spoken now belong to none of them.
+  if (useUi.getState().mode === 'code' && !useUi.getState().closeConfirm) {
     const focusedId = useSessions.getState().focusedId
     if (focusedId) return { kind: 'pane', id: focusedId }
   }

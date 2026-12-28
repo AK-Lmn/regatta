@@ -105,7 +105,7 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
         <div className="ml-auto flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
           <Popover
             align="end"
-            width={220}
+            testId="pane-actions-menu"
             button={({ toggle, open }) => (
               <IconButton onClick={toggle} active={open} title="More" aria-label="Pane actions">
                 <Ellipsis size={15} />

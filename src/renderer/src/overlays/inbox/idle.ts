@@ -4,5 +4,5 @@
 import type { SessionInfo } from '@shared/types'
 
 export function idleOrDone(sessions: SessionInfo[]): SessionInfo[] {
-  return sessions.filter((s) => s.status.state === 'done' || (s.status.state === 'idle' && !s.draft))
+  return sessions.filter((s) => (s.status.state === 'done' || s.status.state === 'idle') && !s.draft && !s.saving)
 }

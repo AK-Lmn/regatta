@@ -74,16 +74,17 @@ export function InboxPanel({ onClose }: { onClose: () => void }): React.JSX.Elem
   const byId = useSessions((s) => s.sessions)
   const sessions = order.map((id) => byId[id]).filter((s): s is SessionInfo => Boolean(s))
   const folders = new Set(sessions.map((s) => s.cwd)).size
-  const finished = sessions.filter((s) => s.status.state === 'done' || s.status.state === 'failed')
+  // A pane with unsent text stays, like in Close idle.
+  const finished = sessions.filter((s) => (s.status.state === 'done' || s.status.state === 'failed') && !s.draft && !s.saving)
   const closable = idleOrDone(sessions)
   const [confirmIdle, setConfirmIdle] = useState(false)
 
   const closeFinished = (): void => {
-    for (const s of finished) void useSessions.getState().removeSession(s.id)
+    for (const s of finished) void useSessions.getState().removeSession(s.id, { force: true })
   }
 
   const closeIdle = (): void => {
-    for (const s of closable) void useSessions.getState().removeSession(s.id)
+    for (const s of closable) void useSessions.getState().removeSession(s.id, { force: true })
     setConfirmIdle(false)
   }
 

@@ -1,7 +1,7 @@
 // App-wide keyboard shortcuts and application menu commands. Both run through runAppCommand.
 // Key presses are handled in the capture phase so a focused terminal does not swallow them.
 
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import type { AppCommand } from '@shared/ipc'
 import { useUi, type Mode } from '../store/ui'
 import { useSessions } from '../store/sessions'
@@ -11,8 +11,10 @@ import { toggleDictation } from '../dictation/controller'
 const MODES: Mode[] = ['agents', 'code', 'chat', 'flows', 'video']
 
 /** Runs one app command. Returns false when the command does not apply right now. */
-export function runAppCommand(command: AppCommand, confirmClose = false): boolean {
+export function runAppCommand(command: AppCommand): boolean {
   const ui = useUi.getState()
+  // The question before a pane closes is answered first. Dictation may still be stopped.
+  if (ui.closeConfirm && command !== 'dictate') return false
   switch (command) {
     case 'settings':
       ui.openOverlay('settings')
@@ -53,7 +55,7 @@ export function runAppCommand(command: AppCommand, confirmClose = false): boolea
       return true
     case 'close-pane':
       if (ui.mode !== 'code' || ui.overlay) return false
-      closeFocusedPane(confirmClose)
+      closeFocusedPane()
       return true
     case 'dictate':
       return toggleDictation()
@@ -61,24 +63,11 @@ export function runAppCommand(command: AppCommand, confirmClose = false): boolea
 }
 
 export function useShortcuts(): void {
-  const confirmClose = useRef(false)
-
-  // The confirm-close pref lives in main, so read it once and track changes.
   useEffect(() => {
-    void bridge
-      .invoke('prefs:get')
-      .then((prefs) => {
-        confirmClose.current = prefs.confirmClosePane
-      })
-      .catch(() => undefined)
-    const offPrefs = bridge.on('prefs:changed', (prefs) => {
-      confirmClose.current = prefs.confirmClosePane
-    })
     const offMenu = bridge.on('app:command', ({ command }) => {
-      runAppCommand(command, confirmClose.current)
+      runAppCommand(command)
     })
     return () => {
-      offPrefs()
       offMenu()
     }
   }, [])
@@ -90,12 +79,12 @@ export function useShortcuts(): void {
       const key = e.key.toLowerCase()
       const n = Number(e.key)
       let handled: boolean
-      if (n >= 1 && n <= 5) {
+      if (n >= 1 && n <= 5 && !useUi.getState().closeConfirm) {
         useUi.getState().setMode(MODES[n - 1]!)
         handled = true
       } else {
         const command = commandForKey(key, e.shiftKey)
-        handled = command ? runAppCommand(command, confirmClose.current) : false
+        handled = command ? runAppCommand(command) : false
       }
       if (handled) {
         e.preventDefault()
@@ -142,10 +131,9 @@ function focusNeighbourPane(forward: boolean): void {
   focus(order[next]!)
 }
 
-/** Closes the focused pane, asking first when the user turned that preference on. */
-function closeFocusedPane(confirm: boolean): void {
+/** Closes the focused pane. The store decides whether to ask, for every way to close. */
+function closeFocusedPane(): void {
   const { focusedId, removeSession } = useSessions.getState()
   if (!focusedId) return
-  if (confirm && !window.confirm('Close this pane? The agent stops running.')) return
   void removeSession(focusedId)
 }

@@ -58,6 +58,14 @@ export function formatElapsed(ms: number): string {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
 }
 
+/** Warning shown in the code mode status strip when the workspace is not a git repository. */
+export const NON_GIT_WARNING = 'Not a git repository. Heats, night watch and the Git panel need one.'
+
+/** The warning text for a workspace that is not a git repository, or null when there is nothing to say. */
+export function nonGitWarning(isGit: boolean | null): string | null {
+  return isGit === false ? NON_GIT_WARNING : null
+}
+
 export function toolLabel(text: string): string {
   if (text.startsWith('Edit ')) {
     return `Edited ${text.slice(5)}`

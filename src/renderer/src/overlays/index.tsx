@@ -12,6 +12,7 @@ import { NightWatchView } from './NightWatch'
 import { QuickActions } from './QuickActions'
 import { SettingsScreen } from './Settings'
 import { OnboardingSheet } from './Onboarding'
+import { CloseConfirmDialog } from './CloseConfirm'
 
 export function Overlays(): React.JSX.Element | null {
   const overlay = useUi((s) => s.overlay)
@@ -32,26 +33,42 @@ export function Overlays(): React.JSX.Element | null {
       alive = false
     }
   }, [])
+  let panel: React.JSX.Element | null = null
   switch (overlay) {
     case 'inbox':
-      return <InboxPanel onClose={close} />
+      panel = <InboxPanel onClose={close} />
+      break
     case 'broadcast':
-      return <BroadcastDialog onClose={close} />
+      panel = <BroadcastDialog onClose={close} />
+      break
     case 'quick':
-      return <QuickActions onClose={close} />
+      panel = <QuickActions onClose={close} />
+      break
     case 'settings':
-      return <SettingsScreen onClose={close} />
+      panel = <SettingsScreen onClose={close} />
+      break
     case 'launchset':
-      return <LaunchSetDialog onClose={close} />
+      panel = <LaunchSetDialog onClose={close} />
+      break
     case 'skipper':
-      return <SkipperView onClose={close} />
+      panel = <SkipperView onClose={close} />
+      break
     case 'checkpoints':
-      return <CheckpointsPanel onClose={close} />
+      panel = <CheckpointsPanel onClose={close} />
+      break
     case 'night':
-      return <NightWatchView onClose={close} />
+      panel = <NightWatchView onClose={close} />
+      break
     case 'welcome':
-      return <OnboardingSheet onClose={close} />
+      panel = <OnboardingSheet onClose={close} />
+      break
     default:
-      return null
+      panel = null
   }
+  return (
+    <>
+      {panel}
+      <CloseConfirmDialog />
+    </>
+  )
 }

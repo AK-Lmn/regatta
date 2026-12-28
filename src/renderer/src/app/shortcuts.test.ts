@@ -63,3 +63,15 @@ it('leaves Cmd+Enter to video notes and cannot close or switch a hidden terminal
     useUi.getState().setMode('code')
   }
 })
+
+it('leaves every pane alone while a pane asks before it closes', () => {
+  useUi.setState({ closeConfirm: { sessionId: 'a', message: '', confirmLabel: '', resolve: () => undefined } })
+  try {
+    for (const key of ['w', 't', ']', 'k', 'Enter', '3']) press(key, { metaKey: true })
+    expect(removeSession).not.toHaveBeenCalled()
+    expect(useSessions.getState().focusedId).toBe('a')
+    expect(useUi.getState()).toMatchObject({ mode: 'code', overlay: null, maximizedId: null })
+  } finally {
+    useUi.setState({ closeConfirm: null })
+  }
+})
