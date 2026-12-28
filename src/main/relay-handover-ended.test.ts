@@ -1,0 +1,111 @@
+// The handover note when the new agent ends mid-handover: the pane says what happened, the brief stays
+// copyable, and nothing is sent twice. Drives the real SessionManager and RelayService against
+// scripts/fake-agent.mjs in a real terminal, so the process exit is real too.
+
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, describe, expect, it, vi } from 'vitest'
+import type { AgentKind, DetectedAgent } from '../shared/types'
+import { RelayService } from './relay-service'
+import { SessionManager } from './sessions'
+
+vi.setConfig({ testTimeout: 60_000 })
+
+/** The pretend agent of scripts/, run with node like every other agent CLI in the tests. */
+const FAKE_AGENT = fileURLToPath(new URL('../../scripts/fake-agent.mjs', import.meta.url))
+
+const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+const made: string[] = []
+const open: (() => Promise<void>)[] = []
+
+function temp(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'regatta-handover-ended-'))
+  made.push(dir)
+  return dir
+}
+
+afterAll(async () => {
+  await Promise.all(open.map((close) => close()))
+  for (const dir of made) rmSync(dir, { recursive: true, force: true })
+})
+
+/** A pane at its limit (aider) and a relay ready to hand over to a new pane that runs scripts/fake-agent.mjs. */
+async function setup() {
+  const base = temp()
+  const agent = (kind: AgentKind): DetectedAgent =>
+    ({ kind, name: kind, short: kind, command: kind, args: [FAKE_AGENT], monogram: 'T', color: '#000000', signals: 'output', installed: true, path: process.execPath, version: null }) as DetectedAgent
+  const manager = new SessionManager({
+    env: () => ({ ...(process.env as Record<string, string>) }),
+    agents: () => (['aider', 'grok', 'fake'] as AgentKind[]).map(agent),
+    hooks: {} as never,
+    workspaceRoot: () => base,
+    emit: () => undefined,
+    quietAfterSec: () => 1,
+    createWorktree: () => Promise.reject(new Error('not used'))
+  })
+  open.push(() => {
+    manager.disposeAll()
+    return Promise.resolve()
+  })
+  const cwd = temp()
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd })
+  writeFileSync(join(cwd, 'note.txt'), 'one\n')
+  execFileSync('git', ['add', 'note.txt'], { cwd })
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd })
+  const old = await manager.create({ agent: 'aider', cols: 80, rows: 40, cwd })
+  manager.write(old.id, 'limit\r')
+  await vi.waitUntil(() => manager.get(old.id)?.limit, { timeout: 15_000, interval: 50 })
+  const relay = new RelayService({ sessions: manager, emitLimit: () => undefined })
+  return { manager, relay, oldId: old.id }
+}
+
+type Setup = Awaited<ReturnType<typeof setup>>
+
+/** The brief without its blanks: a terminal row can end inside a word. */
+const flat = (text: string): string => text.replace(/\s+/g, '')
+
+describe.concurrent('a handover whose new agent ends', () => {
+  it('shows on the ended pane what happened when the agent quits while the brief is offered', async () => {
+    const h = await setup()
+    // Grok's input box is not known, so the brief is offered with a button and nothing is typed.
+    const { id } = await h.relay.continueIn(h.oldId, 'grok')
+    await vi.waitUntil(() => h.manager.get(id)?.notice?.send === true, { timeout: 15_000, interval: 50 })
+    expect(flat(h.manager.screenText(id))).not.toContain('Continuingwork')
+    // The person types quit in the new pane; the agent exits on its own.
+    h.manager.write(id, 'quit\r')
+    await vi.waitUntil(() => h.manager.get(id)?.status.state === 'done', { timeout: 15_000, interval: 50 })
+    await vi.waitUntil(() => h.manager.get(id)?.notice?.text.includes('ended before it got the handover brief'), { timeout: 15_000, interval: 50 })
+    const notice = h.manager.get(id)?.notice
+    expect(notice?.brief).toContain('Carry on from here.')
+    // A dead pane takes no input, so the note offers no button that could send the brief twice.
+    expect(notice?.send).toBeUndefined()
+    // The old pane keeps its card, so the handover can be started again from there.
+    expect(h.manager.get(h.oldId)?.limit).not.toBeNull()
+    // Nothing reached the dead pane, also not through a late click.
+    h.relay.sendBrief(id)
+    await wait(500)
+    expect(flat(h.manager.screenText(id))).not.toContain('Continuingwork')
+    expect(h.manager.get(h.oldId)?.limit).not.toBeNull()
+  })
+
+  it('says the brief was not sent when the agent dies after the paste but before Enter', async () => {
+    const h = await setup()
+    // The Test Agent's box is known, so the brief goes out by itself once the box has settled.
+    const { id } = await h.relay.continueIn(h.oldId, 'fake')
+    // The paste echoes into the input; Enter follows 200 ms after it. Kill the process in between.
+    await vi.waitUntil(() => flat(h.manager.screenText(id)).includes('Carryonfromhere.'), { timeout: 25_000, interval: 10 })
+    h.manager.kill(id)
+    await vi.waitUntil(() => h.manager.get(id)?.notice?.text.includes('before Enter was pressed'), { timeout: 15_000, interval: 50 })
+    const notice = h.manager.get(id)?.notice
+    expect(notice?.text).toContain('so it was not sent')
+    expect(notice?.brief).toContain('Carry on from here.')
+    expect(notice?.send).toBeUndefined()
+    // Enter never went out, so the old pane keeps its card.
+    await wait(500)
+    expect(h.manager.get(h.oldId)?.limit).not.toBeNull()
+    expect(h.manager.get(id)?.status.state).toBe('failed')
+  })
+})
