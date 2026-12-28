@@ -92,19 +92,15 @@ const GEMINI_SHELL = `Allow execution of [Shell]?
   2. Allow for this session
   3. No, suggest changes (esc)`
 
-// ToolConfirmationQueue.tsx draws its frame around the same rows.
-const GEMINI_FRAMED = `╭──────────────────────────────────────────────╮
-│ ? Edit  src/a.ts                             │
-│                                              │
-│ Apply this change?                           │
-│                                              │
-│   1. Allow once                              │
-│ ● 2. Allow for this session                  │
-│   3. Allow for this file in all future       │
-│      sessions                                │
-│   4. Modify with external editor             │
-│   5. No, suggest changes (esc)               │
-╰──────────────────────────────────────────────╯`
+// ToolConfirmationQueue.tsx draws its frame around the same rows, with a scroll bar beside it when the edit is long.
+const GEMINI_FRAMED = `│ Apply this change?                                                │█
+│                                                                   │█
+│   1. Allow once                                                   │█
+│ ● 2. Allow for this session                                       │█
+│   3. Allow for this file in all future sessions ~/.gemini/polici… │█
+│   4. Modify with external editor                                  │█
+│   5. No, suggest changes (esc)                                    │█
+╰───────────────────────────────────────────────────────────────────╯█`
 
 const GEMINI_MCP = `Allow execution of MCP tool "grep" from server "docs"?
 
@@ -140,6 +136,11 @@ const OPENCODE_NARROW = `△ Permission required
 const OPENCODE_ALWAYS = `△ Always allow
 
    Confirm   Cancel        ⇆ select  enter confirm`
+
+const OPENCODE_REASON = `△ Reject permission
+  Tell OpenCode what to do differently
+
+  enter confirm  esc cancel`
 
 const OPENCODE_FORM = `  Format the output
   Field 1 of 2 · 0/2 completed
@@ -181,7 +182,7 @@ describe('open dialogs', () => {
     ['codex', 'the question about open questions', CODEX_FORM_UNANSWERED],
     ['gemini', 'an edit', GEMINI_EDIT],
     ['gemini', 'a command', GEMINI_SHELL],
-    ['gemini', 'an edit in a frame, with a choice on two rows', GEMINI_FRAMED],
+    ['gemini', 'a long edit in a frame with a scroll bar', GEMINI_FRAMED],
     ['gemini', 'an MCP tool', GEMINI_MCP],
     ['qwen', 'an edit', QWEN_EDIT],
     ['qwen', 'the waiting line', QWEN_LINE],
@@ -189,6 +190,7 @@ describe('open dialogs', () => {
     ['opencode', 'a permission', OPENCODE_WIDE],
     ['opencode', 'a permission in a narrow pane', OPENCODE_NARROW],
     ['opencode', 'the second question of always allow', OPENCODE_ALWAYS],
+    ['opencode', 'the reason for a rejection', OPENCODE_REASON],
     ['opencode', 'a form', OPENCODE_FORM],
     ['opencode', 'a form with one field', OPENCODE_FORM_SINGLE],
     ['aider', 'a new file', AIDER_CREATE],
@@ -217,6 +219,7 @@ describe('answers about dialogs', () => {
     ['gemini', 'The steps:\n1. Allow once\n2. No, suggest changes (esc)'],
     ['gemini', '● 1. Allow once\n  2. Then run the tests\n  3. No changes are needed'],
     ['gemini', '● 1. Allow once\n  3. No, suggest changes (esc)'],
+    ['gemini', '● 1. Allow once\n  2. No, suggest changes (esc)\n     That was the last choice.'],
     ['qwen', 'It says ⠏ Waiting for user confirmation... while it waits.'],
     ['qwen', '  ⠏ Waiting for user comments'],
     ['opencode', 'Allow once  Always allow  Reject are the three actions.'],
@@ -276,17 +279,6 @@ describe('one dialog after another', () => {
     s.onInput('\r')
     s.onScreen(GEMINI_SHELL.replace('● 1', '  1').replace('  3', '● 3'))
     expect(s.get().state).toBe('working')
-  })
-
-  it('the same words in a plain question wait again too', () => {
-    const s = tracker('amp')
-    s.onScreen('Do you want to proceed?')
-    s.onInput('\r')
-    s.onScreen('Do you want to proceed?')
-    expect(s.get().state).toBe('working')
-    s.onScreen('Reading a file')
-    s.onScreen('Do you want to proceed?')
-    expect(s.get().state).toBe('waiting')
   })
 })
 

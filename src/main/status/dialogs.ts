@@ -24,15 +24,15 @@ export interface Dialog {
 const PERMISSION = 'asked for permission'
 const QUESTION = 'asked a question'
 
-/** A row that only draws the frame around a dialog. */
-const FRAME = /^[\s\u2500-\u257f]*$/u
+/** A row that only draws the frame around a dialog, or the scroll bar beside it. */
+const FRAME = /^[\s\u2500-\u257f█]*$/u
 /** One choice of a numbered list, with the pointer in front of the chosen one. */
 const CHOICE = /^\s*([●›❯]?)\s*(\d+)\. (\S.*)$/u
 /** How the choices of a Gemini or Qwen confirmation begin. The last one always says no. */
 const CONFIRMATION = /^(?:yes|no|allow|always allow|modify with|switch to)\b/i
 
-/** Without the left and right line of a frame, keeping how far the text stands in. */
-const unframed = (row: string): string => row.replace(/^\s*[│┃]/u, '').replace(/[│┃]?\s*$/u, '').trimEnd()
+/** Without the left and right line of a frame. */
+const unframed = (row: string): string => row.replace(/^\s*[│┃]/u, '').replace(/[│┃]?█?\s*$/u, '').trimEnd()
 
 /** Gemini and Qwen: "● 1. Allow once" down to "3. No, suggest changes (esc)", at the very end. */
 function confirmation(rows: string[]): boolean {
@@ -42,13 +42,8 @@ function confirmation(rows: string[]): boolean {
   let count = 0
   let pointers = 0
   for (; i >= 0; i--) {
-    const row = unframed(rows[i]!)
-    const choice = CHOICE.exec(row)
-    if (!choice) {
-      // The rest of a choice that is too long for a narrow pane stands under its words.
-      if (/^\s{5,}\S/.test(row)) continue
-      return false
-    }
+    const choice = CHOICE.exec(unframed(rows[i]!))
+    if (!choice) return false
     const n = Number(choice[2])
     const words = choice[3]!
     if (count === 0 ? !/^no\b/i.test(words) : n !== next || !CONFIRMATION.test(words)) return false
@@ -81,6 +76,8 @@ function codexForm(rows: string[]): boolean {
 /** The choices of an OpenCode permission and its key hints, on one row or, in a narrow pane, on two. */
 const OPENCODE_PERMISSION =
   /^[\s\u2500-\u257f]*(?:(?:Allow once|Always allow|Reject|Confirm|Cancel)\s{2,})*(?:\S+ (?:fullscreen|minimize)\s+)?⇆ select\s+enter confirm\s*$/u
+/** The key hints where OpenCode asks why a permission was rejected. */
+const OPENCODE_REASON = /^[\s\u2500-\u257f]*enter confirm\s+esc cancel\s*$/u
 /** The key hints under the forms of OpenCode. An error may stand behind them. */
 const OPENCODE_FORM =
   /^[\s\u2500-\u257f]*(?:⇆ tab\s+)?(?:↑↓ (?:select|scroll)\s+)?enter (?:submit|confirm|toggle|done|edit|continue|open link|I finished)\s+(?:c copy\s+)?esc (?:dismiss|close)(?:\s{3,}\S.*)?\s*$/u
@@ -109,7 +106,7 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
       if (qwenWaits(last) || confirmation(rows)) label = PERMISSION
       break
     case 'opencode':
-      if (OPENCODE_PERMISSION.test(last)) label = PERMISSION
+      if (OPENCODE_PERMISSION.test(last) || OPENCODE_REASON.test(last)) label = PERMISSION
       else if (OPENCODE_FORM.test(last)) label = QUESTION
       break
     case 'aider': {

@@ -134,8 +134,6 @@ export class StatusTracker {
     this.liveDialog = dialog?.text ?? null
     if (!dialog) this.answeredDialog = null
     else if (dialog.text !== this.answeredDialog) return this.set('waiting', dialog.label, 'output')
-    const old = this.answeredQuestion
-    if (old !== null && !filled.some((r) => r.text.trim().startsWith(old))) this.answeredQuestion = null
 
     // The lowest question on screen is live if the cursor sits on it, or if nobody answered it
     // and the agent has not started working again below it.
