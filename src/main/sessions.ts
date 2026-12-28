@@ -7,6 +7,7 @@ import type { EventChannels } from '../shared/ipc'
 import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, LimitInfo, SessionInfo, SessionState, SessionStatus, WorktreeInfo } from '../shared/types'
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
+import { readRows } from './status/rows'
 import { StatusTracker } from './status/tracker'
 import { enterDelay, isTerminalReport, typedText, type HeldKey } from './typed-text'
 
@@ -153,14 +154,10 @@ export interface SessionDeps {
   }
 }
 
-/** The visible rows of a session's hidden screen, joined into one string. */
-function readScreen(session: Session): string {
-  const buf = session.screen.buffer.active
-  const lines: string[] = []
-  for (let y = buf.viewportY; y < buf.viewportY + session.screen.rows; y++) {
-    lines.push(buf.getLine(y)?.translateToString(true) ?? '')
-  }
-  return lines.join('\n')
+/** The visible rows of a session's hidden screen, joined into one string, and the row the cursor is on. */
+function readScreen(session: Session): { screen: string; cursorRow: number } {
+  const { rows, cursorRow } = readRows(session.screen.buffer.active, session.screen.rows, session.info.agent === 'aider')
+  return { screen: rows.join('\n'), cursorRow }
 }
 
 export class SessionManager {
@@ -317,9 +314,7 @@ export class SessionManager {
   }
 
   private analyzeScreen(session: Session): void {
-    const screen = readScreen(session)
-    const buf = session.screen.buffer.active
-    const cursorRow = buf.baseY + buf.cursorY - buf.viewportY
+    const { screen, cursorRow } = readScreen(session)
     this.applyStatus(session, session.tracker.onScreen(screen, cursorRow))
     // Whatever was typed is gone, for example a key that ended a program.
     this.noteDraft(session, session.tracker.atBarePrompt())
@@ -360,7 +355,7 @@ export class SessionManager {
   dismissLimit(id: string): void {
     const s = this.sessions.get(id)
     if (!s) return
-    const handled = s.info.limit ?? detectLimit(readScreen(s), Date.now())
+    const handled = s.info.limit ?? detectLimit(readScreen(s).screen, Date.now())
     s.limitHandled = handled ? { ...handled } : null
     if (s.info.limit) {
       s.info.limit = null
@@ -376,7 +371,7 @@ export class SessionManager {
   /** The text now visible on this session's screen, one entry per row. */
   screenText(id: string): string {
     const s = this.sessions.get(id)
-    return s ? readScreen(s) : ''
+    return s ? readScreen(s).screen : ''
   }
 
   /** The terminal size of this session, so a new pane can start the same shape. */
