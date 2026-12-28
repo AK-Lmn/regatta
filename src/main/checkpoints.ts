@@ -1319,6 +1319,11 @@ export class Checkpoints {
     mkdirSync(join(ctx.shadowDir, 'nohooks'), { recursive: true })
     writeShared(join(ctx.shadowDir, 'empty-attributes'), '')
     if (!existsSync(join(ctx.gitDir, 'HEAD'))) {
+      // Only the creator of an empty store seeds its config. Init keeps these settings, saving two
+      // git processes and two more config.lock writes in the first snapshot. Older stores use the check below.
+      if (mkdirSync(ctx.gitDir, { recursive: true })) {
+        writeShared(join(ctx.gitDir, 'config'), `[core]\n\tfsync = ${FSYNC}\n\tfsyncMethod = fsync\n`)
+      }
       await this.git(ctx, ['init', '-q', '--template='])
     }
     mkdirSync(join(ctx.gitDir, 'info'), { recursive: true })
