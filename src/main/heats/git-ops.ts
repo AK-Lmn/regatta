@@ -12,6 +12,12 @@ import { withoutRepoRouting } from '../env'
 
 /** Git commands here are small local ones; a minute is a hang, not a slow disk. */
 export const GIT_TIMEOUT_MS = 60_000
+
+/** Removes Git's record newline without trimming whitespace that belongs to a path. */
+export function stripGitNewline(text: string): string {
+  return text.replace(/\r?\n$/, '')
+}
+
 const MAX_BUFFER = 8 * 1024 * 1024
 /** How many processes copy or check out files side by side: half the cores, so the computer stays usable, but 2 to 4. */
 const JOBS = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)))
@@ -347,7 +353,7 @@ export async function isAncestor(cwd: string, commit: string, ref: string): Prom
 
 /** The folder with git's own files for `cwd` (for a linked worktree, its private folder). */
 async function gitDirOf(cwd: string): Promise<string> {
-  const out = (await git(['rev-parse', '--git-dir'], cwd)).trim()
+  const out = stripGitNewline(await git(['rev-parse', '--git-dir'], cwd))
   return isAbsolute(out) ? out : resolve(cwd, out)
 }
 
@@ -394,7 +400,7 @@ export async function abortMerge(cwd: string): Promise<boolean> {
 
 /** The git folder that every worktree of this repository shares, as an absolute path. */
 export async function gitCommonDir(cwd: string): Promise<string> {
-  const out = (await git(['rev-parse', '--git-common-dir'], cwd)).trim()
+  const out = stripGitNewline(await git(['rev-parse', '--git-common-dir'], cwd))
   return isAbsolute(out) ? out : resolve(cwd, out)
 }
 
@@ -428,7 +434,7 @@ export function worktreeProjectFolder(worktree: string, prefix: string): string 
 
 /** The top folder of the working tree that `cwd` is in. */
 export async function repoTop(cwd: string): Promise<string> {
-  return (await git(['rev-parse', '--show-toplevel'], cwd)).trim()
+  return stripGitNewline(await git(['rev-parse', '--show-toplevel'], cwd))
 }
 
 /** True when the volume `dir` is on treats names that differ only in case as the same file. */
@@ -1220,7 +1226,7 @@ export async function commitCount(cwd: string, from: string, to: string): Promis
  * in it, so that deleting it still shows.
  */
 export async function countTestsAt(cwd: string, rev: string): Promise<TestCounts> {
-  const top = (await git(['rev-parse', '--show-toplevel'], cwd)).trim()
+  const top = await repoTop(cwd)
   const listed = await git(['ls-tree', '--full-tree', '-r', '-l', '-z', rev], top)
   const counts: TestCounts = {}
   const paths: string[] = []
@@ -1773,7 +1779,7 @@ export async function keepWorktreeHistory(
 ): Promise<string> {
   const target = resolve(worktreePath)
   const resolvedFromDotGit = worktreeGitDir ? resolve(worktreeGitDir) : readDotGitTarget(target)
-  const gitDir = resolvedFromDotGit ?? (await git(['rev-parse', '--absolute-git-dir'], target)).trim()
+  const gitDir = resolvedFromDotGit ?? stripGitNewline(await git(['rev-parse', '--absolute-git-dir'], target))
   await requireFileReflogs(gitDir)
   const ids: string[] = []
   const head = (await tryGit(['rev-parse', '--verify', '-q', 'HEAD'], gitDir))?.trim()

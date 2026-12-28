@@ -167,7 +167,7 @@ interface FrontMatter {
 function readSkillFile(file: string): FrontMatter | null {
   try {
     const lines = readFileSync(file, 'utf8').replace(/\r\n/g, '\n').split('\n')
-    const second = lines[0]?.trim() === '---' ? lines.findIndex((line, i) => i > 0 && line.trim() === '---') : -1
+    const second = lines[0]?.trim() === '---' ? lines.findIndex((line, i) => i > 0 && /^---[ \t]*$/.test(line)) : -1
     const meta: Record<string, string> = {}
     if (second !== -1) {
       const frontLines = lines.slice(1, second)
@@ -196,7 +196,16 @@ function readSkillFile(file: string): FrontMatter | null {
           value.length >= 2 &&
           ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
         ) {
-          value = value.slice(1, -1)
+          if (value.startsWith("'")) {
+            value = value.slice(1, -1).replace(/''/g, "'")
+          } else {
+            try {
+              value = JSON.parse(value) as string
+            } catch {
+              // YAML has escapes JSON does not; keep the old import behavior for those.
+              value = value.slice(1, -1)
+            }
+          }
         }
         if (key === 'name' || key === 'description') meta[key] = value
       }
