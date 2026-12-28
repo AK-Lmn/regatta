@@ -246,7 +246,7 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
       name: 'bash',
       extension: '.sh',
       command: '/bin/bash',
-      args: (script: string) => ['-c', 'source "$1"; sleep 30', 'bash', script],
+      args: (script: string) => ['-c', 'source "$1"; sleep 30; :', 'bash', script],
       source: ': > "$READY_FILE"\n'
     }
   ]
