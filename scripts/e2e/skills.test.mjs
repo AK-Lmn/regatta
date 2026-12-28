@@ -58,6 +58,27 @@ export default async function skills() {
     await t.shot('03-used-by')
   })
 
+  await t.step('a description in paragraphs keeps them after an edit', async () => {
+    const box = win.locator('[data-testid=skills-description]')
+    const open = async () => {
+      await win.locator('[data-testid^=skills-row-]').first().click()
+      await box.waitFor({ timeout: 5000 })
+    }
+    await open()
+    await box.fill('Steps before a release.\n\nNot for a hotfix.')
+    await win.click('[data-testid=skills-save]')
+    await box.waitFor({ state: 'detached', timeout: 5000 })
+    await open()
+    await box.press('End')
+    await box.pressSequentially('!')
+    await win.click('[data-testid=skills-save]')
+    await box.waitFor({ state: 'detached', timeout: 5000 })
+    await open()
+    const text = await box.inputValue()
+    t.check('the empty line between the paragraphs is still there', text.split('\n').length === 3 && text.includes('!'), JSON.stringify(text))
+    await win.click('[data-testid=skills-cancel]')
+  })
+
   await win.keyboard.press('Escape')
   await win.waitForTimeout(300)
 
