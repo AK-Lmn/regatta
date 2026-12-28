@@ -32,9 +32,14 @@ afterAll(async () => {
   for (const dir of made) rmSync(dir, { recursive: true, force: true })
 })
 
-/** A pane at its limit (aider) and a relay ready to hand over to a new pane that runs scripts/fake-agent.mjs. */
-async function setup() {
+/**
+ * A pane at its limit (aider) and a relay ready to hand over to a new pane that runs scripts/fake-agent.mjs.
+ * With `holdEnterOf`, the opening checkpoint of that agent's pane never finishes until `releaseStart` is
+ * called, so its Enter waits in the input queue instead of racing a timer.
+ */
+async function setup(opts: { holdEnterOf?: AgentKind } = {}) {
   const base = temp()
+  let releaseStart: (() => void) | null = null
   const agent = (kind: AgentKind): DetectedAgent =>
     ({ kind, name: kind, short: kind, command: kind, args: [FAKE_AGENT], monogram: 'T', color: '#000000', signals: 'output', installed: true, path: process.execPath, version: null }) as DetectedAgent
   const manager = new SessionManager({
@@ -44,9 +49,17 @@ async function setup() {
     workspaceRoot: () => base,
     emit: () => undefined,
     quietAfterSec: () => 1,
-    createWorktree: () => Promise.reject(new Error('not used'))
+    createWorktree: () => Promise.reject(new Error('not used')),
+    stepCeilingMs: 60_000,
+    steps: opts.holdEnterOf
+      ? {
+          start: (_id, of) => (of === opts.holdEnterOf ? new Promise<void>((done) => { releaseStart = done }) : Promise.resolve()),
+          end: () => Promise.resolve()
+        }
+      : undefined
   })
   open.push(() => {
+    releaseStart?.()
     manager.disposeAll()
     return Promise.resolve()
   })
@@ -59,10 +72,8 @@ async function setup() {
   manager.write(old.id, 'limit\r')
   await vi.waitUntil(() => manager.get(old.id)?.limit, { timeout: 15_000, interval: 50 })
   const relay = new RelayService({ sessions: manager, emitLimit: () => undefined })
-  return { manager, relay, oldId: old.id }
+  return { manager, relay, oldId: old.id, releaseStart: () => releaseStart?.() }
 }
-
-type Setup = Awaited<ReturnType<typeof setup>>
 
 /** The brief without its blanks: a terminal row can end inside a word. */
 const flat = (text: string): string => text.replace(/\s+/g, '')
@@ -92,20 +103,24 @@ describe.concurrent('a handover whose new agent ends', () => {
   })
 
   it('says the brief was not sent when the agent dies after the paste but before Enter', async () => {
-    const h = await setup()
-    // The Test Agent's box is known, so the brief goes out by itself once the box has settled.
+    // The Test Agent's box is known, so the brief goes out by itself once the box has settled. Its Enter
+    // waits in the input queue behind the opening checkpoint, which this test never finishes.
+    const h = await setup({ holdEnterOf: 'fake' })
     const { id } = await h.relay.continueIn(h.oldId, 'fake')
-    // The paste echoes into the input; Enter follows 200 ms after it. Kill the process in between.
-    await vi.waitUntil(() => flat(h.manager.screenText(id)).includes('Carryonfromhere.'), { timeout: 25_000, interval: 10 })
+    // The paste echoes into the input: it was delivered, and Enter is still on its way.
+    await vi.waitUntil(() => flat(h.manager.screenText(id)).includes('Carryonfromhere.'), { timeout: 25_000, interval: 50 })
+    await wait(400)
     h.manager.kill(id)
     await vi.waitUntil(() => h.manager.get(id)?.notice?.text.includes('before Enter was pressed'), { timeout: 15_000, interval: 50 })
     const notice = h.manager.get(id)?.notice
     expect(notice?.text).toContain('so it was not sent')
     expect(notice?.brief).toContain('Carry on from here.')
     expect(notice?.send).toBeUndefined()
-    // Enter never went out, so the old pane keeps its card.
+    // Enter never reached the agent: it never started work, and the old pane keeps its card.
     await wait(500)
+    expect(flat(h.manager.screenText(id))).not.toContain('Readingtheproject')
     expect(h.manager.get(h.oldId)?.limit).not.toBeNull()
     expect(h.manager.get(id)?.status.state).toBe('failed')
+    h.releaseStart()
   })
 })
