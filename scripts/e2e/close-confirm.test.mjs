@@ -4,7 +4,7 @@
 import { launch } from './lib.mjs'
 
 export default async function closeConfirm() {
-  const t = await launch('close-confirm')
+  const t = await launch('close-confirm', { visible: true })
   const { win } = t
 
   // --- Point 1: a silent command in a Terminal is asked about ---
