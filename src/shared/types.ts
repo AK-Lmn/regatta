@@ -81,6 +81,8 @@ export interface SessionInfo {
   limit: LimitInfo | null
   /** The user has written something here that the agent did not get yet, so the pane is not idle for them. */
   draft?: boolean
+  /** A prompt has waited a moment by now, because the undo point of its step is still being made. */
+  saving?: boolean
   /** Claude Code's transcript file for this session, from its hook payloads. */
   transcriptPath: string | null
   /** The sign-in this pane runs with (an AccountInfo id); null for agents without accounts. */
