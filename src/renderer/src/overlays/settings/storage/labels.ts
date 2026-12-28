@@ -1,5 +1,6 @@
 // Small formatters for the Storage section.
 
+import type { StorageReport } from '@shared/types'
 import { formatBytes } from '../../../lib/bytes'
 
 /** "1.2 GB", "84 MB", or "not measured" when a folder could not be read. */
@@ -17,12 +18,6 @@ export function storageBytesLabel(bytes: number | null): string {
   return formatBytes(bytes)
 }
 
-/** "18:40" in local time. */
-export function clock(ms: number): string {
-  const d = new Date(ms)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-}
-
 /** "changed 3 days ago", "changed today", "changed just now", or "no change recorded". */
 export function changedLabel(at: number | null, now: number): string {
   if (at === null) return 'no change recorded'
@@ -37,12 +32,6 @@ export function changedLabel(at: number | null, now: number): string {
   if (days < 30) return `changed ${days} days ago`
   const months = Math.floor(days / 30)
   return `changed ${months} month${months === 1 ? '' : 's'} ago`
-}
-
-/** Strips the Electron IPC wrapper off a thrown error, leaving the message the user should read. */
-export function cleanError(err: unknown): string {
-  const message = err instanceof Error ? err.message : String(err)
-  return message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 }
 
 /**
@@ -74,4 +63,14 @@ export function removalResult(moved: number, kept: number): string {
   if (kept === 0) return head
   const tail = kept === 1 ? '1 was kept, its reason is shown above.' : `${kept} were kept, their reasons are shown above.`
   return `${head} ${tail}`
+}
+
+// A pane can claim a worktree mid-removal, taking it off the leftovers list without moving it.
+export function removalSummary(paths: string[], next: StorageReport & { moved: string[] }): string {
+  const moved = new Set(next.moved)
+  const listed = new Set(next.leftovers.filter((l) => l.reason).map((l) => l.path))
+  const kept = paths.filter((p) => !moved.has(p) && listed.has(p)).length
+  const skipped = paths.length - moved.size - kept
+  const result = removalResult(moved.size, kept)
+  return skipped ? `${result} ${skipped} ${skipped === 1 ? 'was' : 'were'} skipped.` : result
 }

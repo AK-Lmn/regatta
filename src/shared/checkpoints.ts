@@ -12,6 +12,16 @@ export interface StepFile {
 export interface SkippedItem {
   path: string
   reason: string
+  kind?: 'size' | 'unreadable' | 'repository' | 'folder'
+  /** It was made, changed or removed during the step. Never set for a dependency or build folder: Regatta does not look inside. */
+  changed?: boolean
+}
+
+export interface HeldFiles {
+  files: number
+  /** The prompt of the step that holds them, the newest one if there are several. */
+  label?: string
+  several?: boolean
 }
 
 export interface CheckpointStep {
@@ -40,8 +50,40 @@ export interface CheckpointStep {
   partial?: boolean
   /** Which operation a partial step was left in the middle of: Retry continues this one. */
   partialDirection?: 'rollback' | 'redo'
+  /** Rolled back except for this many files, which later steps had changed too. They can follow once those are rolled back. */
+  waiting?: number
+  /** Those of them that later steps still hold. Not set when none does any more. */
+  waitsFor?: HeldFiles
+  /** Files that stay for good: because of later steps that cannot be rolled back or, without a label, are not kept any more. */
+  staying?: HeldFiles[]
+  /** In the list of a project: where the step worked, when that is a folder inside or around it. */
+  folder?: string
   /** Files and folders left out of the snapshots on purpose (too big, or a build folder). */
   skipped?: SkippedItem[]
+  /** How many left out files changed during the step. `skipped` names only the first hundred. */
+  skippedChanged?: number
+  /** It could not be saved, for example on a full disk, so it is gone when Regatta closes. */
+  unsaved?: boolean
+}
+
+/** The files a step changed without recording them: the first three with the reason, then how many more. */
+export interface LeftOutFiles {
+  text: string
+  count: number
+}
+
+export function leftOutFiles(step: Pick<CheckpointStep, 'skipped' | 'skippedChanged'>): LeftOutFiles | null {
+  const changed = (step.skipped ?? []).filter((s) => s.changed)
+  if (changed.length === 0) return null
+  const count = Math.max(step.skippedChanged ?? 0, changed.length)
+  const shown = changed.slice(0, 3)
+  const names = shown.map((s, i) => (shown[i + 1]?.reason === s.reason ? s.path : `${s.path} (${s.reason})`))
+  const last = count > shown.length ? `${count - shown.length} more` : names.length > 1 ? names.pop()! : null
+  return { text: last === null ? names[0]! : `${names.join(', ')} and ${last}`, count }
+}
+
+export function leftOutSentence(files: LeftOutFiles, undo: 'A roll back' | 'Undo'): string {
+  return `Not recorded: ${files.text}. ${undo} leaves ${files.count === 1 ? 'it as it is' : 'them as they are'}.`
 }
 
 export interface RollbackFile extends StepFile {
@@ -50,6 +92,13 @@ export interface RollbackFile extends StepFile {
   note: string
   /** The file could not be written (a disk or git failure), as opposed to being kept because the user edited it. */
   error?: boolean
+  /** Kept because it is as this later step left it. */
+  /** `folder`: where it worked, when that is a folder inside or around this one. */
+  later?: { label: string; endedAt: number; folder?: string }
+  /** Kept because it changed after its part was rolled back. Nothing waits for it. */
+  since?: boolean
+  /** What was on disk when Spot fix Undo first kept it, to see at a later try whether the user did something about it. */
+  state?: string
 }
 
 export interface RollbackResult {
@@ -61,6 +110,12 @@ export interface RollbackResult {
   summary: string
   /** Set when nothing was changed because the request was refused; the text is the reason. */
   refused?: string
+  /** Everything else is done and matched. The text names the folders that stay because of something the user changed, and what to do. */
+  heldBack?: string
+  /** Refused only until the user agrees: the roll back would delete this many files, nearly all there are in the folder. */
+  deletes?: number
+  /** Later turns ran here whose changes were not recorded, so no file can be kept for them. One sentence that names them. */
+  unrecorded?: string
   /** Which operation this result belongs to; Retry continues the same direction. */
   direction?: 'rollback' | 'redo'
 }

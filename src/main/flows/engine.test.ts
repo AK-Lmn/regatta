@@ -1,13 +1,14 @@
 // The flow engine against a real git repository, with a fake agent that writes files.
 
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { AGENTS } from '../../shared/agents'
 import type { Flow, FlowRun, FlowStep } from '../../shared/flows'
 import type { AgentKind, DetectedAgent } from '../../shared/types'
+import * as checks from '../heats/checks'
 import { FlowEngine } from './engine'
 import type { RunHandle, RunOptions, RunResult } from '../heats/runner'
 
@@ -29,6 +30,8 @@ function temp(prefix: string): string {
 interface Scenario {
   delayMs: number
   exitCode?: number
+  /** A guard stopped the run: why. */
+  refused?: string
   write?: (cwd: string) => void
 }
 
@@ -56,14 +59,13 @@ interface Harness {
   emitted: FlowRun[]
 }
 
-function makeHarness(kinds: AgentKind[], plan: Partial<Record<AgentKind, Scenario>>): Harness {
+function makeHarness(kinds: AgentKind[], plan: Partial<Record<AgentKind, Scenario>>, dataDir = temp('regatta-flow-data-')): Harness {
   const repo = temp('regatta-flow-run-')
   sh(['init', '-b', 'main'], repo)
   mkdirSync(join(repo, 'src'), { recursive: true })
   writeFileSync(join(repo, 'src', 'app.js'), 'export const app = 1\n')
   sh(['add', '.'], repo)
   sh([...IDENTITY, 'commit', '-m', 'first commit'], repo)
-  const dataDir = temp('regatta-flow-data-')
   const worktrees = temp('regatta-flow-wt-')
 
   const seen: Omit<Harness, 'engine'> = { repo, dataDir, worktrees, stopped: [], runs: [], emitted: [] }
@@ -82,10 +84,12 @@ function makeHarness(kinds: AgentKind[], plan: Partial<Record<AgentKind, Scenari
       settle(result)
     }
     opts.onActivity(`${opts.agent} is working`)
+    // The guard says why on the activity line, and again in the result.
+    if (scenario.refused) opts.onActivity(scenario.refused)
     appendFileSync(join(opts.cwd, 'PROMPT.txt'), `=== ${opts.agent} ===\n${opts.prompt}\n`)
     const clock = setTimeout(() => {
       scenario.write?.(opts.cwd)
-      finish({ exitCode: scenario.exitCode ?? 0, durationMs: Date.now() - started, tokens: null, stopped: false })
+      finish({ exitCode: scenario.exitCode ?? 0, durationMs: Date.now() - started, tokens: null, stopped: false, ...(scenario.refused ? { stopped: true, refused: scenario.refused } : {}) })
     }, scenario.delayMs)
     clock.unref()
     return {
@@ -171,7 +175,103 @@ afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 })
 
+describe('saved flows', () => {
+  it('reads repaired flows on retry before allowing another save', () => {
+    const dataDir = temp('regatta-flow-data-')
+    const file = join(dataDir, 'flows.json')
+    writeFileSync(file, '[')
+    const { engine } = makeHarness([], {}, dataDir)
+    expect(() => engine.list()).toThrow(/flows.json/)
+    const original = makeFlow({ id: 'original' })
+    writeFileSync(file, JSON.stringify([original]))
+    expect(engine.list()).toEqual([original])
+    engine.save(makeFlow({ name: 'Another' }))
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toContainEqual(original)
+  })
+
+  it('starts again from nothing when the unreadable flows.json was removed', () => {
+    const dataDir = temp('regatta-flow-data-')
+    const file = join(dataDir, 'flows.json')
+    writeFileSync(file, '[')
+    const { engine } = makeHarness([], {}, dataDir)
+    expect(() => engine.list()).toThrow(/flows.json/)
+    rmSync(file)
+    expect(engine.list()).toEqual([])
+    engine.save(makeFlow({ name: 'First' }))
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toHaveLength(1)
+  })
+
+  it.each(['[{"name":"My work"}', '{"name":"My work"}'])('preserves an unreadable flows.json on save (%s)', (body) => {
+    const dataDir = temp('regatta-flow-data-')
+    const file = join(dataDir, 'flows.json')
+    writeFileSync(file, body)
+    const { engine } = makeHarness([], {}, dataDir)
+    expect(() => engine.list()).toThrow(/flows.json/)
+    expect(() => engine.save(makeFlow())).toThrow(/flows.json/)
+    expect(readFileSync(file, 'utf8')).toBe(body)
+    expect(() => engine.list()).toThrow(/flows.json/)
+  })
+})
+
 describe('a run', () => {
+  it.each([false, true])('does not leave a live run when the first history write fails (isolated %s)', async (isolate) => {
+    const { engine, dataDir, runs, emitted } = writerHarness()
+    const flow = engine.save(makeFlow({ isolate }))
+    const blocked = join(dataDir, 'flow-runs')
+    writeFileSync(blocked, 'not a directory')
+    await expect(engine.run(flow.id)).rejects.toThrow(/flow-runs/)
+    expect(runs).toHaveLength(0)
+    expect(engine.runs()[0]).toMatchObject({ status: 'failed', endedAt: expect.any(Number) })
+    expect(emitted.at(-1)?.status).toBe('failed')
+    rmSync(blocked)
+    if (isolate) {
+      const failed = engine.runs()[0]!
+      expect(engine.busyPaths()).toContain(failed.worktree)
+      await engine.discard(failed.id)
+    }
+    expect(() => engine.remove(flow.id)).not.toThrow()
+  }, 30000)
+
+  it.each([true, false])('still shows approval and completion when a later history write fails (disk recovers %s)', async (recovers) => {
+    const h = writerHarness()
+    const flow = h.engine.save(makeFlow({ steps: [approvalStep] }))
+    vi.useFakeTimers()
+    try {
+      const { id } = await h.engine.run(flow.id)
+      const file = join(h.dataDir, 'flow-runs', id + '.json')
+      // The first save worked, but the next temporary file cannot be written.
+      mkdirSync(file + '.tmp')
+      await vi.advanceTimersByTimeAsync(300)
+      expect(h.emitted.at(-1)?.status).toBe('waiting')
+      expect(h.emitted.at(-1)?.notes?.join(' ')).toContain('could not be saved')
+      expect(runOf(h, id).notes).toEqual(h.emitted.at(-1)?.notes)
+      if (recovers) rmSync(file + '.tmp', { recursive: true })
+      h.engine.approve(id)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(h.emitted.at(-1)?.status).toBe('done')
+      if (recovers) expect(h.emitted.at(-1)?.notes).toBeUndefined()
+      else expect(h.emitted.at(-1)?.notes?.join(' ')).toContain('could not be saved')
+      expect(JSON.parse(readFileSync(file, 'utf8')).status).toBe(recovers ? 'done' : 'running')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('opens interrupted history as stopped even if the recovery write fails', async () => {
+    const h = writerHarness()
+    const flow = h.engine.save(makeFlow({ steps: [approvalStep] }))
+    const { id } = await h.engine.run(flow.id)
+    h.engine.quit()
+    const file = join(h.dataDir, 'flow-runs', id + '.json')
+    mkdirSync(file + '.tmp')
+    const reopened = makeHarness([], {}, h.dataDir)
+    expect(runOf(reopened, id).status).toBe('stopped')
+    expect(runOf(reopened, id).notes?.join(' ')).toContain('could not be saved')
+    rmSync(file + '.tmp', { recursive: true })
+    makeHarness([], {}, h.dataDir)
+    expect(JSON.parse(readFileSync(file, 'utf8')).status).toBe('stopped')
+  })
+
   it('waits at the approval step and finishes once approved', async () => {
     const harness = writerHarness()
     const flow = harness.engine.save(makeFlow())
@@ -194,6 +294,40 @@ describe('a run', () => {
     expect(harness.emitted.at(-1)?.status).toBe('done')
   })
 
+  it('shows the run as working again after approval while the next agent runs', async () => {
+    const h = makeHarness(['claude'], { claude: SCENARIOS['slow']! })
+    const flow = h.engine.save(makeFlow({ steps: [approvalStep, agentStep('next', 'Implement')] }))
+    const { id } = await h.engine.run(flow.id)
+    await waitFor('approval', () => runOf(h, id).status === 'waiting')
+    h.engine.approve(id)
+    await waitFor('agent', () => h.runs.length === 1)
+    const working = runOf(h, id)
+    h.engine.stop(id)
+    await waitFor('stop', () => runOf(h, id).status === 'stopped')
+    expect(working.steps.map((step) => step.status)).toEqual(['done', 'running'])
+    expect(working.status).toBe('running')
+  })
+
+  it('publishes the next approval promptly when the clock moves back', async () => {
+    const h = writerHarness()
+    const flow = h.engine.save(makeFlow({ steps: [approvalStep, { ...approvalStep, id: 'next' }] }))
+    vi.useFakeTimers()
+    try {
+      const { id } = await h.engine.run(flow.id)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(h.emitted.at(-1)?.steps[0]?.status).toBe('waiting')
+      vi.setSystemTime(Date.now() - 3_600_000)
+      h.engine.approve(id)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(runOf(h, id).steps[1]?.status).toBe('waiting')
+      expect(h.emitted.at(-1)?.steps[1]?.status).toBe('waiting')
+      h.engine.stop(id)
+      await vi.advanceTimersByTimeAsync(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('runs the agent headless in the run folder without commands', async () => {
     const harness = writerHarness()
     const flow = harness.engine.save(makeFlow())
@@ -209,6 +343,26 @@ describe('a run', () => {
     expect(opts.env).toEqual(ENV)
     expect(opts.allowCommands).toBe(false)
     harness.engine.stop(started.id)
+  })
+
+  it('bounds the work per activity update and hands off the last 60 lines of a long run', async () => {
+    const h = writerHarness()
+    const flow = h.engine.save(makeFlow({ steps: [agentStep('one', 'Plan'), agentStep('two', '{{previous}}')] }))
+    const lines = Array.from({ length: 512 }, (_, i) => String(i).padEnd(200, '.'))
+    // Measure the text scanned per update instead of relying on a timing threshold.
+    const scan = vi.spyOn(checks, 'tail')
+    try {
+      const { id } = await h.engine.run(flow.id)
+      const first = h.runs[0]!
+      for (const line of lines) first.onActivity(line)
+      await waitFor('the second step', () => runOf(h, id).status === 'done')
+      const expected = lines.slice(-60).join('\n')
+      expect(h.runs[1]?.prompt).toBe(expected)
+      expect(runOf(h, id).steps[0]?.output).toBe(expected)
+      expect(Math.max(...scan.mock.calls.map(([text]) => text.length))).toBeLessThanOrEqual(60 * 201)
+    } finally {
+      scan.mockRestore()
+    }
   })
 
   it('hands the previous step output to the next step prompt', async () => {
@@ -263,6 +417,18 @@ describe('a failing step', () => {
     const run = runOf(failing, started.id)
     expect(run.steps.map((s) => s.status)).toEqual(['failed', 'skipped'])
     expect(run.steps[0]?.exitCode).toBe(3)
+  })
+
+  it('fails the run when a guard stopped the agent, though the agent ended with exit code 0', async () => {
+    const refused = 'Stopped: Claude Code passed its daily budget (120 of 100 tokens).'
+    const guarded = makeHarness(['claude'], { claude: { ...SCENARIOS['writer']!, refused } })
+    const flow = guarded.engine.save(makeFlow({ steps: [agentStep('s1', 'Plan'), checkStep('s2', 'test -f DONE.txt')] }))
+    const started = await guarded.engine.run(flow.id)
+    await waitFor('the run to end', () => !['running', 'waiting'].includes(runOf(guarded, started.id).status))
+    const run = runOf(guarded, started.id)
+    expect(run.status).toBe('failed')
+    expect(run.steps.map((s) => s.status)).toEqual(['failed', 'skipped'])
+    expect(run.steps[0]?.output).toBe(`claude is working\n${refused}`)
   })
 })
 
@@ -458,6 +624,9 @@ describe('reloading', () => {
       ['running', running, liveRun.id],
       ['waiting', waiting, waitRun.id]
     ] as const) {
+      // Quitting ends the saves, so the file stays as an interrupted run leaves it.
+      h.engine.quit()
+      const lastSaved = Math.round(statSync(join(h.dataDir, 'flow-runs', `${id}.json`)).mtimeMs)
       const revived = new FlowEngine({
         dataDir: h.dataDir,
         root: () => h.repo,
@@ -475,6 +644,10 @@ describe('reloading', () => {
       expect(loaded?.steps.every((s) => s.status !== 'running' && s.status !== 'waiting'), name).toBe(true)
       const onDisk = JSON.parse(readFileSync(join(h.dataDir, 'flow-runs', `${id}.json`), 'utf8')) as FlowRun
       expect(onDisk.status, `${name} on disk`).toBe('stopped')
+      // It ended when it was last heard of, not never: the card would count on for days.
+      expect(loaded?.steps.some((s) => s.status === 'pending'), name).toBe(false)
+      expect(loaded?.endedAt, name).toBe(lastSaved)
+      expect(onDisk.endedAt, `${name} on disk`).toBe(lastSaved)
     }
   })
 

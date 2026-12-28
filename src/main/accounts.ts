@@ -2,7 +2,6 @@
 // Each saved account is a folder used as CLAUDE_CONFIG_DIR or CODEX_HOME.
 // The computer's own sign-in is always present as "<cli>:system" with dir: null.
 
-import { randomUUID } from 'node:crypto'
 import { access, readFile, writeFile, mkdir, rm, rename } from 'node:fs/promises'
 import { readFileSync, realpathSync } from 'node:fs'
 import { join, sep } from 'node:path'
@@ -33,6 +32,11 @@ const CLAUDE_CONFIG_FILE = '.claude.json'
 const CODEX_AUTH_DIR = '.codex'
 const CODEX_AUTH_FILE = 'auth.json'
 
+function savedId(cli: StoredAccount['cli'], folder: string): string {
+  // An underscore cannot occur in a generated folder name. Keep :system for the computer.
+  return `${cli}:${folder === 'system' ? 'saved_system' : folder}`
+}
+
 export class AccountStore {
   private readonly dataDir: string
   private readonly accountsRoot: string
@@ -53,16 +57,10 @@ export class AccountStore {
     try {
       const content = readFileSync(file, 'utf8')
       this.data = JSON.parse(content) as StoredData
-    } catch {
-      this.data = { defaults: {}, accounts: [] }
-    }
-  }
-
-  private async load(): Promise<void> {
-    const file = join(this.dataDir, ACCOUNTS_FILE)
-    try {
-      const content = await readFile(file, 'utf8')
-      this.data = JSON.parse(content) as StoredData
+      // Older versions gave both entries the same id. Leave existing computer defaults alone.
+      for (const account of this.data.accounts) {
+        if (account.id === `${account.cli}${SYSTEM_ID_SUFFIX}`) account.id = savedId(account.cli, account.folder)
+      }
     } catch {
       this.data = { defaults: {}, accounts: [] }
     }
@@ -189,11 +187,24 @@ export class AccountStore {
     }
   }
 
-  async add(cli: 'claude' | 'codex', name: string): Promise<AccountInfo> {
+  // Serialize the whole change: folder checks and array indexes must stay valid through save.
+  private pending: Promise<void> = Promise.resolve()
+
+  private change<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.pending.then(run)
+    this.pending = result.then(() => undefined, () => undefined)
+    return result
+  }
+
+  add(cli: 'claude' | 'codex', name: string): Promise<AccountInfo> {
+    return this.change(() => this.addAccount(cli, name))
+  }
+
+  private async addAccount(cli: 'claude' | 'codex', name: string): Promise<AccountInfo> {
     if (name.length < 1 || name.length > 40) throw new Error('Name must be 1 to 40 characters.')
     this.ensureUniqueName(cli, name)
     const folder = this.sanitizeFolder(cli, name)
-    const id = `${cli}:${folder}`
+    const id = savedId(cli, folder)
     const fullDir = join(this.root(), cli, folder)
     await mkdir(fullDir, { recursive: true, mode: 0o700 })
     const acc: StoredAccount = { id, cli, name, folder }
@@ -202,7 +213,11 @@ export class AccountStore {
     return this.toAccountInfo(acc)
   }
 
-  async remove(id: string): Promise<AccountInfo[]> {
+  remove(id: string): Promise<AccountInfo[]> {
+    return this.change(() => this.removeAccount(id))
+  }
+
+  private async removeAccount(id: string): Promise<AccountInfo[]> {
     const idx = this.data.accounts.findIndex((a) => a.id === id)
     if (idx === -1) throw new Error('Account not found.')
     const acc = this.data.accounts[idx]
@@ -227,7 +242,11 @@ export class AccountStore {
     return this.list()
   }
 
-  async setDefault(cli: 'claude' | 'codex', id: string): Promise<AccountInfo[]> {
+  setDefault(cli: 'claude' | 'codex', id: string): Promise<AccountInfo[]> {
+    return this.change(() => this.setDefaultAccount(cli, id))
+  }
+
+  private async setDefaultAccount(cli: 'claude' | 'codex', id: string): Promise<AccountInfo[]> {
     const exists = this.data.accounts.some((a) => a.id === id) || id === `${cli}${SYSTEM_ID_SUFFIX}`
     if (!exists) throw new Error('Account not found for that CLI.')
     this.data.defaults[cli] = id

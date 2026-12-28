@@ -1,10 +1,10 @@
 // RelayService against a fake session manager: schedules, cancels and the carry-over brief.
 
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { LimitInfo, SessionInfo } from '../shared/types'
 import type { SessionManager } from './sessions'
 import { RelayService } from './relay-service'
@@ -95,6 +95,24 @@ function session(id: string, limit: LimitInfo | null): SessionInfo {
 const LIMIT: LimitInfo = { text: "You've hit your usage limit.", resetsAt: 1_000_000, resumeScheduled: false }
 
 describe('RelayService: resume at reset', () => {
+  it('waits for the reset after the clock moves back', async () => {
+    vi.useFakeTimers()
+    try {
+      const hour = 3_600_000
+      const s = fakeSessions([session('aaa', { ...LIMIT, resetsAt: Date.now() + hour })])
+      const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+      relay.resumeLater('aaa')
+      vi.setSystemTime(Date.now() - hour)
+      await vi.advanceTimersByTimeAsync(hour + 30_000)
+      expect(s.written).toEqual([])
+      expect(s.get('aaa')?.limit?.resumeScheduled).toBe(true)
+      await vi.advanceTimersByTimeAsync(hour + 100)
+      expect(s.written.map((w) => w.text)).toEqual(['continue', '\r'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('marks the session scheduled and types continue when the reset time comes', async () => {
     const emitted: (LimitInfo | null)[] = []
     const s = fakeSessions([session('aaa', LIMIT)], [], emitted)
@@ -106,7 +124,7 @@ describe('RelayService: resume at reset', () => {
     await new Promise((done) => setTimeout(done, 150))
     expect(s.written.map((w) => w.text)).toEqual(['continue', '\r'])
     expect(s.written.every((w) => w.fromUser === false)).toBe(true)
-    expect(s.get('aaa')?.limit?.resumeScheduled).toBe(false)
+    expect(s.get('aaa')?.limit).toBeNull()
   })
 
   it('refuses to schedule without a reset time', () => {
@@ -143,6 +161,25 @@ describe('RelayService: resume at reset', () => {
   })
 })
 
+describe('RelayService: a reset more than 24 days away', () => {
+  it('waits for it instead of typing at once', async () => {
+    vi.useFakeTimers()
+    try {
+      const day = 24 * 3_600_000
+      const s = fakeSessions([session('aaa', { ...LIMIT, resetsAt: Date.now() + 40 * day })])
+      const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+      relay.resumeLater('aaa')
+      await vi.advanceTimersByTimeAsync(39 * day)
+      expect(s.written).toEqual([])
+      expect(s.get('aaa')?.limit?.resumeScheduled).toBe(true)
+      await vi.advanceTimersByTimeAsync(2 * day)
+      expect(s.written.map((w) => w.text)).toEqual(['continue', '\r'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('RelayService: continue in another agent', () => {
   it('refuses the plain shell', async () => {
     const s = fakeSessions([session('aaa', LIMIT)])
@@ -171,6 +208,62 @@ describe('RelayService: continue in another agent', () => {
     expect(typed).toContain('The end of its screen:\nTest Agent 1.0')
     expect(typed).toContain('Carry on from here.')
     expect(typed.endsWith('\r')).toBe(true)
+  })
+
+
+  it('cancels the old pane timer as soon as a handoff starts, even while git is slow', async () => {
+    vi.useFakeTimers({ now: new Date(2026, 9, 14, 10, 0, 0) })
+    const bin = mkdtempSync(join(tmpdir(), 'regatta-relay-git-'))
+    const oldPath = process.env['PATH']
+    try {
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+      const wrapper = `#!/bin/sh
+case "$1" in
+  status|diff) sleep 0.5; exit 0 ;;
+esac
+exec '${realGit}' "$@"
+`
+      const wrapperPath = join(bin, 'git')
+      writeFileSync(wrapperPath, wrapper)
+      chmodSync(wrapperPath, 0o755)
+      process.env['PATH'] = `${bin}:${oldPath ?? ''}`
+
+      const info = { ...session('aaa', { ...LIMIT, resetsAt: Date.now() + 3_600_000 }) }
+      const s = fakeSessions([info])
+      const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+      relay.resumeLater('aaa')
+      const wait = info.limit!.resetsAt! + 30_000 - Date.now()
+
+      const moving = relay.continueIn('aaa', 'codex')
+      await vi.advanceTimersByTimeAsync(wait)
+      expect(s.written).toEqual([])
+      vi.useRealTimers()
+      await moving
+    } finally {
+      vi.useRealTimers()
+      if (oldPath === undefined) delete process.env['PATH']
+      else process.env['PATH'] = oldPath
+      rmSync(bin, { recursive: true, force: true })
+    }
+  }, 30000)
+
+  it('preserves the leading status column for both unstaged files in the brief', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'regatta-relay-status-'))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo })
+      const files = ['a.txt', 'b.txt']
+      for (const file of files) writeFileSync(join(repo, file), 'one\n')
+      execFileSync('git', ['add', ...files], { cwd: repo })
+      execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd: repo })
+      for (const file of files) writeFileSync(join(repo, file), 'two\n')
+
+      const s = fakeSessions([{ ...session('aaa', LIMIT), cwd: repo }])
+      const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+      await relay.continueIn('aaa', 'codex')
+      expect(s.written.map((w) => w.text).join('')).toContain('\n M a.txt\n M b.txt\n')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
   })
 
   it('ignores inherited git routing variables when reading status and diff for the brief', async () => {

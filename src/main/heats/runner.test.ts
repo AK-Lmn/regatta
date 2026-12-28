@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest'
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -14,6 +14,14 @@ import {
 } from './runner'
 
 describe('headlessArgs', () => {
+  it('never passes a prompt a CLI could read as an option', () => {
+    for (const agent of ['claude', 'codex', 'grok', 'opencode', 'gemini'] as const) {
+      const args = headlessArgs(agent, '- fix the login', '/tmp/work', false)
+      expect(args).not.toContain('- fix the login')
+      expect(args).toContain(' - fix the login')
+    }
+  })
+
   const cwd = '/workspace'
 
   describe('claude', () => {
@@ -264,13 +272,13 @@ describe('parseClaudeStreamJson', () => {
     expect(res.commands?.[0]?.output.endsWith('TAIL')).toBe(true)
   })
 
-  it('extracts tokens from result', () => {
+  it('extracts tokens from result without counting cache reads', () => {
     const line = JSON.stringify({
       type: 'result',
       usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 }
     })
     const result = parseClaudeStreamJson(line)
-    expect(result.tokens).toBe(165)
+    expect(result.tokens).toBe(155)
   })
 
   it('handles missing optional token fields', () => {
@@ -288,6 +296,45 @@ describe('parseClaudeStreamJson', () => {
   it('returns empty for invalid JSON', () => {
     const result = parseClaudeStreamJson('not json')
     expect(result).toEqual({})
+  })
+})
+
+describe('the tokens of a Claude run while it works', () => {
+  it('adds up the replies so far, each once, and ends on the total of the result', async () => {
+    const reply = (id: string, output: number): string =>
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id,
+          content: [{ type: 'text', text: 'working' }],
+          usage: { input_tokens: 10, output_tokens: output, cache_creation_input_tokens: 100, cache_read_input_tokens: 9000 }
+        }
+      })
+    const lines = [
+      reply('msg_1', 1),
+      reply('msg_1', 5),
+      reply('msg_2', 20),
+      JSON.stringify({ type: 'result', usage: { input_tokens: 20, output_tokens: 90, cache_creation_input_tokens: 200 } })
+    ]
+    const seen: [number, boolean | undefined][] = []
+    const { done } = runAgent({
+      agent: 'claude',
+      command: '/bin/sh',
+      baseArgs: ['-c', `cat <<'END'\n${lines.join('\n')}\nEND`],
+      prompt: 'go',
+      cwd: process.cwd(),
+      env: {},
+      allowCommands: false,
+      onActivity: () => undefined,
+      onTokens: (total, final) => seen.push([total, final])
+    })
+    expect((await done).tokens).toBe(310)
+    expect(seen).toEqual([
+      [111, false],
+      [115, false],
+      [245, false],
+      [310, true]
+    ])
   })
 })
 
@@ -452,6 +499,23 @@ describe('runAgent with fake agent', () => {
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true })
+  })
+
+  it('keeps a letter whole when its bytes arrive in two pieces', async () => {
+    const activities: string[] = []
+    const { done } = runAgent({
+      agent: 'fake',
+      command: '/bin/sh',
+      baseArgs: ['-c', "printf 'caf\\303'; sleep 0.2; printf '\\251\\n'"],
+      prompt: '',
+      cwd: tempDir,
+      env: {},
+      allowCommands: false,
+      onActivity: (a) => activities.push(a),
+      onTokens: () => {}
+    })
+    await done
+    expect(activities).toEqual(['caf\u00e9'])
   })
 
   it('runs good scenario and reports activity, tokens, and exit 0', async () => {
@@ -639,4 +703,80 @@ describe('stopping an agent', () => {
       await rm(dir, { recursive: true, force: true })
     }
   }, 30000)
+})
+
+it('measures race time even when the clock moves back during a run', async () => {
+  const earlier = Date.now() - 3_600_000
+  const clock = vi.spyOn(Date, 'now')
+  try {
+    const result = await runAgent({
+      agent: 'fake',
+      command: process.execPath,
+      baseArgs: ['-e', "console.log('working')", '--'],
+      prompt: 'hello',
+      cwd: tmpdir(),
+      env: {},
+      allowCommands: false,
+      onActivity: () => { clock.mockReturnValue(earlier) },
+      onTokens: () => {}
+    }).done
+    expect(Date.now()).toBe(earlier)
+    expect(result.exitCode).toBe(0)
+    expect(result.durationMs).toBeGreaterThan(0)
+  } finally {
+    clock.mockRestore()
+  }
+})
+
+it('keeps diagnostic token limits out of Codex usage', async () => {
+  const readings: number[] = []
+  const result = await runAgent({
+    agent: 'codex',
+    command: process.execPath,
+    baseArgs: ['-e', `console.error('max_tokens: 8192')
+      process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 30, output_tokens: 12 } }))`, '--'],
+    prompt: 'hello',
+    cwd: tmpdir(),
+    env: {},
+    allowCommands: false,
+    onActivity: () => {},
+    onTokens: (total) => readings.push(total)
+  }).done
+  expect(readings).toEqual([42])
+  expect(result.tokens).toBe(42)
+})
+
+it.each(['claude', 'codex'] as const)('counts a plain count of %s on stderr when its stream gives none', async (agent) => {
+  const readings: number[] = []
+  const result = await runAgent({
+    agent,
+    command: process.execPath,
+    baseArgs: ['-e', `console.error('max_tokens: 8192'); console.error('tokens: 42')`, '--'],
+    prompt: 'hello',
+    cwd: tmpdir(),
+    env: {},
+    allowCommands: false,
+    onActivity: () => {},
+    onTokens: (total) => readings.push(total)
+  }).done
+  expect(readings).toEqual([42])
+  expect(result.tokens).toBe(42)
+})
+
+it('takes the count of the Codex stream over an earlier one on stderr', async () => {
+  const readings: number[] = []
+  const result = await runAgent({
+    agent: 'codex',
+    command: process.execPath,
+    baseArgs: ['-e', `console.error('tokens: 1000')
+      setTimeout(() => process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 60, output_tokens: 40 } })), 100)`, '--'],
+    prompt: 'hello',
+    cwd: tmpdir(),
+    env: {},
+    allowCommands: false,
+    onActivity: () => {},
+    onTokens: (total) => readings.push(total)
+  }).done
+  expect(readings).toEqual([100])
+  expect(result.tokens).toBe(100)
 })

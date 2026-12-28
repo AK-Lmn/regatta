@@ -405,15 +405,22 @@ async function readStatus(cwd: string, untracked: boolean): Promise<StatusRead> 
   // An old path outside the folder keeps a `../` form so git can still be given it from `cwd`.
   const relativeFrom = (from: string): string => local(from) ?? posix.relative(dirPrefix || '.', from)
 
-  const wholeByPath = new Map(whole.map((e) => [e.path, e]))
+  // After `git rm` and a replacement at the same name, Git emits both D and ??.
+  // Keep both sides in one panel row so a commit cannot hide the staged deletion.
+  const wholeByPath = new Map(whole.filter((e) => e.staged !== '?').map((e) => [e.path, e]))
+  // A move out of this folder is a local deletion, but only the destination keys the whole-repo rename.
+  const trackedHere = new Set(here.filter((e) => e.staged !== '?').map((e) => e.path))
+  const untrackedPaths = new Set(here.filter((e) => e.staged === '?').map((e) => e.path))
   const files: GitFileChange[] = []
   for (const entry of here) {
     const path = local(entry.path)
     if (path === null) continue
+    if (entry.staged === '?' && trackedHere.has(entry.path)) continue
     // The whole repository read is the one that sees a rename whose old path is elsewhere.
     const full = wholeByPath.get(entry.path) ?? entry
     const from = full.from ?? entry.from
-    files.push({ path, from: from === null ? null : relativeFrom(from), staged: full.staged, unstaged: full.unstaged })
+    const unstaged = untrackedPaths.has(entry.path) ? '?' : full.unstaged
+    files.push({ path, from: from === null ? null : relativeFrom(from), staged: full.staged, unstaged })
   }
   let stagedOutside = false
   for (const entry of whole) {
@@ -612,13 +619,14 @@ export async function gitOverview(cwd: string): Promise<GitOverview | null> {
   if (!inWorkTree) return null
 
   const [branchText, hasCommits, busy, upstreamText, status] = await Promise.all([
-    tryGit(['symbolic-ref', '--short', '-q', 'HEAD'], cwd),
+    // Not --short: with a tag of the same name it gives heads/main.
+    tryGit(['symbolic-ref', '-q', 'HEAD'], cwd),
     headExists(cwd),
     repoBusy(cwd),
     tryGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], cwd),
     readStatus(cwd, true)
   ])
-  const branch = branchText === null ? null : stripNewline(branchText) || null
+  const branch = branchText === null ? null : stripNewline(branchText).replace(/^refs\/heads\//, '') || null
   const detached = branch === null && hasCommits
   const upstream = upstreamText === null ? null : stripNewline(upstreamText) || null
   let ahead = 0
@@ -717,7 +725,7 @@ function lookAtUntracked(cwd: string, path: string): FileLook {
 export async function gitDiff(cwd: string, path: string, staged: boolean): Promise<GitDiff> {
   validatePath(cwd, path)
   const [entry] = await assertInStatus(cwd, [path])
-  const untracked = entry!.staged === '?'
+  const untracked = entry!.unstaged === '?' && (!staged || entry!.staged === '?')
 
   let text = ''
   let binary = false
@@ -725,8 +733,9 @@ export async function gitDiff(cwd: string, path: string, staged: boolean): Promi
 
   if (staged || !untracked) {
     // The old path of a rename joins the request so git can show one rename; outside the folder it is left out.
+    // A staged gitlink will be committed even when submodule.<name>.ignore hides it from diff.
     const args = staged
-      ? ['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--', path, ...stagedSources(entry!).filter((p) => !leavesFolder(p))]
+      ? ['diff', '--cached', '--ignore-submodules=none', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--', path, ...stagedSources(entry!).filter((p) => !leavesFolder(p))]
       : ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--', path]
     const result = await run(args, cwd, { maxBytes: MAX_DIFF_SIZE + 1 })
     if (result.timedOut || result.stuck) throw new Error(`git diff took too long and was stopped${result.stuck ? STUCK_NOTE : ''}`)

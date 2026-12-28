@@ -24,7 +24,7 @@ function testAgent(overrides: Partial<DetectedAgent> = {}): DetectedAgent {
   return { ...AGENTS.fake, installed: true, path: process.execPath, args: [FAKE_AGENT], version: 'test', ...overrides }
 }
 
-function harness(options: { dataDir?: string; root?: string; agents?: DetectedAgent[]; env?: Record<string, string> } = {}): Harness {
+function harness(options: { dataDir?: string; root?: string; agents?: DetectedAgent[]; env?: Record<string, string>; resolveAccount?: (agent: string, account: string | null) => string | null } = {}): Harness {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'regatta-chat-data-'))
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'regatta-chat-work-'))
   const events: Conversation[] = []
@@ -34,6 +34,7 @@ function harness(options: { dataDir?: string; root?: string; agents?: DetectedAg
     dataDir,
     root: () => root,
     env: () => options.env ?? {},
+    resolveAccount: options.resolveAccount,
     agents: () => options.agents ?? [testAgent()],
     emit: (conversation) => events.push(conversation),
     emitRemoved: (id) => removed.push(id),
@@ -142,6 +143,8 @@ describe('a new conversation', () => {
     const h = harness({ agents: [testAgent({ installed: false, path: null })] })
     const conversation = h.engine.create({ agent: 'fake' })
     await expect(h.engine.send(conversation.id, 'hello')).rejects.toThrow(/not installed/)
+    // It goes back to the box it was written in, so it is not in the chat as well.
+    expect(h.engine.list().find((c) => c.id === conversation.id)?.messages).toEqual([])
   })
 })
 
@@ -565,6 +568,19 @@ describe('when the agent fails', () => {
   })
 })
 
+describe('when the agent is killed', () => {
+  it('does not end as if the reply were finished', async () => {
+    const script = stubScript('killed', ["process.stdout.write('Half of an ans\\n', () => process.kill(process.pid, 'SIGKILL'))", 'setInterval(() => {}, 1000)'])
+    const h = harness({ agents: [testAgent({ args: [script] })] })
+    const conversation = h.engine.create({ agent: 'fake' })
+    await h.engine.send(conversation.id, 'hello')
+
+    const done = byId(h, conversation.id)
+    expect(done.status).toBe('error')
+    expect(done.error).toMatch(/stopped before it finished/)
+  })
+})
+
 describe('a streaming reply', () => {
   it('streams into one assistant message and keeps the notes', async () => {
     const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })
@@ -577,6 +593,85 @@ describe('a streaming reply', () => {
     expect(messages(done, 'tool').map((m) => m.text)).toEqual(['Read src/app.ts'])
     expect(done.tokens).toBe(120)
     expect(done.pending).toBeNull()
+  })
+
+  it('keeps the words apart and does not repeat the reply when the whole text follows', async () => {
+    const piece = (text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } })
+    const whole = (block: unknown): string => jsonLine({ type: 'assistant', message: { content: [block] } })
+    const script = stubScript('claude-pieces', [
+      piece('Let me'),
+      piece(' look.\n'),
+      whole({ type: 'text', text: 'Let me look.\n' }),
+      whole({ type: 'tool_use', name: 'Read', input: { file_path: 'src/app.ts' } }),
+      piece('Found:'),
+      piece('\n\n'),
+      piece('- one\n'),
+      piece('- two'),
+      whole({ type: 'text', text: 'Found:\n\n- one\n- two' })
+    ])
+    const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+    const conversation = h.engine.create({ agent: 'claude' })
+    await h.engine.send(conversation.id, 'look around')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['Let me look.\n\nFound:\n\n- one\n- two'])
+  })
+
+  it('does not repeat pieces that stream after a whole reply when the reply ends early', async () => {
+    const piece = (text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } })
+    const whole = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'Let me look.' }] } })
+    const script = stubScript('claude-whole-first', [whole, piece('Let me'), piece(' look.')])
+    const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+    const conversation = h.engine.create({ agent: 'claude' })
+    await h.engine.send(conversation.id, 'look around')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['Let me look.'])
+  })
+
+  describe('with more than one text block', () => {
+    const delta = (index: number, text: string): string =>
+      jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', index, delta: { type: 'text_delta', text } } })
+    const first = delta(0, 'Before.')
+    const second = delta(3, 'After.')
+    const whole = jsonLine({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'Before.' },
+          { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'x' } },
+          { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+          { type: 'text', text: 'After.' }
+        ]
+      }
+    })
+    const wholeFirst = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'Before.' }] } })
+    const wholeSecond = jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'After.' }] } })
+
+    async function replyWith(lines: string[]): Promise<string[]> {
+      const script = stubScript('claude-blocks', lines)
+      const h = harness({ agents: [{ ...AGENTS.claude, installed: true, path: process.execPath, args: [script], version: 'test' }] })
+      const conversation = h.engine.create({ agent: 'claude' })
+      await h.engine.send(conversation.id, 'look around')
+      return messages(byId(h, conversation.id), 'assistant').map((m) => m.text)
+    }
+
+    it.each([
+      ['streamed pieces and then the whole message', [first, second, whole]],
+      ['the whole message and then streamed pieces', [whole, first, second]],
+      ['the whole message between streamed pieces', [first, whole, second]],
+      ['the whole message twice', [whole, whole]],
+      ['only streamed pieces when the reply ends early', [first, second]],
+      ['only the whole message', [whole]],
+      ['one whole message for each block', [wholeFirst, wholeSecond]],
+      ['one whole message for each block twice', [wholeFirst, wholeSecond, wholeFirst, wholeSecond]],
+      ['separate whole messages before their pieces', [wholeFirst, wholeSecond, first, second]],
+      ['separate whole messages around their pieces', [wholeFirst, first, wholeSecond, second]],
+      ['separate whole messages after their pieces', [first, second, wholeFirst, wholeSecond]],
+      ['separate whole messages when the stream ends early', [wholeFirst, wholeSecond, first]]
+    ])('keeps every text once and in order with %s', async (_name, lines) => {
+      expect(await replyWith(lines)).toEqual(['Before.\n\nAfter.'])
+    })
   })
 
   it('asks for write access when the agent leaves its plan', async () => {
@@ -600,6 +695,19 @@ describe('a streaming reply', () => {
     expect(byId(h, conversation.id).pending).toBeNull()
   })
 
+  it('keeps a letter whole when its bytes arrive in two pieces', async () => {
+    const script = stubScript('split', [
+      "const bytes = Buffer.from('caf\u00e9\\n')",
+      'process.stdout.write(bytes.subarray(0, 4))',
+      'setTimeout(() => process.stdout.write(bytes.subarray(4)), 150)'
+    ])
+    const h = harness({ agents: [testAgent({ args: [script] })] })
+    const conversation = h.engine.create({ agent: 'fake' })
+    await h.engine.send(conversation.id, 'hello')
+
+    expect(messages(byId(h, conversation.id), 'assistant').map((m) => m.text)).toEqual(['caf\u00e9'])
+  })
+
   it('keeps the tokens of two turns', async () => {
     const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })
     const conversation = h.engine.create({ agent: 'claude' })
@@ -611,6 +719,22 @@ describe('a streaming reply', () => {
 })
 
 describe('a codex reply', () => {
+  it('shows a connection error once as a note, and goes on with the turn', async () => {
+    const stub = stubScript('codex-error', [
+      jsonLine({ type: 'error', message: 'stream disconnected' }),
+      jsonLine({ type: 'turn.failed', error: { message: 'stream disconnected' } }),
+      jsonLine({ type: 'item.completed', item: { type: 'agent_message', text: 'Back again.' } })
+    ])
+    const h = harness({ agents: [testAgent({ kind: 'codex', args: [stub] })] })
+    const conversation = h.engine.create({ agent: 'codex' })
+    await h.engine.send(conversation.id, 'hello')
+    await waitFor(() => h.engine.list()[0]?.status !== 'running')
+
+    const done = h.engine.list()[0]!
+    expect(messages(done, 'system').map((m) => m.text)).toEqual(['stream disconnected'])
+    expect(messages(done, 'assistant').map((m) => m.text)).toEqual(['Back again.'])
+  })
+
   it('keeps the thread, the message and the token count', async () => {
     const stub = stubScript('codex', [
       jsonLine({ type: 'thread.started', thread_id: 'th_1' }),
@@ -681,6 +805,115 @@ describe('crew members', () => {
 })
 
 describe('changing a conversation', () => {
+  it('only resumes a session and keeps its write request under the same sign-in', async () => {
+    const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })
+    const { id } = h.engine.create({ agent: 'claude' })
+    h.engine.update(id, { account: 'claude:work' })
+    await h.engine.send(id, 'show the plan')
+    const same = h.engine.update(id, { account: 'claude:work' })
+    expect(same.cliSessionId).toBe('sess-claude')
+    expect(same.sessionAccount).toBe('claude:work')
+    expect(same.pending?.id).toBeTruthy()
+
+    const changed = h.engine.update(id, { account: 'claude:personal' })
+    expect(changed.cliSessionId).toBeNull()
+    expect(changed.pending).toBeNull()
+    expect(byId(secondEngine(h), id)).toMatchObject({
+      account: 'claude:personal', cliSessionId: null, sessionAccount: null
+    })
+    await expect(h.engine.approve(id, same.pending!.id!)).rejects.toThrow(/request changed/)
+  })
+
+  it('keeps the session when the default sign-in is picked by its own name', async () => {
+    const h = harness({
+      agents: [testAgent({ kind: 'claude', args: [claudeStub()] })],
+      resolveAccount: (_agent, account) => account ?? 'claude:system'
+    })
+    const { id } = h.engine.create({ agent: 'claude' })
+    await h.engine.send(id, 'show the plan')
+    const named = h.engine.update(id, { account: 'claude:system' })
+    expect(named.account).toBe('claude:system')
+    expect(named.cliSessionId).toBe('sess-claude')
+    expect(named.pending?.id).toBeTruthy()
+    expect(h.engine.update(id, { account: null }).cliSessionId).toBe('sess-claude')
+    expect(h.engine.update(id, { account: 'claude:work' }).cliSessionId).toBeNull()
+  })
+
+  it('starts a new session when the default sign-in changed since the last turn', async () => {
+    let standard = 'claude:system'
+    const seen = join(mkdtempSync(join(tmpdir(), 'regatta-chat-seen-')), 'args.txt')
+    const script = stubScript('claude-args', [
+      "import { appendFileSync } from 'node:fs'",
+      `appendFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(2).includes('sess-1')) + '\\n')`,
+      jsonLine({ type: 'system', subtype: 'init', session_id: 'sess-1' }),
+      jsonLine({ type: 'result', result: 'done', session_id: 'sess-1' })
+    ])
+    const options = {
+      agents: [testAgent({ kind: 'claude', args: [script] })],
+      resolveAccount: (_agent: string, account: string | null) => account ?? standard
+    }
+    const h = harness(options)
+    const { id } = h.engine.create({ agent: 'claude' })
+    await h.engine.send(id, 'one')
+    await h.engine.send(id, 'two')
+    // The app was closed in between, so the sign-in of the session has to be on disk.
+    const later = harness({ ...options, dataDir: h.dataDir, root: h.root })
+    standard = 'claude:work'
+    await later.engine.send(id, 'three')
+    await later.engine.send(id, 'four')
+    expect(readFileSync(seen, 'utf8').trim().split('\n')).toEqual(['false', 'true', 'false', 'true'])
+  })
+
+  it('drops a waiting write request when the default sign-in changed', async () => {
+    let standard = 'claude:system'
+    const h = harness({
+      agents: [testAgent({ kind: 'claude', args: [claudeStub()] })],
+      resolveAccount: (_agent, account) => account ?? standard
+    })
+    const { id } = h.engine.create({ agent: 'claude' })
+    await h.engine.send(id, 'show the plan')
+    const request = byId(h, id).pending!.id!
+    standard = 'claude:work'
+    await expect(h.engine.approve(id, request)).rejects.toThrow(/request changed/)
+    expect(byId(h, id).pending).toBeNull()
+    expect(byId(h, id).status).toBe('idle')
+  })
+
+  it('keeps the session when the sign-in that opened it is picked after the default changed', async () => {
+    let standard = 'claude:system'
+    const h = harness({
+      agents: [testAgent({ kind: 'claude', args: [claudeStub()] })],
+      resolveAccount: (_agent, account) => account ?? standard
+    })
+    const { id } = h.engine.create({ agent: 'claude' })
+    await h.engine.send(id, 'show the plan')
+    standard = 'claude:work'
+    const back = h.engine.update(id, { account: 'claude:system' })
+    expect(back.cliSessionId).toBe('sess-claude')
+    expect(back.pending?.id).toBeTruthy()
+    expect(h.engine.update(id, { account: null }).cliSessionId).toBeNull()
+  })
+
+  it('does not carry a write request over to a different agent', async () => {
+    const h = harness()
+    const { id } = h.engine.create({ agent: 'fake' })
+    await h.engine.send(id, 'edit the readme')
+    expect(byId(h, id).pending).toBeTruthy()
+    expect(h.engine.update(id, { agent: 'codex' }).pending).toBeNull()
+  })
+
+  it('refuses to switch sign-ins while the old one is still replying', async () => {
+    const h = harness({ agents: [testAgent({ kind: 'claude', args: [claudeStub()] })] })
+    const { id } = h.engine.create({ agent: 'claude' })
+    const reply = h.engine.send(id, 'hello')
+    try {
+      expect(() => h.engine.update(id, { account: 'claude:work' })).toThrow(/current reply/)
+    } finally {
+      await reply
+    }
+    expect(byId(h, id).account ?? null).toBeNull()
+  })
+
   it('takes a new title, model, agent and access', () => {
     const h = harness()
     const conversation = h.engine.create({ agent: 'fake' })
@@ -860,4 +1093,49 @@ describe('the wiring', () => {
       expect(typeof (engine as unknown as Record<string, unknown>)[name]).toBe('function')
     }
   })
+})
+
+it('keeps Claude replies separate when a new message reuses block zero', async () => {
+  const start = (id: string) => jsonLine({ type: 'stream_event', event: { type: 'message_start', message: { id } } })
+  const delta = (text: string) =>
+    jsonLine({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } })
+  const script = stubScript('claude-replies', [
+    start('msg_1'),
+    delta('Checking.'),
+    jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'Checking.' }, { type: 'tool_use', name: 'Read' }] } }),
+    start('msg_2'),
+    delta('Done.'),
+    jsonLine({ type: 'assistant', message: { content: [{ type: 'text', text: 'Done.' }] } })
+  ])
+  const h = harness({ agents: [testAgent({ kind: 'claude', args: [script] })] })
+  const { id } = h.engine.create({ agent: 'claude' })
+  await h.engine.send(id, 'check the file')
+  expect(messages(byId(h, id), 'assistant').map((m) => m.text)).toEqual(['Checking.\n\nDone.'])
+})
+
+it('does not request write access for Codex reasoning about read-only files', async () => {
+  const script = stubScript('codex-reasoning', [
+    jsonLine({ type: 'item.completed', item: { type: 'reasoning', text: 'I should list the read-only files.' } }),
+    jsonLine({ type: 'item.completed', item: { type: 'agent_message', text: 'Found two.' } })
+  ])
+  const h = harness({ agents: [testAgent({ kind: 'codex', args: [script] })] })
+  const { id } = h.engine.create({ agent: 'codex' })
+  await h.engine.send(id, 'list read-only files')
+  expect(byId(h, id).pending).toBeNull()
+})
+
+it('never sends a deleted chat back to the window during agent shutdown', async () => {
+  const script = stubScript('shutdown', [
+    "process.on('SIGTERM', () => { console.log('shutting down'); setTimeout(() => process.exit(0), 250) })",
+    "console.log('ready')",
+    'setInterval(() => {}, 1000)'
+  ])
+  const h = harness({ agents: [testAgent({ args: [script] })] })
+  const { id } = h.engine.create({ agent: 'fake' })
+  const running = h.engine.send(id, 'hello')
+  await waitFor(() => messages(byId(h, id), 'assistant').length > 0)
+  h.engine.remove(id)
+  const count = h.events.length
+  await running
+  expect(h.events.slice(count)).toEqual([])
 })

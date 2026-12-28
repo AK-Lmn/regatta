@@ -1,7 +1,7 @@
 // Spot fix: point at something in the running app, say what should change, and an agent changes the
 // project.
 
-import type { RollbackResult, StepFile } from './checkpoints'
+import type { LeftOutFiles, RollbackResult, StepFile } from './checkpoints'
 import type { CheckSpec } from './heats'
 import type { AgentKind } from './types'
 
@@ -59,6 +59,8 @@ export interface SpotFixRound {
   startedAt: number
   endedAt: number | null
   files: StepFile[]
+  /** What it changed that its checkpoint does not hold: Undo cannot bring that back. */
+  leftOut?: LeftOutFiles
   checks: SpotFixCheck[]
   error?: string
 }
@@ -79,7 +81,7 @@ export interface SpotFix {
   hasAfter: boolean
   /** What Undo rewound, once the user undid it. */
   undo: RollbackResult[] | null
-  /** Why Undo stopped part way (a kept file, a refused roll back, a round with no step), or null. */
+  /** What Undo left as it is, and why it stopped if it did, or null. */
   undoNote: string | null
   createdAt: number
   updatedAt: number

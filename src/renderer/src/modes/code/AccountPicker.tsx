@@ -3,7 +3,6 @@
 import { useState } from 'react'
 import { ChevronDown, Check } from 'lucide-react'
 import type { SessionInfo } from '@shared/types'
-import { AGENTS } from '@shared/agents'
 import { useAccounts } from '../../store/accounts'
 import { bridge } from '../../lib/bridge'
 import { Popover, MenuItem, cx } from '../../components/ui'
@@ -20,14 +19,16 @@ export function AccountPicker({ session }: AccountPickerProps): React.JSX.Elemen
 
   const cliAccounts = accounts.filter((a) => a.cli === session.agent)
   const currentAccount = cliAccounts.find((a) => a.id === session.account) ?? cliAccounts.find((a) => a.isDefault)
-  const isWorking = session.status.state === 'working'
+  // A restart would lose what the agent does or asks, and what the user has written for it.
+  const asksFirst = ['working', 'quiet', 'waiting'].includes(session.status.state) || session.draft === true
 
-  const handlePick = async (accountId: string): Promise<void> => {
-    if (isWorking && accountId !== session.account) {
+  const handlePick = (accountId: string, close: () => void): void => {
+    if (asksFirst && accountId !== session.account) {
       setConfirming(accountId)
       return
     }
-    await switchAccount(accountId)
+    void switchAccount(accountId)
+    close()
   }
 
   const handleConfirm = async (): Promise<void> => {
@@ -75,7 +76,7 @@ export function AccountPicker({ session }: AccountPickerProps): React.JSX.Elemen
               label={<span className="truncate">{acc.name}</span>}
               hint={acc.isDefault ? 'Default' : acc.id === session.account && !acc.isDefault ? 'current' : undefined}
               icon={acc.isDefault ? <Check size={12} className="text-accent" /> : undefined}
-              onClick={() => { handlePick(acc.id); close(); }}
+              onClick={() => handlePick(acc.id, close)}
               disabled={confirming !== null && confirming !== acc.id}
             />
           ))}

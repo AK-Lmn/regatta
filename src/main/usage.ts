@@ -3,11 +3,11 @@
 
 import * as nodeFs from 'node:fs'
 import * as nodeFsPromises from 'node:fs/promises'
-import { join, resolve, sep } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { AGENT_ORDER } from '../shared/agents'
 import type { AgentKind, SessionInfo } from '../shared/types'
-import type { AgentUsage, LiveLimits, UsageSummary } from '../shared/usage'
+import { DAILY_DAYS, dayKey, recentDays, type AgentUsage, type LiveLimits, type UsageSummary } from '../shared/usage'
 
 export interface UsageDeps {
   /** Sessions Regatta started (Claude sessions carry transcriptPath). */
@@ -19,14 +19,13 @@ export interface UsageDeps {
   now?: () => number
 }
 
-/** How many days the daily chart holds, oldest first. */
-const DAILY_DAYS = 14
-
 /** A reset time below this many seconds since 1970 is seconds, not milliseconds. */
 const SECONDS_CEILING = 1e11
 
 /** Tokens found for one CLI: how many runs, and the tokens measured per local day. */
 interface Totals {
+  /** The first folder that could not be read. The totals are partial then. */
+  unreadable?: string
   runs: number
   days: Map<string, number>
 }
@@ -61,26 +60,6 @@ function epochMs(value: unknown): number | null {
   return null
 }
 
-/** Local calendar day key, "YYYY-MM-DD". */
-function dayKey(ms: number): string {
-  const day = new Date(ms)
-  const month = String(day.getMonth() + 1).padStart(2, '0')
-  const date = String(day.getDate()).padStart(2, '0')
-  return `${day.getFullYear()}-${month}-${date}`
-}
-
-/** Day keys for the last `count` days ending today, oldest first. Steps a day at a time. */
-function recentDays(now: number, count: number): string[] {
-  const cursor = new Date(now)
-  cursor.setHours(0, 0, 0, 0)
-  const keys = [dayKey(cursor.getTime())]
-  for (let i = 1; i < count; i += 1) {
-    cursor.setDate(cursor.getDate() - 1)
-    keys.unshift(dayKey(cursor.getTime()))
-  }
-  return keys
-}
-
 function addTokens(days: Map<string, number>, key: string, tokens: number): void {
   if (tokens <= 0) return
   days.set(key, (days.get(key) ?? 0) + tokens)
@@ -89,30 +68,20 @@ function addTokens(days: Map<string, number>, key: string, tokens: number): void
 /** Called for every parsed JSONL line, with the file's modified time as the fallback stamp. */
 type LineHandler = (line: Record<string, unknown>, mtime: number) => void
 
-/** What a readable file gave us: when it was last written, used when a line carries no stamp. */
-interface FileStamp {
-  mtime: number
+function recordReadError(totals: Totals, error: unknown, folder: string): void {
+  // A new sign-in may have no sessions folder yet. Old transcripts can also be deleted.
+  if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') totals.unreadable ??= folder
 }
 
-/**
- * Reads a JSONL file one line at a time, because a transcript can be many megabytes, and hands each
- * parsed object to `onLine`. Returns null when the file cannot be opened. A file that breaks half
- * way through still counts for the lines it already gave us.
- */
-async function eachJsonLine(file: string, onLine: LineHandler): Promise<FileStamp | null> {
-  let stamp: FileStamp
-  try {
-    const info = await nodeFsPromises.stat(file)
-    if (!info.isFile()) return null
-    stamp = { mtime: info.mtimeMs }
-  } catch {
-    return null
-  }
+/** Stream large transcripts. A failed read can still contribute lines to the display, but never to the cache. */
+async function eachJsonLine(file: string, mtime: number, totals: Totals, onLine: LineHandler): Promise<boolean> {
   const stream = nodeFs.createReadStream(file, { encoding: 'utf8' })
   fileReadCount += 1
   const lines = createInterface({ input: stream, crlfDelay: Infinity })
+  let opened = false
   try {
     for await (const text of lines) {
+      opened = true
       const trimmed = text.trim()
       if (!trimmed) continue
       let parsed: unknown
@@ -122,25 +91,34 @@ async function eachJsonLine(file: string, onLine: LineHandler): Promise<FileStam
         continue
       }
       const value = record(parsed)
-      if (value) onLine(value, stamp.mtime)
+      if (value) onLine(value, mtime)
     }
-  } catch {
-    // Keep the lines read before the unreadable part.
+  } catch (error) {
+    // Lines already counted make the totals partial, also when the file is gone by now.
+    if (opened) totals.unreadable ??= dirname(file)
+    else recordReadError(totals, error, dirname(file))
+    return false
   } finally {
     lines.close()
     stream.destroy()
   }
-  return stamp
+  return true
 }
 
 /** Largest number of transcript files kept in memory. Least recently used goes first when full. */
 export const USAGE_CACHE_MAX_FILES = 5000
 
+interface ClaudeUsageEntry {
+  tokens: number
+  day: string
+}
+
 interface ClaudeCacheEntry {
   kind: 'claude'
   size: number
   mtimeMs: number
-  days: Array<[string, number]>
+  messages: Array<[string, ClaudeUsageEntry]>
+  loose: Array<[string, number]>
   ok: boolean
 }
 
@@ -148,7 +126,7 @@ interface CodexCacheEntry {
   kind: 'codex'
   size: number
   mtimeMs: number
-  sessionTokens: number
+  days: Array<[string, number]>
   readings: LimitsReading[]
   ok: boolean
 }
@@ -199,51 +177,85 @@ function storeCacheEntry(key: string, entry: UsageCacheEntry): void {
   }
 }
 
-/** Builds the line handler that buckets one Claude transcript's tokens by day. */
-function claudeLineToDays(days: Map<string, number>): LineHandler {
+/**
+ * Builds the line handler that reads one Claude transcript. A reply is written as several lines,
+ * one per content block, each with the same message id and the usage of the whole reply so far.
+ * The largest count is the reply's count. Lines without an id are not progressive records, so
+ * each one counts on its own as before.
+ */
+function claudeLineToUsage(messages: Map<string, ClaudeUsageEntry>, loose: Array<[string, number]>): LineHandler {
   return (line, mtime) => {
     const message = record(line['message'])
     const usage = message ? record(message['usage']) : null
     if (!usage) return
     const tokens =
       num(usage['input_tokens']) + num(usage['output_tokens']) + num(usage['cache_creation_input_tokens'])
-    if (tokens <= 0) return
-    addTokens(days, dayKey(epochMs(line['timestamp']) ?? mtime), tokens)
+    const day = dayKey(epochMs(line['timestamp']) ?? mtime)
+    const id = message?.['id']
+    if (typeof id !== 'string') {
+      loose.push([day, tokens])
+      return
+    }
+    const before = messages.get(id)
+    if (!before || tokens > before.tokens) messages.set(id, { tokens, day })
   }
+}
+
+interface ClaudeFileUsage {
+  messages: Map<string, ClaudeUsageEntry>
+  loose: Array<[string, number]>
+  ok: boolean
+}
+
+function emptyClaudeFileUsage(ok: boolean): ClaudeFileUsage {
+  return { messages: new Map(), loose: [], ok }
 }
 
 /**
  * Reads one Claude transcript, using the cache when its size and modified time match.
  * An unchanged file is not opened again. A missing file drops out of the cache.
  */
-async function readClaudeFileCached(path: string): Promise<{ days: Map<string, number>; ok: boolean }> {
+async function readClaudeFileCached(path: string, totals: Totals): Promise<ClaudeFileUsage> {
   let size: number
   let mtimeMs: number
   try {
     const info = await nodeFsPromises.stat(path)
     if (!info.isFile()) {
       usageFileCache.delete(path)
-      return { days: new Map(), ok: false }
+      return emptyClaudeFileUsage(false)
     }
     size = info.size
     mtimeMs = info.mtimeMs
-  } catch {
+  } catch (error) {
+    recordReadError(totals, error, dirname(path))
     usageFileCache.delete(path)
-    return { days: new Map(), ok: false }
+    return emptyClaudeFileUsage(false)
   }
   const hit = usageFileCache.get(path)
   if (hit && hit.kind === 'claude' && hit.size === size && hit.mtimeMs === mtimeMs) {
     touchCacheEntry(path, hit)
-    return { days: new Map(hit.days), ok: hit.ok }
+    return {
+      messages: new Map(hit.messages.map(([id, entry]) => [id, { ...entry }])),
+      loose: hit.loose.map((entry) => [...entry] as [string, number]),
+      ok: hit.ok
+    }
   }
-  const days = new Map<string, number>()
-  const read = await eachJsonLine(path, claudeLineToDays(days))
+  const messages = new Map<string, ClaudeUsageEntry>()
+  const loose: Array<[string, number]> = []
+  const read = await eachJsonLine(path, mtimeMs, totals, claudeLineToUsage(messages, loose))
   if (!read) {
     usageFileCache.delete(path)
-    return { days: new Map(), ok: false }
+    return { messages, loose, ok: false }
   }
-  storeCacheEntry(path, { kind: 'claude', size, mtimeMs, days: [...days], ok: true })
-  return { days, ok: true }
+  storeCacheEntry(path, {
+    kind: 'claude',
+    size,
+    mtimeMs,
+    messages: [...messages].map(([id, entry]) => [id, { ...entry }] as [string, ClaudeUsageEntry]),
+    loose: loose.map((entry) => [...entry] as [string, number]),
+    ok: true
+  })
+  return { messages, loose, ok: true }
 }
 
 /**
@@ -251,34 +263,43 @@ async function readClaudeFileCached(path: string): Promise<{ days: Map<string, n
  * A changed file is read again in full. A missing file drops out of the cache.
  */
 async function readCodexFileCached(
-  path: string
-): Promise<{ sessionTokens: number; readings: LimitsReading[]; ok: boolean }> {
+  path: string,
+  modifiedSince: number,
+  totals: Totals
+): Promise<{ days: Map<string, number>; readings: LimitsReading[]; ok: boolean }> {
   let size: number
   let mtimeMs: number
   try {
     const info = await nodeFsPromises.stat(path)
-    if (!info.isFile()) {
+    if (!info.isFile() || info.mtimeMs < modifiedSince) {
       usageFileCache.delete(path)
-      return { sessionTokens: 0, readings: [], ok: false }
+      return { days: new Map(), readings: [], ok: false }
     }
     size = info.size
     mtimeMs = info.mtimeMs
-  } catch {
+  } catch (error) {
+    recordReadError(totals, error, dirname(path))
     usageFileCache.delete(path)
-    return { sessionTokens: 0, readings: [], ok: false }
+    return { days: new Map(), readings: [], ok: false }
   }
   const hit = usageFileCache.get(path)
   if (hit && hit.kind === 'codex' && hit.size === size && hit.mtimeMs === mtimeMs) {
     touchCacheEntry(path, hit)
-    return { sessionTokens: hit.sessionTokens, readings: hit.readings.map((r) => ({ ...r })), ok: hit.ok }
+    return { days: new Map(hit.days), readings: hit.readings.map((r) => ({ ...r })), ok: hit.ok }
   }
-  let sessionTokens = 0
+  const days = new Map<string, number>()
+  let before = 0
   const readings: LimitsReading[] = []
-  const read = await eachJsonLine(path, (line, mtime) => {
+  const read = await eachJsonLine(path, mtimeMs, totals, (line, mtime) => {
     const payload = record(line['payload'])
     const info = (payload ? record(payload['info']) : null) ?? record(line['info'])
     const total = info ? record(info['total_token_usage']) : null
-    if (total) sessionTokens = num(total['input_tokens']) + num(total['output_tokens'])
+    if (total) {
+      // The file preserves counter order even when the clock moves back.
+      const tokens = num(total['input_tokens']) + num(total['output_tokens'])
+      addTokens(days, dayKey(epochMs(line['timestamp']) ?? mtime), tokens - before)
+      before = tokens
+    }
 
     const rateLimits = (payload ? record(payload['rate_limits']) : null) ?? record(line['rate_limits'])
     const primary = rateLimits ? record(rateLimits['primary']) : null
@@ -294,22 +315,23 @@ async function readCodexFileCached(
   })
   if (!read) {
     usageFileCache.delete(path)
-    return { sessionTokens: 0, readings: [], ok: false }
+    return { days, readings, ok: false }
   }
   storeCacheEntry(path, {
     kind: 'codex',
     size,
     mtimeMs,
-    sessionTokens,
+    days: [...days],
     readings: readings.map((r) => ({ ...r })),
     ok: true
   })
-  return { sessionTokens, readings, ok: true }
+  return { days, readings, ok: true }
 }
 
-/** Claude Code transcripts, one run per transcript, bucketed by the day of each line. */
+/** Claude Code transcripts, one run per transcript, with each reply counted once across them all. */
 async function claudeTotals(sessions: SessionInfo[]): Promise<Map<AgentKind, Totals>> {
   const byAgent = new Map<AgentKind, Totals>()
+  const parts = new Map<AgentKind, { messages: Map<string, ClaudeUsageEntry>; loose: Array<[string, number]> }>()
   const seen = new Set<string>()
   for (const session of sessions) {
     const path = session.transcriptPath
@@ -317,9 +339,21 @@ async function claudeTotals(sessions: SessionInfo[]): Promise<Map<AgentKind, Tot
     seen.add(path)
     const totals = byAgent.get(session.agent) ?? makeTotals()
     byAgent.set(session.agent, totals)
-    const cached = await readClaudeFileCached(path)
-    for (const [key, value] of cached.days) addTokens(totals.days, key, value)
+    const part = parts.get(session.agent) ?? { messages: new Map<string, ClaudeUsageEntry>(), loose: [] }
+    parts.set(session.agent, part)
+    const cached = await readClaudeFileCached(path, totals)
+    for (const [id, entry] of cached.messages) {
+      const before = part.messages.get(id)
+      if (!before || entry.tokens > before.tokens) part.messages.set(id, entry)
+    }
+    part.loose.push(...cached.loose)
     if (cached.ok) totals.runs += 1
+  }
+  for (const [agent, totals] of byAgent) {
+    const part = parts.get(agent)
+    if (!part) continue
+    for (const entry of part.messages.values()) addTokens(totals.days, entry.day, entry.tokens)
+    for (const [day, tokens] of part.loose) addTokens(totals.days, day, tokens)
   }
   return byAgent
 }
@@ -333,12 +367,19 @@ interface LimitsReading {
   weeklyResetsAt: number | null
 }
 
-/**
- * Codex rollout files across every month covering the 14-day chart window, one run per file in
- * the current month. Days from an earlier month contribute to the chart window (and live limits)
- * without inflating the current month's run count or token total. The last token count in a file
- * is that session's total.
- */
+async function subdirectories(dir: string, pattern: RegExp, totals: Totals): Promise<string[]> {
+  try {
+    return (await nodeFsPromises.readdir(dir, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && pattern.test(entry.name))
+      .map((entry) => entry.name)
+      .sort()
+  } catch (error) {
+    recordReadError(totals, error, dir)
+    return []
+  }
+}
+
+// A resumed session keeps its original folder. Count runs by start month, usage by event day.
 async function codexTotals(codexHome: string, now: number): Promise<{ totals: Totals; readings: LimitsReading[] }> {
   const totals = makeTotals()
   const readings: LimitsReading[] = []
@@ -348,45 +389,48 @@ async function codexTotals(codexHome: string, now: number): Promise<{ totals: To
   const currentMonth = String(today.getMonth() + 1).padStart(2, '0')
   const currentPrefix = `${currentYear}-${currentMonth}`
 
-  const monthPrefixes = new Set<string>([currentPrefix])
-  for (const key of windowKeys) monthPrefixes.add(key.slice(0, 7))
+  const start = new Date(now)
+  start.setHours(0, 0, 0, 0)
+  start.setDate(start.getDate() - DAILY_DAYS + 1)
+  if (start.getMonth() === today.getMonth()) start.setDate(1)
+  const sessions = join(codexHome, 'sessions')
+  const monthPrefixes: string[] = []
+  for (const year of await subdirectories(sessions, /^\d{4}$/, totals)) {
+    for (const month of await subdirectories(join(sessions, year), /^\d{2}$/, totals)) {
+      if (`${year}-${month}` <= currentPrefix) monthPrefixes.push(`${year}-${month}`)
+    }
+  }
 
-  for (const monthPrefix of [...monthPrefixes].sort()) {
+  for (const monthPrefix of monthPrefixes) {
     const [year, month] = monthPrefix.split('-') as [string, string]
     const isCurrentMonth = monthPrefix === currentPrefix
-    const monthDir = join(codexHome, 'sessions', year, month)
-
-    let dayNames: string[]
-    try {
-      const entries = await nodeFsPromises.readdir(monthDir, { withFileTypes: true })
-      dayNames = entries
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name)
-        .sort()
-    } catch {
-      continue
-    }
-
+    const monthDir = join(sessions, year, month)
+    const dayNames = await subdirectories(monthDir, /^\d{1,2}$/, totals)
     const currentPaths = new Set<string>()
     for (const dayName of dayNames) {
       const key = `${year}-${month}-${dayName.padStart(2, '0')}`
-      if (!isCurrentMonth && !windowKeys.has(key)) continue
+      const historical = !isCurrentMonth && !windowKeys.has(key)
       let files: string[]
       try {
         files = (await nodeFsPromises.readdir(join(monthDir, dayName)))
           .filter((name) => name.startsWith('rollout-') && name.endsWith('.jsonl'))
           .sort()
-      } catch {
+      } catch (error) {
+        recordReadError(totals, error, join(monthDir, dayName))
         continue
       }
       for (const name of files) {
         const full = join(monthDir, dayName, name)
         currentPaths.add(full)
-        const cached = await readCodexFileCached(full)
-        if (!cached.ok) continue
-        if (isCurrentMonth) totals.runs += 1
-        addTokens(totals.days, key, cached.sessionTokens)
-        for (const reading of cached.readings) readings.push({ ...reading })
+        // Avoid opening old transcripts unless the file changed during the reporting period.
+        const cached = await readCodexFileCached(full, historical ? start.getTime() : 0, totals)
+        if (cached.ok && isCurrentMonth) totals.runs += 1
+        for (const [day, tokens] of cached.days) {
+          if (day.startsWith(currentPrefix) || windowKeys.has(day)) addTokens(totals.days, day, tokens)
+        }
+        for (const reading of cached.readings) {
+          if (!historical || reading.seenAt >= start.getTime()) readings.push({ ...reading })
+        }
       }
     }
     // Files that are gone drop out of the cache.
@@ -419,15 +463,17 @@ function toAgentUsage(agent: AgentKind, totals: Totals, now: number): AgentUsage
 
 /**
  * Adds up tokens per agent and reads Codex's live limits from the files on this computer. Nothing
- * here calls a provider: an unreadable or missing file is skipped, never thrown.
+ * here calls a provider. Read errors flag partial totals without breaking the display.
  */
 export async function readUsage(deps: UsageDeps): Promise<UsageSummary> {
   const now = deps.now ? deps.now() : Date.now()
   const agents: AgentUsage[] = []
   const limits: LiveLimits[] = []
+  const unreadable: Partial<Record<AgentKind, string>> = {}
   try {
     for (const [agent, totals] of await claudeTotals(deps.sessions())) {
-      if (totals.runs > 0) agents.push(toAgentUsage(agent, totals, now))
+      if (totals.unreadable) unreadable[agent] = totals.unreadable
+      if (totals.runs > 0 || totals.days.size > 0) agents.push(toAgentUsage(agent, totals, now))
     }
     const ownHome = resolve(deps.home(), '.codex')
     const codex = await codexTotals(ownHome, now)
@@ -435,10 +481,19 @@ export async function readUsage(deps: UsageDeps): Promise<UsageSummary> {
     // stay those of the computer's own sign-in.
     for (const dir of new Set((deps.codexHomes?.() ?? []).map((d) => resolve(d)))) {
       if (dir === ownHome) continue
+      // A new account may have no sessions yet, but saving the sign-in creates its home.
+      try {
+        await nodeFsPromises.access(dir)
+      } catch {
+        codex.totals.unreadable ??= dir
+        continue
+      }
       const saved = await codexTotals(dir, now)
+      codex.totals.unreadable ??= saved.totals.unreadable
       codex.totals.runs += saved.totals.runs
       for (const [key, tokens] of saved.totals.days) addTokens(codex.totals.days, key, tokens)
     }
+    if (codex.totals.unreadable) unreadable['codex'] = codex.totals.unreadable
     if (codex.totals.runs > 0 || codex.totals.days.size > 0) {
       agents.push(toAgentUsage('codex', codex.totals, now))
     }
@@ -457,8 +512,9 @@ export async function readUsage(deps: UsageDeps): Promise<UsageSummary> {
       })
     }
   } catch {
-    return { agents: [], limits: [], checkedAt: now }
+    return { agents: [], limits: [], checkedAt: now, incomplete: ['claude', 'codex'] }
   }
   agents.sort((a, b) => AGENT_ORDER.indexOf(a.agent) - AGENT_ORDER.indexOf(b.agent))
-  return { agents, limits, checkedAt: now }
+  const incomplete = Object.keys(unreadable) as AgentKind[]
+  return { agents, limits, checkedAt: now, ...(incomplete.length ? { incomplete, unreadable } : {}) }
 }

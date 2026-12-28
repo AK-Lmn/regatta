@@ -2,10 +2,11 @@
 
 import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, shell, systemPreferences } from 'electron'
 import { spawn } from 'node:child_process'
+import { readlinkSync, symlinkSync, unlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { EventChannels, InvokeChannels, SendChannels } from '../shared/ipc'
+import { INVOKE_CHANNELS, type EventChannels, type InvokeChannels, type SendChannels } from '../shared/ipc'
 import type { DetectedAgent, SessionStatus } from '../shared/types'
-import { detectAgents } from './agents'
+import { detectAgents, oneAtATime } from './agents'
 import { cleanEnv, findOnPath, loadShellEnv, stripRepoRoutingFromProcess } from './env'
 import { listDir, readFile, writeFile } from './files'
 import { createWorktree, gitStatus, worktreesDir } from './git'
@@ -83,6 +84,42 @@ function quitEngine(engine: object): Promise<void> {
 
 const renderJobFile = renderJobFromArgv(process.argv)
 if (!renderJobFile) registerVideoScheme()
+/** What a second start tells the copy that is open already. */
+interface SecondStart {
+  /** The full path of the project it was to open, if any. */
+  project?: string
+}
+function askForLock(): boolean {
+  const project = process.env['REGATTA_CWD']
+  return app.requestSingleInstanceLock({ project: project ? resolve(project) : undefined } satisfies SecondStart)
+}
+/** Whether the lock names another program that runs. It is a link to "<computer>-<process id>", and a crash leaves it behind. */
+function otherCopyRuns(): boolean {
+  try {
+    const pid = Number(readlinkSync(join(app.getPath('userData'), 'SingletonLock')).split('-').pop())
+    return pid > 0 && pid !== process.pid && process.kill(pid, 0)
+  } catch {
+    return false
+  }
+}
+/** Whether the app data folder takes a link, which is what the lock is. */
+function lockCanBeMade(): boolean {
+  const link = join(app.getPath('userData'), `lock-test-${process.pid}`)
+  try {
+    symlinkSync('x', link)
+    unlinkSync(link)
+    return true
+  } catch {
+    return false
+  }
+}
+// One app data folder belongs to one copy, or both would overwrite each other's settings and run the same schedules. A
+// second start hands over to the first and ends before it reads or writes the app data. Copies with other app data can run
+// beside it, and a render process has its own.
+// Electron also says no when the lock cannot be made, for example on a full disk. Only then Regatta opens without one, unless
+// the lock names a program that runs: two copies are possible then, a Regatta that never opens is worse. That no other copy
+// can be seen is not enough: of two that start at the same moment, one can delete the lock of the other and still get a no.
+const isFirst = Boolean(renderJobFile) || askForLock() || (!lockCanBeMade() && !otherCopyRuns())
 
 let win: BrowserWindow | null = null
 let shellEnv: Record<string, string> = cleanEnv(process.env)
@@ -96,11 +133,29 @@ function send<K extends keyof EventChannels>(channel: K, payload: EventChannels[
   }
 }
 
+const handlers = new Map<string, (...args: unknown[]) => unknown>()
+
+/**
+ * Answers the window from the moment it opens. The login shell and the agents take up to a few seconds to say who they are;
+ * until `started` everything the window asks for waits, so no pane starts in the wrong environment and no agent is called
+ * missing. Only `atOnce` is answered before that.
+ */
+function answer(started: Promise<void>, atOnce: (keyof InvokeChannels)[]): void {
+  for (const channel of INVOKE_CHANNELS) {
+    ipcMain.handle(channel, async (_event, ...args) => {
+      if (!atOnce.includes(channel)) await started
+      const fn = handlers.get(channel)
+      if (!fn) throw new Error(`Nothing answers ${channel}.`)
+      return fn(...args)
+    })
+  }
+}
+
 function handle<K extends keyof InvokeChannels>(
   channel: K,
   fn: (...args: Parameters<InvokeChannels[K]>) => ReturnType<InvokeChannels[K]> | Promise<ReturnType<InvokeChannels[K]>>
 ): void {
-  ipcMain.handle(channel, (_event, ...args) => fn(...(args as Parameters<InvokeChannels[K]>)))
+  handlers.set(channel, (...args) => fn(...(args as Parameters<InvokeChannels[K]>)))
 }
 
 function listen<K extends keyof SendChannels>(channel: K, fn: (...args: Parameters<SendChannels[K]>) => void): void {
@@ -135,12 +190,63 @@ function createWindow(): void {
   else win.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+/** Brings the window to the front, also when it is minimised, hidden or closed. */
+function showWindow(): void {
+  if (!win || win.isDestroyed()) return createWindow()
+  if (process.platform === 'darwin') app.show()
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+  app.focus({ steal: true })
+}
+
+/** The window is open but nothing would ever answer it, so say what went wrong and end, with whatever has already begun. */
+async function startFailed(err: unknown): Promise<void> {
+  console.error('Regatta could not start:', err)
+  const reason = err instanceof Error ? err.message : String(err)
+  dialog.showErrorBox('Regatta could not start', `${reason}\n\nOpen it again. If this keeps happening, report it with the text above at github.com/draarivpatel-ui/regatta/issues.`)
+  await stopAllGroups(2000).catch(() => null)
+  app.exit(1)
+}
+
 if (renderJobFile) runRenderJob(renderJobFile)
-else app.whenReady().then(async () => {
+else if (!isFirst) {
+  console.log('Regatta is open already with the same app data, so its window comes to the front. To run both, set REGATTA_USER_DATA to another folder.')
+  app.exit(0)
+} else app.whenReady().then(async () => {
+  if (!app.hasSingleInstanceLock()) console.error('The app data folder cannot be locked, so nothing keeps a second Regatta from opening beside this one.')
   const settings = new SettingsStore(app.getPath('userData'))
   const defaultRoot = process.env['REGATTA_CWD'] || app.getPath('home')
   if (process.env['REGATTA_CWD']) settings.setWorkspace(process.env['REGATTA_CWD'])
   const root = (): string => settings.workspace(defaultRoot).root
+
+  // The theme is known already: without it a light window would open dark.
+  handle('prefs:get', () => settings.prefs())
+  let started = (): void => undefined
+  answer(new Promise((resolve) => (started = resolve)), ['prefs:get'])
+
+  // The window's loaders are chosen when its page first commits, so the video address must already be there.
+  const videoResources = app.isPackaged ? join(process.resourcesPath, 'video') : join(app.getAppPath(), 'resources', 'video')
+  let videoFolderOf: (id: string) => string | null = () => null
+  handleVideoProtocol((id) => videoFolderOf(id), videoResources)
+
+  buildMenu((command) => send('app:command', { command }))
+  createWindow()
+
+  let shutdown: 'none' | 'running' | 'done' = 'none'
+  let again = false
+  app.on('second-instance', (_event, _args, _folder, start) => {
+    const { project } = (start ?? {}) as SecondStart
+    if (project) {
+      settings.setWorkspace(project)
+      send('workspace:changed', settings.workspace(defaultRoot))
+    }
+    if (shutdown === 'none') return showWindow()
+    // This copy is about to end, so it opens once more after that. The next one gets the variables of this one.
+    if (project) process.env['REGATTA_CWD'] = project
+    if (!again) app.relaunch()
+    again = true
+  })
 
   shellEnv = await loadShellEnv()
   agents = await detectAgents(shellEnv, { includeFake: isTest, appPath: app.getAppPath() })
@@ -175,7 +281,10 @@ else app.whenReady().then(async () => {
     if (channel === 'session:removed') lastStatus.delete((payload as EventChannels['session:removed']).id)
   }
 
+  // A copy with app data of its own keeps its checkpoints there, so that no two copies ever write one store.
+  const ownCheckpoints = process.env['REGATTA_USER_DATA'] ? join(app.getPath('userData'), 'checkpoints') : null
   const checkpoints = new Checkpoints({
+    ...(ownCheckpoints ? { baseDir: () => ownCheckpoints } : {}),
     emitChanged: (sessionId) => send('checkpoints:changed', { sessionId }),
     log: (message) => console.error(`[checkpoints] ${message}`)
   })
@@ -209,8 +318,10 @@ else app.whenReady().then(async () => {
     workspaceRoot: root,
     emit,
     quietAfterSec: () => settings.prefs().quietAfterSec,
-    createWorktree: (name) => createWorktree(root(), name),
+    createWorktree: (name, project) => createWorktree(project, name),
     steps: {
+      prepare: (id, cwd) => void checkpoints.prepare(id, cwd),
+      release: (id) => checkpoints.release(id),
       // The step start is awaited by the session before it delivers submitted input, so it must settle
       // either way. Failures are logged and kept as failed steps in the history by the checkpoint store.
       start: (id, agent, cwd, label) =>
@@ -225,6 +336,7 @@ else app.whenReady().then(async () => {
   // The budget guard needs the sessions (for Usage), so it comes after them, and before every engine that runs
   // agents headless. Usage is read lazily, when a run starts or states are asked for.
   const budgets = new BudgetGuard({
+    isQuitting: () => shutdown !== 'none',
     dataDir: app.getPath('userData'),
     usage: () => readUsage({ sessions: () => s.list(), home: () => app.getPath('home'), codexHomes: () => accounts.codexHomes() }),
     agentName: (agent) => agents.find((a) => a.kind === agent)?.name ?? agent,
@@ -258,6 +370,7 @@ else app.whenReady().then(async () => {
   const chat = new ChatEngine({
     skills: () => skills.list(),
     accountEnv: (agent, account) => accounts.envFor(agent, account),
+    resolveAccount: (agent, account) => accounts.resolve(agent, account),
     extraArgs: (agent) => agentTools.argsFor(agent),
     dataDir: app.getPath('userData'),
     root,
@@ -306,7 +419,7 @@ else app.whenReady().then(async () => {
       start: (id, agent, cwd, label) => checkpoints.stepStart(id, agent, cwd, label),
       end: (id) => checkpoints.stepEnd(id),
       list: (id) => checkpoints.list(id),
-      rollback: (stepId) => checkpoints.rollback(stepId)
+      rollback: (stepId, deleteAll, retry) => checkpoints.rollback(stepId, deleteAll, retry)
     },
     detectChecks: (cwd) => detectChecks(cwd),
     runChecks: (specs, cwd, env, opts) => runChecks(specs, cwd, env, opts),
@@ -340,10 +453,18 @@ else app.whenReady().then(async () => {
     if (/^https?:\/\//.test(url)) await shell.openExternal(url)
   })
   handle('agents:list', () => agents)
-  handle('agents:rescan', async () => {
-    agents = await detectAgents(shellEnv, { includeFake: isTest, appPath: app.getAppPath() })
-    return agents
-  })
+  handle(
+    'agents:rescan',
+    oneAtATime(async () => {
+      let problem: string | null = null
+      // An installer may have put its folder on the PATH after Regatta started.
+      shellEnv = await loadShellEnv(shellEnv, () => {
+        problem = 'Your login shell could not be read, so an agent you just installed can be missing here.'
+      })
+      agents = await detectAgents(shellEnv, { includeFake: isTest, appPath: app.getAppPath() })
+      return { agents, problem }
+    })
+  )
   handle('session:create', (opts) => s.create(opts))
   handle('session:list', () => s.list())
   handle('session:snapshot', (id) => s.snapshot(id))
@@ -407,7 +528,6 @@ else app.whenReady().then(async () => {
   handle('git:log', (cwd, limit) => gitLog(gitCwd(cwd), limit))
   handle('git:worktrees', (cwd) => gitWorktrees(gitCwd(cwd)))
   handle('worktree:create', (name) => createWorktree(root(), name))
-  handle('prefs:get', () => settings.prefs())
   handle('prefs:set', (patch) => {
     const prefs = settings.setPrefs(patch)
     anywhereRef?.apply(prefs)
@@ -422,7 +542,9 @@ else app.whenReady().then(async () => {
   handle('heats:discard', (id) => heats.discard(id))
   handle('heats:continue', (id) => heats.continue(id))
   handle('checkpoints:list', (sessionId) => checkpoints.list(sessionId))
-  handle('checkpoints:rollback', (stepId) => checkpoints.rollback(stepId))
+  handle('checkpoints:project', (cwd) => checkpoints.project(cwd))
+  handle('checkpoints:preview', (stepId) => checkpoints.preview(stepId))
+  handle('checkpoints:rollback', (stepId, deleteAll, agreed) => checkpoints.rollback(stepId, deleteAll === true, false, agreed))
   handle('checkpoints:redo', (stepId) => checkpoints.redo(stepId))
   handle('chat:list', () => chat.list())
   handle('chat:create', (opts) => chat.create(opts))
@@ -454,7 +576,7 @@ else app.whenReady().then(async () => {
   handle('relay:cancel', (id) => relay.cancel(id))
   handle('relay:continueIn', (id, agent) => relay.continueIn(id, agent))
   handle('usage:summary', () => readUsage({ sessions: () => s.list(), home: () => app.getPath('home'), codexHomes: () => accounts.codexHomes() }))
-  handle('night:state', () => night.state())
+  handle('night:state', () => night.getState())
   handle('night:addTask', (task) => night.addTask(task))
   handle('night:removeTask', (id) => night.removeTask(id))
   handle('night:schedule', (startAt) => night.schedule(startAt))
@@ -465,7 +587,7 @@ else app.whenReady().then(async () => {
   const storageDeps: StorageDeps = {
     dataDir: app.getPath('userData'),
     worktreesDir: worktreesDir(),
-    checkpointsDir: join(app.getPath('home'), '.regatta', 'checkpoints'),
+    checkpointsDir: ownCheckpoints ?? join(app.getPath('home'), '.regatta', 'checkpoints'),
     accountsDir: accounts.root(),
     inUse: () =>
       [
@@ -499,7 +621,6 @@ else app.whenReady().then(async () => {
     shell.showItemInFolder(path)
   })
   handle('about:licenses', () => licenseNotices(app.getAppPath()))
-  const videoResources = app.isPackaged ? join(process.resourcesPath, 'video') : join(app.getAppPath(), 'resources', 'video')
   const video = new VideoEngine({
     dataDir: app.getPath('userData'),
     resourcesDir: videoResources,
@@ -541,7 +662,7 @@ else app.whenReady().then(async () => {
     emit: (v) => send('video:changed', v),
     emitRemoved: (id) => send('video:removed', { id })
   })
-  handleVideoProtocol((id) => video.folderOf(id), videoResources)
+  videoFolderOf = (id) => video.folderOf(id)
   handle('video:list', () => video.list())
   handle('video:create', (opts) => video.create(opts))
   handle('video:remove', (id) => video.remove(id))
@@ -638,7 +759,7 @@ else app.whenReady().then(async () => {
       workspace: () => settings.workspace(defaultRoot),
       gitStatus: () => gitStatus(root()),
       sessions: () => s.list(),
-      output: (id) => s.snapshot(id),
+      output: (id) => s.snapshot(id).data,
       crew: () => chat.teammates(),
       search: (query) => runSearch(root(), query, shellEnv),
       heats: () => heats.list()
@@ -694,13 +815,11 @@ else app.whenReady().then(async () => {
     return info ? readThread(info, app.getPath('home')) : []
   })
   if (isTest) handle('test:hook', (id, event, payload) => s.onHook(id, event, payload))
-  buildMenu((command) => send('app:command', { command }))
   listen('session:write', (id, data) => s.write(id, data))
   listen('session:resize', (id, cols, rows) => s.resize(id, cols, rows))
 
   // 'running' while engines and their process groups are being stopped; every quit request in that time
   // is held, or a second Cmd+Q would end the app before the groups are gone. 'done' lets the last one through.
-  let shutdown: 'none' | 'running' | 'done' = 'none'
   app.on('before-quit', (event) => {
     if (shutdown === 'done') return
     event.preventDefault()
@@ -716,16 +835,17 @@ else app.whenReady().then(async () => {
     // First the engines stop starting new work (a check begun now would outlive the app). Then their
     // agents and checks, which run in their own process groups, are stopped (SIGTERM, then SIGKILL after
     // 2 seconds), and the app quits once they are gone, or after 6 seconds at most.
-    const closing = Promise.allSettled([heats, night, flows, spotfix, chat, video].map((engine) => quitEngine(engine)))
+    const closing = Promise.allSettled([heats, night, flows, spotfix, chat, video, checkpoints].map((engine) => quitEngine(engine)))
     const settled = Promise.all([closing, stopAllGroups(2000).catch(() => null)])
     const limit = new Promise((done) => setTimeout(done, 6000))
     void Promise.race([settled, limit]).finally(() => {
       shutdown = 'done'
+      checkpoints.stop()
       app.quit()
     })
   })
 
-  createWindow()
-})
+  started()
+}).catch(startFailed)
 
 if (!renderJobFile) app.on('window-all-closed', () => app.quit())

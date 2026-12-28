@@ -69,6 +69,7 @@ async function pick(win, id, expectedBg) {
     expectedBg,
     { timeout: 8000 }
   )
+  await win.locator(`[data-testid=${id}][aria-pressed=true]`).waitFor({ timeout: 8000 })
 }
 
 export default async function themes() {
@@ -104,6 +105,12 @@ export default async function themes() {
     await win.waitForSelector('.term-host .xterm-scrollable-element', { timeout: 8000 })
     const bg = await terminalBackground(win)
     t.check('the xterm viewport takes the Paper terminal background', bg === PAPER_TERM, bg)
+    // Codex is almost white in the dark themes.
+    await win.click('[data-testid=new-pane-button]')
+    const badge = win.locator('[data-testid=new-pane-menu] span', { hasText: /^Cx$/ }).last()
+    const color = await badge.evaluate((el) => getComputedStyle(el).color)
+    t.check('an agent badge takes its color for light themes', color === 'rgb(78, 85, 101)', color)
+    await win.keyboard.press('Escape')
     await shot(win, t, '02-paper-terminal')
   })
 

@@ -62,6 +62,9 @@ export function SlideOver({ title, subtitle, onClose, children, footer, width = 
   return (
     <div className="fixed inset-0 top-[50px] z-30 flex justify-end bg-black/25 animate-fade-in" onMouseDown={onClose}>
       <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label={typeof title === 'string' ? title : undefined}
         data-testid={testId}
         style={{ width }}
         onMouseDown={(e) => e.stopPropagation()}

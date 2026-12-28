@@ -21,7 +21,7 @@ export interface TurnArgs {
 function claudeArgs(opts: TurnArgs): string[] {
   const args = [
     '-p',
-    opts.text,
+    promptArg(opts.text),
     '--output-format',
     'stream-json',
     '--verbose',
@@ -40,10 +40,11 @@ function claudeArgs(opts: TurnArgs): string[] {
 function codexArgs(opts: TurnArgs): string[] {
   const args = ['exec']
   if (opts.reasoning) args.push('-c', `model_reasoning_effort=${opts.reasoning}`)
-  if (opts.sessionId) args.push('resume', opts.sessionId)
   args.push('--json', '-s', opts.access === 'read' ? 'read-only' : 'workspace-write')
   if (opts.model) args.push('--model', opts.model)
-  args.push(withInstructions(opts.text, opts.instructions))
+  // The sandbox belongs to exec. The resume subcommand does not accept -s.
+  if (opts.sessionId) args.push('resume', opts.sessionId)
+  args.push(promptArg(withInstructions(opts.text, opts.instructions)))
   return args
 }
 
@@ -57,6 +58,14 @@ function fakeArgs(opts: TurnArgs): string[] {
 /** CLIs without a system prompt flag read the crew member's instructions as part of the request. */
 function withInstructions(text: string, instructions: string | null | undefined): string {
   return instructions ? `${instructions}\n\n${text}` : text
+}
+
+/**
+ * The request as one command line word. A CLI reads a word that starts with a dash as an option, so a
+ * request such as "- fix the login" gets a space in front.
+ */
+export function promptArg(text: string): string {
+  return text.startsWith('-') ? ` ${text}` : text
 }
 
 /** The arguments after the agent's own leading arguments (the test agent's script path, for example). */

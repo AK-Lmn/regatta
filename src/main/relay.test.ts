@@ -136,9 +136,84 @@ describe('detectLimit: reset times', () => {
   it('does not invent a reset out of the size of the limit', () => {
     expect(detectLimit('5-hour limit reached', NOW)?.resetsAt).toBeNull()
   })
+
+  it('reads a weekday and clock time as the next such day', () => {
+    expect(detectLimit("You've hit your weekly limit. resets Mon 12:00am", NOW)?.resetsAt).toBe(new Date(2026, 9, 19, 0, 0, 0, 0).getTime())
+  })
+
+  it('reads a month and day in a named time zone as the next such day', () => {
+    const found = detectLimit("You've hit your weekly limit. resets Sep 18 at 3am (America/Los_Angeles)", NOW)
+    expect(found?.resetsAt).toBe(Date.UTC(2027, 8, 18, 10, 0, 0, 0))
+  })
+
+  it('reads a month and day without a year in local time', () => {
+    expect(detectLimit("You've hit your weekly limit. Resets Oct 20, 5pm", NOW)?.resetsAt).toBe(new Date(2026, 9, 20, 17, 0, 0, 0).getTime())
+  })
+
+  it('reads a full date in local time', () => {
+    expect(detectLimit('usage limit reached. Try again at Oct 20th, 2026 3:15 PM', NOW)?.resetsAt).toBe(new Date(2026, 9, 20, 15, 15, 0, 0).getTime())
+  })
+
+  it('gives no time for a date it cannot read or one already past', () => {
+    expect(detectLimit('usage limit reached. resets Oct 99, 5pm', NOW)?.resetsAt).toBeNull()
+    expect(detectLimit('usage limit reached. Try again at Oct 20th, 2020 3:15 PM', NOW)?.resetsAt).toBeNull()
+    expect(detectLimit('usage limit reached. resets Sep 18 at 3am (Nowhere/Such_Place)', NOW)?.resetsAt).toBeNull()
+  })
+})
+
+describe('detectLimit: a wait or a date the clock time alone does not tell', () => {
+  const at = (text: string): number | null | undefined => detectLimit(`usage limit reached. ${text}`, NOW)?.resetsAt
+  const DAY = 24 * HOUR
+
+  it('counts the days and weeks of a wait', () => {
+    expect(at('Try again in 3 days 4 hours 12 minutes.')).toBe(NOW + 3 * DAY + 4 * HOUR + 12 * MINUTE)
+    expect(at('Try again in 3 days and 4 hours.')).toBe(NOW + 3 * DAY + 4 * HOUR)
+    expect(at('resets in 2d5h')).toBe(NOW + 2 * DAY + 5 * HOUR)
+    expect(at('Try again in 6 days.')).toBe(NOW + 6 * DAY)
+    expect(at('resets in 1 week')).toBe(NOW + 7 * DAY)
+  })
+
+  it('does not take the size of the limit for the wait', () => {
+    expect(detectLimit('5 hour limit reached, try again in 20 minutes', NOW)?.resetsAt).toBe(NOW + 20 * MINUTE)
+  })
+
+  it('reads a date written behind the clock time', () => {
+    const expected = new Date(2026, 9, 20, 17, 0, 0, 0).getTime()
+    for (const text of [
+      'resets 5pm on Oct 20',
+      'resets 5:00 PM on Oct 20, 2026',
+      'resets at 17:00, October 20th 2026',
+      'resets 17:00 on 20 Oct 2026',
+      'resets 5pm 20 Oct',
+      'resets 5pm on Tuesday'
+    ]) {
+      expect(at(text), text).toBe(expected)
+    }
+    expect(at('resets 11:30pm tomorrow')).toBe(new Date(2026, 9, 15, 23, 30, 0, 0).getTime())
+    expect(at('resets 5pm on Oct 20 (America/Los_Angeles)')).toBe(Date.UTC(2026, 9, 21, 0, 0, 0, 0))
+    expect(at('resets 5pm on Oct 20, 2025')).toBeNull()
+  })
+
+  it('reads UTC behind the time, and gives no time for a zone it does not know', () => {
+    expect(at('resets Oct 20, 5pm UTC')).toBe(Date.UTC(2026, 9, 20, 17, 0, 0, 0))
+    expect(at('resets 17:00 GMT on Oct 20')).toBe(Date.UTC(2026, 9, 20, 17, 0, 0, 0))
+    expect(at('resets 5pm EST')).toBeNull()
+  })
 })
 
 describe('formatResetTime', () => {
+  it('says the day when the time is a day or more away', () => {
+    expect(formatResetTime(new Date(2026, 9, 20, 17, 0).getTime(), NOW)).toMatch(/20/)
+    expect(formatResetTime(new Date(2026, 9, 15, 3, 0).getTime(), NOW)).not.toMatch(/15/)
+  })
+
+  it('does not take the length of a turn or of a command for the wait', () => {
+    const weekly = "You've hit your weekly limit. Resets Oct 20, 5pm"
+    const expected = new Date(2026, 9, 20, 17, 0, 0, 0).getTime()
+    expect(detectLimit(`${weekly}\n\nBaked for 12m 3s\n\n>`, NOW)?.resetsAt).toBe(expected)
+    expect(detectLimit(`Ran the tests in 3m\n${weekly}\n>`, NOW)?.resetsAt).toBe(expected)
+  })
+
   it('writes a wall clock time', () => {
     expect(formatResetTime(new Date(2026, 9, 14, 18, 30).getTime())).toContain('6:30')
     expect(formatResetTime(new Date(2026, 9, 14, 0, 5).getTime())).toContain('12:05')

@@ -132,7 +132,6 @@ describe('tail', () => {
 
 describe('runCheck', () => {
   const done: CheckSpec = { name: 'done', command: 'test -f DONE.txt', kind: 'required' }
-  const guard: CheckSpec = { name: 'guard', command: 'test -f GUARD.txt', kind: 'guard' }
 
   it('passes and fails with the exit code of the command', async () => {
     const dir = temp()
@@ -146,6 +145,11 @@ describe('runCheck', () => {
     expect(passing.passed).toBe(true)
     expect(passing.exitCode).toBe(0)
     expect(passing.durationMs).toBeGreaterThanOrEqual(0)
+  })
+
+  it('keeps a letter whole when its bytes arrive in two pieces', async () => {
+    const result = await runShell("printf 'caf\\303'; sleep 0.2; printf '\\251'", { cwd: tmpdir(), env: { PATH: process.env['PATH'] ?? '' } })
+    expect(result.output).toBe('caf\u00e9')
   })
 
   it('runs in the folder it is given with the environment it is given', async () => {
@@ -224,20 +228,35 @@ function pidIn(dir: string): number {
 describe('stopping a command', () => {
   it('leaves no child alive after a timeout', async () => {
     const dir = temp()
-    const result = await runShell('sleep 300 & echo $! > child.pid; wait', { cwd: dir, env: ENV, timeoutMs: 300 })
+    const running = runShell('sleep 300 & echo $! > child.pid; wait', { cwd: dir, env: ENV, timeoutMs: 5000 })
+    // Wait for the child to exist, however long this machine takes to start a shell; the timeout is only a ceiling.
+    for (let i = 0; i < 200 && !(existsSync(join(dir, 'child.pid')) && readFileSync(join(dir, 'child.pid'), 'utf8').trim()); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const pid = pidIn(dir)
+    expect(alive(pid)).toBe(true)
+    const result = await running
     expect(result.timedOut).toBe(true)
     expect(result.code).toBeNull()
-    const pid = pidIn(dir)
     expect(await gone(pid)).toBe(true)
   }, 30000)
 
   it('kills a child that ignores SIGTERM after the grace period, and only then resolves', async () => {
     const dir = temp()
     const started = Date.now()
-    const result = await runShell('trap "" TERM; sleep 300 & echo $! > child.pid; wait', { cwd: dir, env: ENV, timeoutMs: 300 })
+    const running = runShell('trap "" TERM; sleep 300 & echo $! > child.pid; wait', { cwd: dir, env: ENV, timeoutMs: 4000 })
+    // Wait for the child to exist, however long this machine takes to start a shell; the timeout is only a ceiling.
+    for (let i = 0; i < 150 && !(existsSync(join(dir, 'child.pid')) && readFileSync(join(dir, 'child.pid'), 'utf8').trim()); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const pid = pidIn(dir)
+    expect(alive(pid)).toBe(true)
+    const result = await running
     expect(result.timedOut).toBe(true)
-    expect(Date.now() - started).toBeGreaterThanOrEqual(3000)
-    expect(await gone(pidIn(dir), 2000)).toBe(true)
+    // The grace period is 3000 ms (KILL_GRACE_MS). The bound sits between the timeout and timeout + grace,
+    // so resolving before the grace period still fails, on a machine of any speed.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(6000)
+    expect(await gone(pid, 2000)).toBe(true)
   }, 30000)
 
   it('stops a check and its children when the caller cancels', async () => {
@@ -348,4 +367,13 @@ describe('a command that cannot be stopped', () => {
     const fine = await runShell('true', { cwd: dir, env: ENV })
     expect(fine.stuck).toBeUndefined()
   }, 30000)
+})
+
+describe('the tail of an output that is one very long line', () => {
+  it('is short enough to hand to the next agent on its command line', () => {
+    const kept = tail(`start${'x'.repeat(2_000_000)}\nError: the end`)
+    expect(kept.length).toBeLessThanOrEqual(16 * 1024)
+    expect(kept.startsWith('…x')).toBe(true)
+    expect(kept.endsWith('x\nError: the end')).toBe(true)
+  })
 })

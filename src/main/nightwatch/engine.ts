@@ -42,6 +42,7 @@ import {
   branchExists,
   branchTip,
   captureTarget,
+  checksEditedBetween,
   commitAll,
   commitCount,
   countTestsAt,
@@ -58,8 +59,11 @@ import {
   MergeRefused,
   provideModules,
   removeOwnedWorktree,
+  testsEditedBetween,
   trashOwnedWorktree,
-  worktreeIdentity
+  worktreeAddCreatedBranch,
+  worktreeIdentity,
+  worktreeProjectFolder
 } from '../heats/git-ops'
 import type { BranchDeletion, CapturedTarget, DiffStat, MergeOutcome, ModulesClone, OwnedWorktree, ProvidedModules, WorktreeRemoval } from '../heats/git-ops'
 import { repoLockKey, withRepoLock } from '../heats/repo-lock'
@@ -213,6 +217,7 @@ export class NightWatch {
   private readonly ownedPath: string
   private readonly runtimes = new Map<string, NightRuntime>()
   private state_: NightState = { queue: [], nights: [], keepingAwake: false }
+  private readError: Error | null = null
   /** Set by quit(): from then on nothing new is started. */
   private quitting = false
 
@@ -223,6 +228,7 @@ export class NightWatch {
   }
 
   getState(): NightState {
+    if (this.readError) throw this.readError
     return this.cloneState()
   }
 
@@ -301,11 +307,18 @@ export class NightWatch {
    * the app quit is over; a night that was scheduled gets its timer back (see resume).
    */
   private load(): void {
-    if (!existsSync(this.statePath)) return
+    const saved = this.readOwned()
+    let body: string
     try {
-      this.restore()
+      body = readFileSync(this.statePath, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') this.blockWrites('nightwatch.json')
+      return
+    }
+    try {
+      this.restore(body, saved)
     } catch {
-      // A file that cannot be understood is the same as no file: start empty, never fail to start.
+      this.blockWrites('nightwatch.json')
       for (const runtime of this.runtimes.values()) {
         for (const timer of [runtime.timer, runtime.scheduleTimer, runtime.runTimer]) if (timer) clearTimeout(timer)
       }
@@ -316,8 +329,16 @@ export class NightWatch {
     this.persist()
   }
 
-  private restore(): void {
-    const parsed = JSON.parse(readFileSync(this.statePath, 'utf8'))
+  private blockWrites(file: string): void {
+    this.readError = new Error(`Regatta could not read ${file}. Repair or restore it and restart Regatta.`)
+  }
+
+  private restore(body: string, saved: OwnedFile): void {
+    const parsed = JSON.parse(body)
+    if (!Array.isArray(parsed.queue) || !Array.isArray(parsed.nights) ||
+        !parsed.queue.every(isRecord) || !parsed.nights.every(isRecord)) {
+      throw new Error('Invalid night watch state.')
+    }
     this.state_ = {
       queue: (parsed.queue ?? []).map((t: NightTask) => ({ ...t })),
       nights: (parsed.nights ?? []).map((n: Night) => ({
@@ -326,7 +347,6 @@ export class NightWatch {
       })),
       keepingAwake: false
     }
-    const saved = this.readOwned()
     for (const night of this.state_.nights) {
       const interrupted = new Set<string>()
       if (night.status === 'running') {
@@ -346,16 +366,19 @@ export class NightWatch {
       for (const run of night.runs) {
         if (interrupted.has(run.id)) this.setVerdict(runtime, run, 'Cancelled on app quit', true)
       }
-      if (night.status === 'scheduled') this.resume(runtime)
+      if (!this.readError && night.status === 'scheduled') this.resume(runtime)
     }
   }
 
   /** Writes the state whole or not at all, so a crash in the middle of a write cannot leave half a file. */
-  private save(): void {
+  private save(queue = this.state_.queue): void {
+    if (this.readError) throw this.readError
     mkdirSync(this.deps.dataDir, { recursive: true })
     // What each night owns goes first: whenever the state names a worktree, the proof of it is already saved.
     writeAtomic(this.ownedPath, JSON.stringify(this.ownedFile(), null, 2))
-    writeAtomic(this.statePath, JSON.stringify(this.state_, null, 2))
+    writeAtomic(this.statePath, JSON.stringify({ ...this.state_, queue }, null, 2))
+    // Publish a queue edit only once it is on disk, so a failed request can be retried.
+    this.state_.queue = queue
     this.settleJournal()
   }
 
@@ -403,8 +426,11 @@ export class NightWatch {
   /** The saved record, or an empty one when there is none or it cannot be read: then nothing can be proved, and nothing is removed. */
   private readOwned(): OwnedFile {
     try {
-      return parseOwned(JSON.parse(readFileSync(this.ownedPath, 'utf8')))
-    } catch {
+      const raw = JSON.parse(readFileSync(this.ownedPath, 'utf8'))
+      if (!isRecord(raw) || !isRecord(raw['nights'])) throw new Error('Invalid night watch record.')
+      return parseOwned(raw)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') this.blockWrites('nightwatch-owned.json')
       return { version: 1, nights: {} }
     }
   }
@@ -473,7 +499,10 @@ export class NightWatch {
     if (runtime.runTimer) clearTimeout(runtime.runTimer)
     const wait = Math.max(0, runtime.night.startAt - this.now())
     // A night more than about 24 days away is waited for in steps: one longer timer would fire at once.
-    runtime.runTimer = setTimeout(() => (wait > MAX_TIMER_MS ? this.arm(runtime) : this.begin(runtime)), Math.min(wait, MAX_TIMER_MS))
+    runtime.runTimer = setTimeout(() => {
+      if (this.now() < runtime.night.startAt) this.arm(runtime)
+      else this.begin(runtime)
+    }, Math.min(wait, MAX_TIMER_MS))
     runtime.runTimer.unref()
   }
 
@@ -658,8 +687,7 @@ export class NightWatch {
       id: this.generateId(),
       createdAt: this.now()
     }
-    this.state_.queue.push(newTask)
-    this.save()
+    this.save([...this.state_.queue, newTask])
     this.emit()
     return this.cloneState()
   }
@@ -667,8 +695,7 @@ export class NightWatch {
   removeTask(id: string): NightState {
     const idx = this.state_.queue.findIndex((t) => t.id === id)
     if (idx === -1) throw new Error('That task is not in the queue.')
-    this.state_.queue.splice(idx, 1)
-    this.save()
+    this.save(this.state_.queue.filter((_, i) => i !== idx))
     this.emit()
     return this.cloneState()
   }
@@ -727,12 +754,19 @@ export class NightWatch {
       finishedAt: null
     }
 
-    this.state_.queue = []
-    this.state_.nights.unshift(night)
     const runtime = this.newRuntime(night, resolve(this.deps.worktreesDir?.() ?? defaultWorktreesDir()))
+    this.state_.nights.unshift(night)
     this.runtimes.set(nightId, runtime)
+    try {
+      this.save([])
+    } catch (err) {
+      this.state_.nights.shift()
+      this.runtimes.delete(nightId)
+      throw err
+    }
+    const count = this.state_.nights.length
     this.trimNights()
-    this.save()
+    if (this.state_.nights.length < count) this.persist()
 
     if (startAt === 'now') this.begin(runtime)
     else this.arm(runtime)
@@ -1117,6 +1151,7 @@ export class NightWatch {
     try {
       const result = await handle.done
       run.exitCode = result.exitCode
+      if (result.refused) run.refused = result.refused
       run.durationMs = result.durationMs ?? this.now() - (run.startedAt ?? this.now())
       run.tokens = result.tokens ?? run.tokens
       if (result.stuck) {
@@ -1167,6 +1202,8 @@ export class NightWatch {
     run.tip = committed
     this.persist()
     run.diff = await diffBetween(cwd, own.base, committed)
+    // What a live measurement could not read is settled by this one.
+    run.error = null
     this.touch(runtime)
 
     // Checks never run in the run's own folder, which the user can open: they run in a temporary
@@ -1195,6 +1232,8 @@ export class NightWatch {
         checksProblem = 'a check left programs running that could not be stopped, so the result cannot be trusted'
       }
       run.tests = await countTestsAt(root, committed)
+      run.testsEdited = await testsEditedBetween(root, own.base, committed)
+      run.checksEdited = await checksEditedBetween(root, runtime.prefix, run.checkSpecs, own.base, committed)
     } finally {
       await this.releaseTemporary(runtime, run, checkOwn)
     }
@@ -1208,7 +1247,7 @@ export class NightWatch {
 
   private gates(run: NightTaskRun, baseline: Baseline, timedOut: boolean, checksProblem: string | null): GateResult[] {
     const gates = evaluateGates(
-      { exitCode: run.exitCode, timedOut, diff: run.diff, checks: run.checks, tests: run.tests },
+      { exitCode: run.exitCode, timedOut, refused: run.refused, diff: run.diff, checks: run.checks, tests: run.tests, testsEdited: run.testsEdited, checksEdited: run.checksEdited },
       run.checkSpecs,
       baselineFor(baseline, run.checkSpecs),
       baseline.tests
@@ -1342,16 +1381,15 @@ export class NightWatch {
    * Git stopped while it was making a worktree, and may have made things first (a hook that fails leaves the
    * worktree it had checked out, and its branch). The folder is removed only if it is still the empty one this
    * night made; whatever is left in it is not forgotten:
-   * - a run's folder becomes the run's own, with the branch name the run was given (that branch is git's to
-   *   have made, since none was there before git started), and with the identity of the folder if it can be
+   * - a run's folder becomes the run's own, with the branch name the run was given when this call created
+   *   that branch itself, and with the identity of the folder if it can be
    *   read, none if not: then it is kept and never removed. Saved at once. The journal entry stays until a
    *   save has written the state naming them, as when a run is first given its folder, so a stop before that
    *   still finds the folder;
    * - a folder made for the baseline or the checks is left where it is, and the night says so (it holds
    *   nothing of anyone's, but it is not ours to throw away without being sure what is in it);
-   * - when no folder is left, nothing is claimed and the journal entry goes. A branch of that name may be
-   *   there, but with no folder to show that git made it for this run it could as well be someone's who
-   *   made it between the check and git: it is left alone, as it always was.
+   * - when no folder is left, nothing is claimed and the journal entry goes. A branch this call created
+   *   is left in place rather than adopted without its worktree; one somebody else made is never touched.
    * Returns the error to throw: git's own when nothing was kept, otherwise one that says what was.
    */
   private async afterFailedCreation(runtime: NightRuntime, path: string, branch: string | null, base: string, runId: string | undefined, err: unknown): Promise<unknown> {
@@ -1362,8 +1400,9 @@ export class NightWatch {
     }
     const folder = existsSync(path)
     const run = runId ? runtime.night.runs.find((r) => r.id === runId) : undefined
-    const adopt = folder && run !== undefined && branch !== null
-    // Only to say what was kept: with the folder there, a branch of that name is the one git made with it.
+    const createdHere = branch !== null && worktreeAddCreatedBranch(err)
+    const adopt = folder && run !== undefined && branch !== null && createdHere
+    // Only to say what was kept: a branch is the run's own only when the failed add created it itself.
     const made = adopt && (await branchExists(runtime.night.root, branch!))
     // From here nothing waits: the folder goes from "being made" to "the run's" (or to nobody's) in one step, so it is never in neither list.
     runtime.temporary.delete(path)
@@ -1394,9 +1433,7 @@ export class NightWatch {
    * (the one place the shared exemption looks, and Node finds it from any folder below).
    */
   private workFolder(runtime: NightRuntime, worktree: string): string {
-    const folder = runtime.prefix ? join(worktree, runtime.prefix) : worktree
-    mkdirSync(folder, { recursive: true })
-    return folder
+    return worktreeProjectFolder(worktree, runtime.prefix)
   }
 
   /**
@@ -1437,8 +1474,8 @@ export class NightWatch {
    * Retires the worktree and branch this night created for a run and has not released yet. Safe to
    * call again: a released run is forgotten, so a worktree or branch someone recreated under the
    * same name is never touched. A run worktree is moved to Regatta's trash while it is still the one
-   * we made and nothing is using it (trashOwnedWorktree), and its branch stays until Empty trash
-   * deletes it; a folder a process could not be stopped in is never removed. Callers hold the
+   * we made and nothing is using it (trashOwnedWorktree), and Empty trash checks whether it can
+   * delete the branch. A folder a process could not be stopped in is never removed. Callers hold the
    * repository lock.
    */
   private async cleanupRun(runtime: NightRuntime, run: NightTaskRun): Promise<{ worktrees: number; branches: number; kept: string[]; copies: string[] }> {
@@ -1455,11 +1492,11 @@ export class NightWatch {
         kept.push(held)
         released = false
       } else {
-        const result = await this.removeWorktree(runtime, own, `night-${run.id}`)
+        const result = await this.removeWorktree(runtime, own, run.tip ?? own.base, `night-${run.id}`)
         if (result.status === 'trashed') {
           worktrees++
           copies.push(
-            `Moved its worktree to Regatta's trash (${result.trashPath}). Its branch ${own.branch} stays until you empty the trash in Settings > Storage.`
+            `Moved its worktree to Regatta's trash (${result.trashPath}). Its branch ${own.branch} was kept. When you empty the trash in Settings > Storage, Regatta checks whether it can delete that branch.`
           )
           if (result.keepRef) {
             const name = await this.restoreName(root, run.id)
@@ -1512,9 +1549,9 @@ export class NightWatch {
     return name
   }
 
-  private async removeWorktree(runtime: NightRuntime, own: Owned, keepAs?: string): Promise<WorktreeRemoval> {
+  private async removeWorktree(runtime: NightRuntime, own: Owned, expectedBranchTip: string, keepAs: string): Promise<WorktreeRemoval> {
     try {
-      return await trashOwnedWorktree(this.record(runtime, own, false, keepAs))
+      return await trashOwnedWorktree({ ...this.record(runtime, own, false, keepAs), expectedBranchTip })
     } catch (err) {
       return { status: 'kept', reason: `${own.worktree} was kept: ${messageOf(err)}` }
     }

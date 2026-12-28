@@ -3,15 +3,21 @@
 import { create } from 'zustand'
 import type { Access, Conversation, NewConversation, Teammate } from '@shared/chat'
 import { bridge } from '../lib/bridge'
+import { cleanError as message } from '../lib/format'
 
 interface ChatState {
   conversations: Record<string, Conversation>
   teammates: Teammate[]
   loaded: boolean
   error: string | null
+  /** Text that could not be sent, by the chat it was meant for. '' is a chat that could not be created. */
+  unsent: Record<string, string>
   load: () => Promise<void>
   create: (opts: NewConversation) => Promise<Conversation | null>
   send: (id: string, text: string, access?: Access) => Promise<void>
+  keepUnsent: (id: string, text: string) => void
+  /** Hands the unsent text of a chat over, once. */
+  takeUnsent: (id: string) => string
   stop: (id: string) => Promise<void>
   approve: (id: string, requestId: string) => Promise<void>
   deny: (id: string, requestId: string) => Promise<void>
@@ -23,11 +29,6 @@ interface ChatState {
 }
 
 let subscribed = false
-
-function message(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err)
-  return text.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
-}
 
 export const useChat = create<ChatState>((set, get) => {
   const guard = async <T>(fn: () => Promise<T>): Promise<T | null> => {
@@ -43,6 +44,7 @@ export const useChat = create<ChatState>((set, get) => {
     teammates: [],
     loaded: false,
     error: null,
+    unsent: {},
 
     load: async () => {
       if (!subscribed) {
@@ -51,8 +53,10 @@ export const useChat = create<ChatState>((set, get) => {
         bridge.on('chat:removed', ({ id }) =>
           set((s) => {
             const next = { ...s.conversations }
+            const unsent = { ...s.unsent }
             delete next[id]
-            return { conversations: next }
+            delete unsent[id]
+            return { conversations: next, unsent }
           })
         )
         bridge.on('teammates:changed', (teammates) => set({ teammates }))
@@ -67,7 +71,21 @@ export const useChat = create<ChatState>((set, get) => {
       return c
     },
     send: async (id, text, access) => {
-      await guard(() => bridge.invoke('chat:send', id, text, access))
+      const hadChat = !!get().conversations[id]
+      try {
+        await bridge.invoke('chat:send', id, text, access)
+      } catch (err) {
+        if (hadChat && !get().conversations[id]) return
+        set({ error: message(err) })
+        get().keepUnsent(id, text)
+      }
+    },
+    keepUnsent: (id, text) =>
+      set((s) => ({ unsent: { ...s.unsent, [id]: s.unsent[id] ? `${s.unsent[id]}\n${text}` : text } })),
+    takeUnsent: (id) => {
+      const { [id]: text = '', ...unsent } = get().unsent
+      if (text) set({ unsent })
+      return text
     },
     stop: async (id) => {
       await guard(() => bridge.invoke('chat:stop', id))

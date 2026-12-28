@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { listDir, readFile, writeFile } from './files'
@@ -88,6 +88,31 @@ describe('paths that leave the project', () => {
   })
 })
 
+describe('writeFile through a broken link', () => {
+  it('makes no file outside the root', async () => {
+    symlinkSync(join(outside, 'made.txt'), join(root, 'broken-link.txt'))
+    try {
+      await expect(writeFile(root, 'broken-link.txt', 'no', root)).rejects.toThrow('That file is a link to a file that does not exist')
+      expect(readdirSync(outside)).toEqual(['secret.txt'])
+    } finally {
+      rmSync(join(root, 'broken-link.txt'))
+      rmSync(join(outside, 'made.txt'), { force: true })
+    }
+  })
+
+  it('makes the missing file when the target stays inside the root', async () => {
+    symlinkSync('missing-in.txt', join(root, 'link-in.txt'))
+    try {
+      await expect(writeFile(root, 'link-in.txt', 'new', root)).resolves.toBe('saved')
+      expect(lstatSync(join(root, 'link-in.txt')).isSymbolicLink()).toBe(true)
+      expect(readFileSync(join(root, 'missing-in.txt'), 'utf8')).toBe('new')
+    } finally {
+      rmSync(join(root, 'link-in.txt'), { force: true })
+      rmSync(join(root, 'missing-in.txt'), { force: true })
+    }
+  })
+})
+
 describe('readFile', () => {
   it('returns text', async () => {
     const file = await readFile(root, 'src/index.ts')
@@ -121,6 +146,63 @@ describe('writeFile', () => {
 
     await writeFile(root, 'src/added.ts', 'export const a = 1\n', root)
     expect((await readFile(root, 'src/added.ts')).content).toBe('export const a = 1\n')
+  })
+
+  it('keeps hard links and the inode when saving', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rg-files-links-'))
+    try {
+      const target = join(dir, 'target.txt')
+      const other = join(dir, 'other.txt')
+      writeFileSync(target, 'old')
+      linkSync(target, other)
+      const before = statSync(target)
+      await writeFile(dir, 'target.txt', 'new', dir)
+      const after = statSync(target)
+      expect(readFileSync(other, 'utf8')).toBe('new')
+      expect(after.ino).toBe(before.ino)
+      expect(after.nlink).toBe(2)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('saves a writable file in a folder where no file can be made', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rg-files-closed-folder-'))
+    try {
+      writeFileSync(join(dir, 'notes.txt'), 'old')
+      chmodSync(join(dir, 'notes.txt'), 0o644)
+      chmodSync(dir, 0o555)
+      await expect(writeFile(dir, 'notes.txt', 'new', dir)).resolves.toBe('saved')
+      expect(readFileSync(join(dir, 'notes.txt'), 'utf8')).toBe('new')
+    } finally {
+      chmodSync(dir, 0o755)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('writes the new text completely and leaves no temporary file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rg-files-save-'))
+    const file = join(dir, 'notes.txt')
+    writeFileSync(file, 'the old text')
+    try {
+      await writeFile(dir, 'notes.txt', 'new', dir)
+      expect(readFileSync(file, 'utf8')).toBe('new')
+      expect(readdirSync(dir)).toEqual(['notes.txt'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not replace a file that is read only', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rg-files-readonly-'))
+    try {
+      writeFileSync(join(dir, 'locked.txt'), 'keep')
+      chmodSync(join(dir, 'locked.txt'), 0o444)
+      await expect(writeFile(dir, 'locked.txt', 'new', dir)).rejects.toThrow(/EACCES/)
+      expect(readFileSync(join(dir, 'locked.txt'), 'utf8')).toBe('keep')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('refuses to save a file that was opened in another project', async () => {

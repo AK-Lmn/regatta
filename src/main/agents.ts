@@ -1,14 +1,13 @@
 // Finds which agent CLIs are installed and their versions.
 
-import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { AGENTS, AGENT_ORDER } from '../shared/agents'
 import type { AgentKind, DetectedAgent } from '../shared/types'
+import { ask } from './ask'
 
-function run(file: string, args: string[], env: Record<string, string>, timeout = 4000): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(file, args, { env, timeout }, (err, stdout) => resolve(err ? null : String(stdout)))
-  })
+async function run(file: string, args: string[], env: Record<string, string>, timeout = 4000): Promise<string | null> {
+  const { stdout, code } = await ask(file, args, { env, timeout })
+  return code === 0 ? stdout : null
 }
 
 async function which(command: string, env: Record<string, string>): Promise<string | null> {
@@ -20,6 +19,12 @@ async function which(command: string, env: Record<string, string>): Promise<stri
 function firstLine(text: string | null): string | null {
   const line = text?.trim().split('\n')[0]?.trim()
   return line ? line.slice(0, 60) : null
+}
+
+/** Wraps a task so that a call while it runs gets the answer of that run instead of starting another. */
+export function oneAtATime<T>(task: () => Promise<T>): () => Promise<T> {
+  let running: Promise<T> | null = null
+  return () => (running ??= task().finally(() => (running = null)))
 }
 
 export interface DetectOptions {

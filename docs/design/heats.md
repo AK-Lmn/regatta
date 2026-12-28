@@ -12,7 +12,7 @@ project's own checks decide which change to keep. Nothing reaches the user's bra
 2. **Preconditions:** the workspace is a git repository with at least one commit. Uncommitted
    changes in the user's folder are not included (warn and show the count).
 3. **Baseline:** record `base = HEAD`. Create a worktree at `base`, run setup, run every check,
-   store the results, remove the worktree. A required check that already passes at baseline is fine
+   store the results, remove the worktree (the lanes start meanwhile). A required check that already passes at baseline is fine
    (the task may be a refactor); the gates compare against it.
 4. **Lanes:** (a project opened as a subfolder runs its agents, baseline and checks in the same subfolder of each worktree) for each agent create worktree `heat-<id>-<agent>` on branch
    `regatta/heat-<id>-<agent>`, run setup, then run the agent headless with the task (see Runner).
@@ -36,6 +36,22 @@ project's own checks decide which change to keep. Nothing reaches the user's bra
    branch through `deleteOwnedBranch`).
    **Discard** asks first, then moves every lane worktree to Regatta's trash the same way.
 
+**Copies of the dependencies.** A heat of two lanes needs five copies of `node_modules`: for the baseline, for each lane,
+and for each lane's checks. A clone costs no disk space but about 0.5 ms per file, so 40,000 files take 20 seconds or more.
+They are therefore made ahead (`modules-supply.ts`), one after the other: the lanes' while the baseline's checks run, and the
+one for a lane's checks while its agent works. The first agent starts when its own copy is there and does not wait for the
+other lanes. All copies hold the dependencies as they were when they were made, not when the lane starts.
+
+- **Clones of files, not of folders.** One copy is made by two to four `cp -c` (half the cores), each with 20 packages, at a
+  low priority (`nice`). `clonefile` on a whole folder is one fast call, but Apple advises against it, and a link or a file
+  that changes meanwhile cannot be handled. There are no hard links: a lane that edits a file must not edit the user's.
+- **Where:** `<worktrees folder>/.regatta-tmp/copy-<pid>-<random>`, then renamed into the worktree. What is checked before and
+  after the rename (the marker, links that leave the worktree) is the same for every copy.
+- **Nothing stays behind.** Cancelling, discarding or quitting stops the `cp` in the making, waits for it, and removes the
+  copies nobody took, in a process that outlives the app; quitting does not wait for that. The next heat
+  removes copies whose process no longer runs, and any older than a day: after a restart another program can have the id.
+- **None are made** with a setup command, or when the commit holds a `node_modules` of its own.
+
 ## Gates (pure function, unit tested)
 
 | Gate | Passes when |
@@ -44,11 +60,15 @@ project's own checks decide which change to keep. Nothing reaches the user's bra
 | changed | the lane changed at least one file |
 | checks | every required check passes in the lane |
 | no-regressions | every guard check that passed at baseline still passes |
-| integrity | no test file was deleted, and no test file has fewer test cases or assertions than at baseline |
+| integrity | no test file was deleted, and no test file has fewer test cases or assertions, or more skipped tests, than at baseline |
 
 Test files: paths matching `*.test.*`, `*.spec.*`, `*_test.*`, `test_*.py`, or inside `test/`,
 `tests/`, `__tests__/`, `spec/`. Test cases: occurrences of `it(`, `test(`, `def test_`, `func Test`.
-Assertions: `expect(`, `assert`. Counting is done on the file text at `base` and in the lane.
+Assertions: `expect(`, `assert`. Skipped: `describe.skip`, `describe.only` (it leaves out the rest),
+`xdescribe(`, `fdescribe(`, `pytest.mark.skip`, `pytest.mark.skipif`, `unittest.skip`, `pytest.skip(`,
+`self.skipTest(`, `t.Skip(`, `t.Skipf(`, `t.SkipNow(`. Comments and strings do not count. Counting is done on the file text at `base`
+and in the lane. A lane that edited a test file without removing anything passes, and the gate names the file. The same
+goes for a lane that edited the package.json script a check runs: the checks gate says so.
 
 **Decision:** eligible lanes pass every gate. None eligible: "No lane passed every gate" with each
 lane's first failed gate. Otherwise sort eligible lanes by agent time. If the second fastest

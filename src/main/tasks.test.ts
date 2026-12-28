@@ -355,10 +355,18 @@ describe('TaskStore create, edit, remove', () => {
 
     const droppedReview = pick(afterRestart, reviewGone.id)
     expect(droppedReview.status).toBe('stopped')
+    // Its work passed the checks and is still there, so the task says where.
+    expect(droppedReview.note).toBe(
+      `Regatta closed before this was merged. Its finished work is still on the branches that start with regatta/heat-${heatIdOf(reviewGone)}.`
+    )
 
     // Once the remaining review heat is gone too, the task no longer stays in review.
     live.length = 0
     expect(pick(restarted.store.list(), reviewKept.id).status).toBe('stopped')
+
+    // That note is Regatta's, not the person's: a new run does not hand it to the agent.
+    await restarted.store.run(reviewGone.id)
+    expect(restarted.heatCalls.at(-1)!.task).not.toContain('Regatta closed')
   })
 
   it('reads a broken file as no tasks rather than throwing, and skips a bad entry', () => {
@@ -480,6 +488,21 @@ describe('TaskStore run', () => {
     const noChecks = store.create(input({ title: 'Unchecked', checks: [] }), 'you')[0]!
     await expect(store.run(noChecks.id)).rejects.toThrow(/at least one check/)
     await expect(store.run('nope-nope')).rejects.toThrow(/no longer here/)
+  })
+
+  it('keeps a review note on disk when another task saves during a refused start', async () => {
+    const dir = tempDir()
+    const h = harness(dir)
+    const task = h.store.create(input({ note: 'Check the empty cart.' }), 'you')[0]!
+    h.failStartWith(new Error('No git repository'))
+    const pending = h.store.run(task.id)
+    const other = h.store.create(input({ title: 'Another task' }), 'mcp')[0]!
+    await expect(pending).rejects.toThrow(/git repository/)
+
+    const reopened = harness(dir).store
+    expect(reopened.get(other.id)).toEqual(other)
+    expect(reopened.get(task.id)).toEqual(task)
+    expect(h.emitted.at(-1)).toEqual([other, task])
   })
 
   it('leaves a task in To do when the heat refuses to start', async () => {

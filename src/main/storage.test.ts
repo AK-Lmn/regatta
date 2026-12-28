@@ -1,14 +1,15 @@
 // Storage scan, leftover removal and license notices, against real git repositories, real processes
 // and temp folders. Package: storage .
 
+import { removalSummary } from '../renderer/src/overlays/settings/storage/labels'
 import { execFileSync, spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import type { LeftoverWorktree, StorageReport } from '../shared/types'
-import { COPY_MARKER, provideModules, setGitOpsHooksSandbox } from './heats/git-ops'
+import { provideModules, setGitOpsHooksSandbox } from './heats/git-ops'
 import { emptyStorageTrash, licenseNotices, removeWorktrees, scanStorage, type StorageDeps } from './storage'
 
 const IDENTITY = ['-c', 'user.name=Regatta Test', '-c', 'user.email=test@regatta.local', '-c', 'commit.gpgsign=false']
@@ -165,14 +166,6 @@ function wrapGit(prelude: string): { stop: () => void } {
   }
 }
 
-/** Writes into `folder` the marker provideModules leaves in a copy of node_modules: the folder's own inode and creation time. */
-function markFolder(folder: string, content?: string): string {
-  const stat = lstatSync(folder)
-  const text = content ?? `${stat.ino}:${stat.birthtimeMs}\n`
-  writeFileSync(join(folder, COPY_MARKER), text)
-  return text
-}
-
 /** Runs `fn` with an environment variable set, then puts it back. */
 async function withEnv<T>(name: string, value: string | undefined, fn: () => Promise<T>): Promise<T> {
   const saved = process.env[name]
@@ -269,6 +262,18 @@ describe('scanStorage leftovers', () => {
     expect(leftover.reason).toBeNull()
     expect(leftover.bytes).toBeGreaterThan(0)
     expect(leftover.changedAt).toBeTypeOf('number')
+  }, 30000)
+
+  it('shows the branch name when a tag shares it, and keeps slashes in it', async () => {
+    const repo = makeRepo()
+    const worktreesDir = temp('regatta-storage-tag-wt-')
+    addWorktree(repo, worktreesDir, 'proj', 'tagged')
+    addWorktree(repo, worktreesDir, 'proj', 'slashes', 'heads/topic')
+    sh(['tag', 'regatta/tagged'], repo)
+
+    const report = await scanStorage(deps({ worktreesDir }))
+    expect(rowOf(report, 'tagged').branch).toBe('regatta/tagged')
+    expect(rowOf(report, 'slashes').branch).toBe('heads/topic')
   }, 30000)
 
   it('counts a folder inside a worktree that is in use as the worktree being in use', async () => {
@@ -400,6 +405,7 @@ describe('leftovers that are moved to trash vs kept', () => {
 
       const after = await removeWorktrees(d, [path])
       expect(existsSync(path)).toBe(false)
+      expect(removalSummary([path], after)).toBe("Moved 1 worktree to Regatta's trash.")
       expect(names(after)).toEqual([])
       expect(after.trash).toHaveLength(1)
       const trashed = after.trash[0]!
@@ -463,7 +469,22 @@ describe('leftovers that are moved to trash vs kept', () => {
     expect(branchExists(repo, 'regatta/one')).toBe(true)
   }, 60000)
 
-  it('moves a worktree to trash while a program runs inside it, skips it when emptying trash until the program stops, and then deletes it', async () => {
+  it.runIf(process.platform === 'darwin')('keeps a worktree, and says why, when it cannot see which programs run', async () => {
+    const worktreesDir = temp('regatta-storage-unknown-')
+    const path = addWorktree(makeRepo(), worktreesDir, 'proj', 'one')
+    const bin = temp('regatta-storage-bin-')
+    writeFileSync(join(bin, 'lsof'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`)
+    try {
+      const report = await removeWorktrees(deps({ worktreesDir }), [path])
+      expect(rowOf(report, 'one')).toMatchObject({ removable: false, reason: 'Kept, because Regatta could not check for running programs.' })
+      expect(existsSync(path)).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('keeps a worktree while a program runs inside it, in a move to trash and when emptying trash, until the program stops', async () => {
     const repo = makeRepo()
     const worktreesDir = temp('regatta-storage-busy-')
     const path = addWorktree(repo, worktreesDir, 'proj', 'one')
@@ -472,24 +493,31 @@ describe('leftovers that are moved to trash vs kept', () => {
     await started(program)
     const d = deps({ worktreesDir })
 
-    const scanned = rowOf(await scanStorage(d), 'one')
-    expect(scanned.removable).toBe(true)
+    // Regatta itself has nothing open there, so it is listed. The program can be an agent of another copy of Regatta.
+    expect(rowOf(await scanStorage(d), 'one').removable).toBe(true)
+    const refused = await removeWorktrees(d, [path])
+    expect(refused).toMatchObject({ moved: [], trash: [] })
+    expect(existsSync(join(path, 'deep'))).toBe(true)
+    expect(rowOf(refused, 'one')).toMatchObject({ removable: false, reason: expect.stringMatching(new RegExp(`^In use by .*${program.pid}.*, so it was kept\\.$`)) })
+    await stop(program)
 
     const moved = await removeWorktrees(d, [path])
     expect(existsSync(path)).toBe(false)
     expect(names(moved)).toEqual([])
-    expect(moved.trash).toHaveLength(1)
-    expect(moved.trash[0]!.inUse.join(' ')).toContain(String(program.pid))
+    expect(moved.trash).toMatchObject([{ inUse: [] }])
+    // One that starts in the trash keeps it there.
+    const later = sleeper(join(moved.trash[0]!.trashPath, 'deep'))
+    await started(later)
 
     const whileBusy = await emptyStorageTrash(d)
     expect(whileBusy.outcomes.filter((o) => o.status === 'deleted')).toHaveLength(0)
     const skipped = whileBusy.outcomes.filter((o) => o.status === 'skipped')
     expect(skipped).toHaveLength(1)
     expect(skipped[0]!.reason).toContain('in use by')
-    expect(skipped[0]!.reason).toContain(String(program.pid))
+    expect(skipped[0]!.reason).toContain(String(later.pid))
     expect(whileBusy.report.trash).toHaveLength(1)
 
-    await stop(program)
+    await stop(later)
     const done = await emptyStorageTrash(d)
     expect(done.outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
     expect(done.outcomes.filter((o) => o.status !== 'deleted')).toEqual([])
@@ -680,7 +708,8 @@ describe('removeWorktrees', () => {
     // A pane takes the worktree over while the removal is under way.
     const d = deps({ worktreesDir, inUse: () => (++calls >= 2 ? [path] : []) })
 
-    await removeWorktrees(d, [path])
+    const report = await removeWorktrees(d, [path])
+    expect(removalSummary([path], report)).toBe('Nothing was moved to trash. 1 was skipped.')
     expect(calls).toBeGreaterThanOrEqual(2)
     expect(existsSync(path)).toBe(true)
     expect(registered(repo, realpathSync(path))).toBe(true)
@@ -700,6 +729,135 @@ describe('removeWorktrees', () => {
     expect(scanned.removable).toBe(false)
     await removeWorktrees(d, [path])
     expect(existsSync(path)).toBe(true)
+  }, 30000)
+
+  it('keeps the only lane holding two commits after main moves back', async () => {
+    const repo = makeRepo()
+    const worktreesDir = temp('regatta-storage-only-')
+    const d = deps({ worktreesDir })
+    for (const message of ['first', 'second']) sh([...IDENTITY, 'commit', '--allow-empty', '-m', message], repo)
+    const mine = sh(['rev-parse', 'HEAD'], repo).trim()
+    const lane = addWorktree(repo, worktreesDir, '', 'mine')
+    sh(['reset', '--hard', 'HEAD~2'], repo)
+    await removeWorktrees(d, [lane])
+
+    const { outcomes } = await emptyStorageTrash(d)
+    expect(outcomes).toMatchObject([{ status: 'deleted', branchDeleted: false }])
+    expect(sh(['rev-parse', 'refs/heads/regatta/mine'], repo).trim()).toBe(mine)
+  }, 30000)
+
+  it('deletes a merged lane after main advances past the merge', async () => {
+    const repo = makeRepo()
+    const worktreesDir = temp('regatta-storage-merged-')
+    const d = deps({ worktreesDir })
+    const lane = addWorktree(repo, worktreesDir, '', 'merged')
+    sh([...IDENTITY, 'commit', '--allow-empty', '-m', 'mine'], lane)
+    await removeWorktrees(d, [lane])
+    sh(['merge', '--ff-only', 'regatta/merged'], repo)
+    sh([...IDENTITY, 'commit', '--allow-empty', '-m', 'later'], repo)
+
+    const { outcomes } = await emptyStorageTrash(d)
+    expect(outcomes).toMatchObject([{ status: 'deleted', branchDeleted: true }])
+    expect(branchExists(repo, 'regatta/merged')).toBe(false)
+  }, 30000)
+
+  it('keeps one of two lanes holding the same commit when both are emptied', async () => {
+    const repo = makeRepo()
+    const worktreesDir = temp('regatta-storage-shared-')
+    const d = deps({ worktreesDir })
+    sh([...IDENTITY, 'commit', '--allow-empty', '-m', 'shared'], repo)
+    const shared = sh(['rev-parse', 'HEAD'], repo).trim()
+    const lanes = ['a', 'b'].map((name) => addWorktree(repo, worktreesDir, '', name))
+    sh(['reset', '--hard', 'HEAD~'], repo)
+    await removeWorktrees(d, lanes)
+
+    const { outcomes } = await emptyStorageTrash(d)
+    expect(outcomes.map((o) => o.branchDeleted)).toEqual([true, false])
+    expect(sh(['branch', '--list', 'regatta/*', '--format=%(objectname)'], repo).trim()).toBe(shared)
+  }, 30000)
+
+  it.each([false, true])('checks a lane with reflogs off and a private commit = %s', async (advanced) => {
+    const repo = makeRepo()
+    sh(['config', 'core.logAllRefUpdates', 'false'], repo)
+    const worktreesDir = temp('regatta-storage-no-log-')
+    const d = deps({ worktreesDir })
+    const lane = addWorktree(repo, worktreesDir, '', 'no-log')
+    if (advanced) sh([...IDENTITY, 'commit', '--allow-empty', '-m', 'mine'], lane)
+    await removeWorktrees(d, [lane])
+
+    const { outcomes } = await emptyStorageTrash(d)
+    expect(outcomes).toMatchObject([{ status: 'deleted', branchDeleted: !advanced }])
+    expect(branchExists(repo, 'regatta/no-log')).toBe(advanced)
+  }, 30000)
+
+  it.each(['refs/tags/saved', 'refs/remotes/origin/saved'])('accepts another ref holding the tip at %s', async (ref) => {
+    const repo = makeRepo()
+    const worktreesDir = temp('regatta-storage-held-')
+    const d = deps({ worktreesDir })
+    const lane = addWorktree(repo, worktreesDir, '', 'held')
+    sh([...IDENTITY, 'commit', '--allow-empty', '-m', 'mine'], lane)
+    const tip = sh(['rev-parse', 'HEAD'], lane).trim()
+    sh(['update-ref', ref, tip], repo)
+    await removeWorktrees(d, [lane])
+    const { outcomes } = await emptyStorageTrash(d)
+    expect(outcomes).toMatchObject([{ status: 'deleted', branchDeleted: true }])
+    expect(sh(['rev-parse', ref], repo).trim()).toBe(tip)
+  }, 30000)
+
+  it.each(['vanished tag', 'failed check', 'broken ref', 'symbolic alias'])('keeps a lane without a reliable second ref (%s)', async (problem) => {
+    const repo = makeRepo()
+    const worktreesDir = temp('regatta-storage-unverified-')
+    const d = deps({ worktreesDir })
+    sh([...IDENTITY, 'commit', '--allow-empty', '-m', 'mine'], repo)
+    const lane = addWorktree(repo, worktreesDir, '', 'unverified')
+    const tip = sh(['rev-parse', 'HEAD'], lane).trim()
+    sh(['reset', '--hard', 'HEAD~'], repo)
+    await removeWorktrees(d, [lane])
+    if (problem === 'symbolic alias') {
+      sh(['symbolic-ref', 'refs/heads/alias', 'refs/heads/regatta/unverified'], repo)
+    } else {
+      sh(['tag', 'saved', tip], repo)
+    }
+    if (problem === 'broken ref') writeFileSync(join(repo, '.git', 'refs', 'heads', 'broken'), 'broken\n')
+    // Run the real query first, then drop its only other result or make it exit with an error.
+    const shim = wrapGit(`case " $* " in
+      *" for-each-ref "*"--contains "*)
+        '${REAL_GIT}' "$@" || exit 1
+        if [ '${problem}' = 'failed check' ]; then exit 1; fi
+        if [ '${problem}' = 'vanished tag' ]; then '${REAL_GIT}' update-ref -d refs/tags/saved; fi
+        exit 0 ;;
+    esac`)
+    try {
+      const { outcomes } = await emptyStorageTrash(d)
+      expect(outcomes).toMatchObject([{ status: 'deleted', branchDeleted: false }])
+      expect(sh(['rev-parse', 'refs/heads/regatta/unverified'], repo).trim()).toBe(tip)
+      if (problem === 'vanished tag') expect(sh(['tag', '--list', 'saved'], repo).trim()).toBe('')
+    } finally {
+      shim.stop()
+    }
+  }, 30000)
+
+  it.each(['before the move', 'in the trash', 'before recreating the worktree'])('keeps a lane branch advanced %s', async (when) => {
+    const repo = makeRepo()
+    const worktreesDir = temp('regatta-storage-committed-')
+    const d = deps({ worktreesDir })
+    const lane = addWorktree(repo, worktreesDir, '', 'mine')
+    const commit = (cwd: string) => sh([...IDENTITY, 'commit', '--allow-empty', '-m', 'my work'], cwd)
+    if (when !== 'in the trash') commit(lane)
+    if (when === 'before recreating the worktree') {
+      sh(['worktree', 'remove', lane], repo)
+      sh(['worktree', 'add', lane, 'regatta/mine'], repo)
+    }
+    const moved = await removeWorktrees(d, [lane])
+    expect(moved.trash).toHaveLength(1)
+    const trashed = moved.trash[0]!.trashPath
+    if (when === 'in the trash') commit(trashed)
+    const tip = sh(['rev-parse', 'HEAD'], trashed).trim()
+
+    const { outcomes } = await emptyStorageTrash(d)
+    expect(outcomes).toMatchObject([{ status: 'deleted', branchDeleted: false }])
+    expect(sh(['rev-parse', 'refs/heads/regatta/mine'], repo).trim()).toBe(tip)
+    expect(sh(['rev-list', outcomes[0]!.keepRef!], repo)).toContain(tip)
   }, 30000)
 
   it('moves a clean worktree to trash, keeps its branch while in trash, stops listing it as a leftover, and deletes its regatta/* branch when emptying trash', async () => {
@@ -953,16 +1111,16 @@ describe('removeWorktrees', () => {
     expect(existsSync(others[0]!)).toBe(false)
     expect(existsSync(others[1]!)).toBe(false)
     expect(existsSync(others[2]!)).toBe(true)
-    expect(existsSync(others[3]!)).toBe(false)
-    expect(names(report)).toEqual(['locked'])
-    expect(report.trash.map((t) => basename(t.trashPath)).sort()).toEqual(['busy', 'clean', 'edited', 'untracked'])
+    expect(existsSync(others[3]!)).toBe(true)
+    expect(names(report).sort()).toEqual(['busy', 'locked'])
+    expect(report.trash.map((t) => basename(t.trashPath)).sort()).toEqual(['clean', 'edited', 'untracked'])
 
     const calls = shim.calls()
     expect(calls.length).toBeGreaterThan(0)
     const removals = calls.filter((c) => c[0] === 'worktree' && c[1] === 'remove')
     expect(removals).toEqual([])
     const repairs = calls.filter((c) => c[0] === 'worktree' && c[1] === 'repair')
-    expect(repairs).toHaveLength(4)
+    expect(repairs).toHaveLength(3)
     for (const call of calls) {
       expect(call, call.join(' ')).not.toContain('prune')
       expect(call, call.join(' ')).not.toContain('--force')
@@ -977,7 +1135,7 @@ describe('removeWorktrees', () => {
       if (call[0] === 'reflog') expect(['expire', 'delete']).not.toContain(call[1])
     }
     expect(calls.some((c) => c.includes('--no-deref') || c.includes('-d') || c.includes('-D'))).toBe(false)
-    expect(calls.filter((c) => c[0] === 'update-ref')).toHaveLength(4)
+    expect(calls.filter((c) => c[0] === 'update-ref')).toHaveLength(3)
     for (const name of ['clean', 'untracked', 'edited', 'locked', 'busy']) expect(branchExists(repo, `regatta/${name}`)).toBe(true)
   }, 90000)
 

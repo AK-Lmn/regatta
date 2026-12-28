@@ -8,7 +8,7 @@
 // or committed by this engine: only its programs are supervised.
 
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { lstat, readlink } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { AGENTS } from '../../shared/agents'
@@ -35,13 +35,16 @@ import {
   headSha,
   isAncestor,
   isRepoWithCommit,
+  mapLimit,
   mergeIntoCurrentBranch,
   operationInProgress,
   provideModules,
   removeOwnedWorktree,
   sameWorktree,
   trashOwnedWorktree,
-  worktreeIdentity
+  worktreeAddCreatedBranch,
+  worktreeIdentity,
+  worktreeProjectFolder
 } from '../heats/git-ops'
 import type { CapturedTarget, DiffStat, ModulesClone } from '../heats/git-ops'
 import type { SuperviseOptions } from '../heats/procgroup'
@@ -181,7 +184,10 @@ interface Released {
 
 export class FlowEngine {
   private flowList: Flow[] = []
+  private flowsUnreadable = false
   private runList: FlowRun[] = []
+  /** Shown until the next successful write, never part of the saved history. */
+  private readonly saveErrors = new WeakMap<FlowRun, string>()
   private readonly runtimes = new Map<string, Runtime>()
   /** What isolated runs created and have not released yet, by run id. Saved inside each run's file. */
   private readonly owned = new Map<string, Owned>()
@@ -217,6 +223,8 @@ export class FlowEngine {
   }
 
   list(): Flow[] {
+    if (this.flowsUnreadable) this.flowList = this.readFlows()
+    this.requireReadableFlows()
     return this.flowList.map((flow) => clone(flow))
   }
 
@@ -265,7 +273,7 @@ export class FlowEngine {
   }
 
   runs(): FlowRun[] {
-    return this.runList.map((run) => clone(run))
+    return this.runList.map((run) => this.forWindow(run))
   }
 
   /**
@@ -388,8 +396,20 @@ export class FlowEngine {
     this.runtimes.set(id, runtime)
     registered()
     // Saved even if the app has just started to quit: the worktree exists, and its record must too.
-    runtime.lastEmit = Date.now()
-    this.saveRun(run)
+    runtime.lastEmit = performance.now()
+    try {
+      this.saveRun(run)
+    } catch (err) {
+      // No pipeline will start. Keep any checkout visible so Discard can still retire it.
+      run.status = 'failed'
+      run.endedAt = Date.now()
+      for (const step of run.steps) step.status = 'skipped'
+      this.addIssue(run, `The run could not start because its history could not be saved: ${messageOf(err)}`)
+      this.runtimes.delete(id)
+      runtime.settleFinished()
+      this.emitRun(run)
+      throw err
+    }
     this.emitRun(run)
 
     // The pipeline starts on a later tick so the run this returns still has every step pending.
@@ -555,8 +575,6 @@ export class FlowEngine {
     const env = this.deps.env()
     const owned = this.owned.get(run.id) ?? null
     const root = owned?.root ?? resolve(this.deps.root())
-    // An isolated run works in the matching folder of its worktree, so a project opened below the top of the repository stays below it.
-    const cwd = owned ? folderIn(owned.worktree, owned.prefix) : root
     // The run's own copy of the project's dependencies, so an agent can run the project's tests in it.
     if (owned) await this.provideFor(runtime, owned, owned.worktree, true)
     let previous = ''
@@ -578,6 +596,7 @@ export class FlowEngine {
           })
           if (this.quitting) return
           if (runtime.cancelled) return this.endStopped(runtime)
+          run.status = 'running'
           stepRun.status = 'done'
           stepRun.output = 'Approved'
           stepRun.endedAt = Date.now()
@@ -586,11 +605,9 @@ export class FlowEngine {
           continue
         }
         if (step.kind === 'agent') {
-          if (owned) {
-            // Never run an agent in a folder that is not the one this run made (the user may have replaced it).
-            assertOwnFolder(owned)
-            mkdirSync(cwd, { recursive: true })
-          }
+          // Check again for every step. An earlier agent may have changed the folder.
+          if (owned) assertOwnFolder(owned)
+          const cwd = owned ? worktreeProjectFolder(owned.worktree, owned.prefix) : root
           const detected = this.agentFor(step.agent)
           const lines: string[] = []
           this.ensureNotQuitting()
@@ -603,7 +620,9 @@ export class FlowEngine {
             env,
             allowCommands: false,
             onActivity: (line) => {
+              // Only the tail is shown or handed on. Rejoining the full run slows every later update.
               lines.push(line)
+              if (lines.length > KEEP_LINES) lines.shift()
               stepRun.output = tail(lines.join('\n'), KEEP_LINES)
               this.touch(runtime)
             },
@@ -619,7 +638,6 @@ export class FlowEngine {
           if (this.quitting) return
           if (runtime.cancelled) return this.endStopped(runtime)
           stepRun.exitCode = result.exitCode
-          stepRun.output = tail(lines.join('\n'), KEEP_LINES)
           stepRun.endedAt = Date.now()
           previous = stepRun.output
           if (stuck) {
@@ -627,7 +645,8 @@ export class FlowEngine {
             stepRun.output = withSentence(stepRun.output, stuck)
             return this.endFailed(runtime)
           }
-          if (result.exitCode === 0) {
+          // A guard that stopped the agent said why on its last line; the work is half done whatever the exit code is.
+          if (result.exitCode === 0 && !result.refused) {
             stepRun.status = 'done'
           } else {
             stepRun.status = 'failed'
@@ -726,11 +745,9 @@ export class FlowEngine {
     }
     const identity = made.identity
     try {
-      const folder = folderIn(path, owned.prefix)
-      mkdirSync(folder, { recursive: true })
       await this.provideFor(runtime, owned, path, false)
       const before = await trackedSnapshot(path)
-      const outcome = await shell(folder, path)
+      const outcome = await shell(worktreeProjectFolder(path, owned.prefix), path)
       if (outcome.code === 0 && outcome.problem === null && !runtime.cancelled) {
         outcome.problem = await this.changedByCheck(owned, path, tip, before)
       }
@@ -968,12 +985,12 @@ export class FlowEngine {
         } catch {
           // Git removed it, or it holds something: either way it is no longer a folder we made empty.
         }
-        // The branch did not exist a moment ago (looked at above, under the lock), so one that is there now is git's.
+        // The branch is adopted only when the failed add created it itself; one somebody else won first is left alone.
         const folder = await lstat(path).then(
           () => true,
           () => false
         )
-        const made = branch !== null && (await branchExists(root, branch).catch(() => false))
+        const made = branch !== null && worktreeAddCreatedBranch(err) && (await branchExists(root, branch).catch(() => false))
         if (!folder && !made) throw err
         return { identity: folder ? worktreeIdentity(path) : null, left: { detail: gitDetail(err), folder, branch: made } }
       }
@@ -1045,6 +1062,7 @@ export class FlowEngine {
           root: owned.root,
           path: owned.worktree,
           branch: owned.branch,
+          expectedBranchTip: owned.tip ?? owned.base,
           identity: owned.identity,
           dir: owned.dir,
           keepAs: `flow-${run.id}`,
@@ -1056,7 +1074,7 @@ export class FlowEngine {
           run.branch = null
           released = false
           kept.push(
-            `Moved its worktree to Regatta's trash (${result.trashPath}). Its branch ${owned.branch} stays until you empty the trash in Settings > Storage.`
+            `Moved its worktree to Regatta's trash (${result.trashPath}). Its branch ${owned.branch} was kept. When you empty the trash in Settings > Storage, Regatta checks whether it can delete that branch.`
           )
           if (result.keepRef) {
             const copies = this.parked.get(run.id) ?? []
@@ -1176,7 +1194,14 @@ export class FlowEngine {
     return join(this.deps.dataDir, 'flow-runs')
   }
 
+  private requireReadableFlows(): void {
+    if (this.flowsUnreadable) {
+      throw new Error('Regatta could not read flows.json. Repair or restore the file and try again.')
+    }
+  }
+
   private writeFlows(flows: Flow[]): void {
+    this.requireReadableFlows()
     mkdirSync(this.deps.dataDir, { recursive: true })
     writeFileAtomic(this.flowsFile(), JSON.stringify(flows, null, 2))
     this.flowList = flows
@@ -1185,10 +1210,19 @@ export class FlowEngine {
   private readFlows(): Flow[] {
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.flowsFile(), 'utf8'))
-      return Array.isArray(parsed) ? (parsed as Flow[]) : []
-    } catch {
-      return []
+      if (Array.isArray(parsed)) {
+        this.flowsUnreadable = false
+        return parsed as Flow[]
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.flowsUnreadable = false
+        return []
+      }
     }
+    // A save replaces the whole list. Only a missing file is safe to start from scratch.
+    this.flowsUnreadable = true
+    return []
   }
 
   private readRuns(): FlowRun[] {
@@ -1207,7 +1241,7 @@ export class FlowEngine {
           held?: unknown
           parked?: unknown
         }
-        const run = this.recovered(saved)
+        const run = this.recovered(saved, () => Math.round(statSync(join(this.runsDir(), file)).mtimeMs))
         const own = asOwned(owned)
         if (own) this.owned.set(run.id, own)
         // Runs saved before the field existed are isolated when they own a worktree or a branch.
@@ -1223,18 +1257,29 @@ export class FlowEngine {
       }
     }
     // A run the app quit on is saved as the stopped run it loaded as.
-    for (const run of settled) this.writeRun(run)
+    for (const run of settled) {
+      // A read-only disk must not prevent the app from reopening the interrupted run.
+      try {
+        this.writeRun(run)
+      } catch (err) {
+        this.saveErrors.set(run, messageOf(err))
+      }
+    }
     runs.sort((a, b) => b.startedAt - a.startedAt)
     return this.prune(runs)
   }
 
-  /** A run interrupted by a quit never finished: it loads as stopped, its open steps as skipped. */
-  private recovered(run: FlowRun): FlowRun {
+  /**
+   * A run interrupted by a quit never finished: it loads as stopped, its open steps as skipped. It ended
+   * when it was last heard of, which is when its file was last saved.
+   */
+  private recovered(run: FlowRun, lastSaved: () => number): FlowRun {
     if (run.status !== 'running' && run.status !== 'waiting') return run
     const next = clone(run)
     next.status = 'stopped'
+    next.endedAt = lastSaved()
     for (const step of next.steps) {
-      if (step.status === 'running' || step.status === 'waiting') step.status = 'skipped'
+      if (step.status === 'running' || step.status === 'waiting' || step.status === 'pending') step.status = 'skipped'
     }
     return next
   }
@@ -1296,6 +1341,7 @@ export class FlowEngine {
     const temp = `${file}.tmp`
     writeFileSync(temp, JSON.stringify({ ...run, ...extra }, null, 2))
     renameSync(temp, file)
+    this.saveErrors.delete(run)
   }
 
   private saveRun(run: FlowRun): void {
@@ -1306,8 +1352,15 @@ export class FlowEngine {
     this.prune(this.runList)
   }
 
+  private forWindow(run: FlowRun): FlowRun {
+    const copy = clone(run)
+    const error = this.saveErrors.get(run)
+    if (error !== undefined) copy.notes = [...(copy.notes ?? []), `Run history could not be saved. ${error}`]
+    return copy
+  }
+
   private emitRun(run: FlowRun): void {
-    this.deps.emitRun(clone(run))
+    this.deps.emitRun(this.forWindow(run))
   }
 
   /** Saves a run and tells the window, for changes that do not come from a live pipeline. */
@@ -1331,7 +1384,7 @@ export class FlowEngine {
   /** Queues an update, keeping no more than four emissions a second. */
   private touch(runtime: Runtime): void {
     if (this.quitting) return
-    const wait = EMIT_MS - (Date.now() - runtime.lastEmit)
+    const wait = EMIT_MS - (performance.now() - runtime.lastEmit)
     if (wait <= 0) return this.flush(runtime)
     if (runtime.timer) return
     runtime.timer = setTimeout(() => {
@@ -1349,8 +1402,14 @@ export class FlowEngine {
     }
     // Once the app is quitting what is saved stays as it is: the next start loads an interrupted run as stopped.
     if (this.quitting) return
-    runtime.lastEmit = Date.now()
-    this.saveRun(runtime.run)
+    runtime.lastEmit = performance.now()
+    // A progress update can run on a timer or in an agent callback. Keep the live controls
+    // usable even when the disk fills up. The initial ownership save still has to succeed.
+    try {
+      this.saveRun(runtime.run)
+    } catch (err) {
+      this.saveErrors.set(runtime.run, messageOf(err))
+    }
     this.emitRun(runtime.run)
   }
 }
@@ -1415,11 +1474,6 @@ function asParked(value: unknown, runId: string): KeptCopy[] {
   return copies
 }
 
-/** The matching folder of a worktree for a project that sits `prefix` below the top of the repository. */
-function folderIn(base: string, prefix: string): string {
-  return prefix ? join(base, prefix) : base
-}
-
 /** True when the folder at the run's path is still the worktree git made for it (old records of the same folder count). */
 function ownFolder(owned: Owned): boolean {
   // An identity that could not be read at the start proves nothing either way; such a folder is simply never removed.
@@ -1469,17 +1523,6 @@ async function onDisk(path: string): Promise<string> {
     // A file the check made unreadable is a different file from the one that was there, and that is all this has to say.
     return `unreadable ${mode} ${stat.size}`
   }
-}
-
-/** Runs at most `limit` of `fn` at a time and keeps the order of the results. */
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array(items.length)
-  let next = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (let i = next++; i < items.length; i = next++) results[i] = await fn(items[i]!)
-  })
-  await Promise.all(workers)
-  return results
 }
 
 /**

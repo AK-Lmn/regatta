@@ -1,30 +1,22 @@
 // Settings > Usage > Daily budgets: a token budget per agent.
 
 import { useEffect, useMemo, useState } from 'react'
-import { AGENTS, AGENT_ORDER } from '@shared/agents'
+import { AGENTS, agentOrder } from '@shared/agents'
 import type { BudgetLevel, BudgetPrefs, BudgetState } from '@shared/budgets'
 import type { AgentKind, DetectedAgent } from '@shared/types'
 import type { AgentUsage, UsageSummary } from '@shared/usage'
 import { bridge } from '../../../lib/bridge'
+import { formatTokens } from '../../../lib/format'
 import { useSessions } from '../../../store/sessions'
 import { AgentBadge } from '../../../components/marks'
 import { cx } from '../../../components/ui'
 
-/** "0", "942", "4.1k", "86.3k", "1.2m". */
-function formatTokens(tokens: number): string {
-  if (tokens < 1000) return String(Math.round(tokens))
-  if (tokens < 1_000_000) return `${(tokens / 1000).toFixed(1)}k`
-  return `${(tokens / 1_000_000).toFixed(1)}m`
-}
-
-function agentOrder(kind: AgentKind): number {
-  const index = AGENT_ORDER.indexOf(kind)
-  return index === -1 ? AGENT_ORDER.length : index
-}
-
-function levelBadge(level: BudgetLevel | null): { text: string; className: string } {
+function levelBadge(level: BudgetLevel | 'partial' | null): { text: string; className: string } {
   if (level === 'over') {
     return { text: 'Over budget', className: 'border-st-failed/40 bg-st-failed/10 text-st-failed' }
+  }
+  if (level === 'partial') {
+    return { text: 'Partial total', className: 'border-st-waiting/40 bg-st-waiting/10 text-st-waiting' }
   }
   if (level === 'near') {
     return { text: 'Near budget', className: 'border-st-waiting/40 bg-st-waiting/10 text-st-waiting' }
@@ -38,7 +30,7 @@ function levelBadge(level: BudgetLevel | null): { text: string; className: strin
 export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): React.JSX.Element {
   const agents = useSessions((s) => s.agents)
   const [localSummary, setLocalSummary] = useState<UsageSummary | null>(null)
-  const [prefs, setPrefs] = useState<BudgetPrefs>({ daily: {} })
+  const [prefs, setPrefs] = useState<BudgetPrefs | null>(null)
   const [states, setStates] = useState<BudgetState[]>([])
   const [drafts, setDrafts] = useState<Partial<Record<AgentKind, string>>>({})
 
@@ -126,12 +118,21 @@ export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): Re
       <p className="mt-1 text-[12.5px] leading-relaxed text-muted">
         Headless runs stop when an agent passes its daily token budget. Chat and panes show a warning and keep running.
       </p>
+      {prefs?.broken && (
+        <p data-testid="budgets-broken" className="mt-1 break-words text-[12px] leading-relaxed text-st-waiting">
+          {prefs.broken.copy
+            ? `Your old budgets could not be read. The file is kept at ${prefs.broken.copy}.`
+            : 'Your saved budgets could not be read or copied, so new budgets last only until you quit Regatta.'}
+        </p>
+      )}
 
       <div className="mt-3 space-y-1.5">
-        {rows.map(({ agent, usedToday, state }) => {
+        {prefs === null ? <p className="text-[12px] text-muted">Loading budgets…</p> : rows.map(({ agent, usedToday, state }) => {
           const savedBudget = prefs.daily[agent.kind]
           const inputValue = drafts[agent.kind] ?? (savedBudget !== undefined ? String(savedBudget) : '')
-          const badge = levelBadge(state?.level ?? null)
+          const partial = state?.incomplete || effectiveSummary?.incomplete?.includes(agent.kind)
+          const level = partial && state && state.level !== 'over' ? 'partial' : state?.level ?? null
+          const badge = levelBadge(level)
           return (
             <div
               key={agent.kind}
@@ -144,6 +145,11 @@ export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): Re
                 <span className="ml-2.5 text-[11.5px] text-muted tabular-nums">
                   {formatTokens(usedToday)} today
                 </span>
+                {partial && (
+                  <p data-testid={`budget-partial-${agent.kind}`} className="mt-0.5 text-[11.5px] leading-relaxed text-st-waiting">
+                    Could not read all usage. The real total may be higher.
+                  </p>
+                )}
               </div>
               <input
                 type="number"
@@ -158,7 +164,7 @@ export function BudgetsPanel({ summary }: { summary?: UsageSummary | null }): Re
               />
               <span
                 data-testid={`budget-state-${agent.kind}`}
-                data-state={state?.level ?? 'none'}
+                data-state={level ?? 'none'}
                 className={cx(
                   'inline-flex min-w-[96px] shrink-0 items-center justify-center rounded-full border px-2 py-0.5 text-[11px] font-medium',
                   badge.className

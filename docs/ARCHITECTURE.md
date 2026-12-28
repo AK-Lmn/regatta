@@ -21,6 +21,10 @@ Every channel the first build wave needs is already declared and already has a h
 function and the UI that uses it. If you truly need a new channel, add it to `ipc.ts` (types and
 the channel list) and register it in `src/main/index.ts`, and say so in your report.
 
+The window opens before main has read the login shell and looked for the agents. Until that is done every
+request waits, except `prefs:get`. If a step of the start fails, a dialog says why and the app ends. A second start
+with the same app data opens no window of its own: it brings the open one to the front and ends.
+
 Renderer code calls main like this:
 
 ```ts
@@ -68,16 +72,18 @@ loop). Select the raw pieces and compute in the component, or use `useShallow`.
   `launch()` from `scripts/e2e/lib.mjs` and returns `t.close()`. The app window renders hidden.
   Run one file: `npm run build && env -u ELECTRON_RUN_AS_NODE node scripts/e2e/run.mjs <name>`.
   Run all: `npm run e2e`.
+- CI runs the unit tests in three parts and the end-to-end tests in two weighted parts on macOS; the packaged
+  smoke test runs on main and release branches.
 - The test agent (`scripts/fake-agent.mjs`, menu label "Test Agent", only present in tests) never
   calls any AI service. Type a task and it works for about 3 seconds; `ask` makes it ask a yes or no
-  question; `fail` exits with code 3; `quit` exits with code 0.
+  question; `fail` exits with code 3; `limit` prints a usage limit; `quit` exits with code 0.
 - Use `data-testid` attributes for anything a test needs to find.
 
 ## Commands
 
 ```
 npm install          also downloads the Electron binary
-npm run dev          run the app with hot reload
+npm run dev          run the app with hot reload (quit an installed Regatta first, see CONTRIBUTING.md)
 npm run typecheck    TypeScript, no emit
 npm test             unit tests
 npm run e2e          build, then every end-to-end test

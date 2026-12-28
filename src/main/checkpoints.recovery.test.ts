@@ -112,7 +112,7 @@ describe('finding 3: operations are journaled and recoverable', () => {
     const cwd = workspace()
     const { c, base } = make()
     const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
-    mkdirSync(join(shadowDirOf(base), 'op.json.tmp'))
+    mkdirSync(join(shadowDirOf(base), `op.json.${process.pid}.tmp`))
 
     const res = await c.rollback(step.id)
 
@@ -151,6 +151,62 @@ describe('finding 3: operations are journaled and recoverable', () => {
     expect(after.list('s1')[0]?.rolledBack).toBe(false)
   })
 
+  it('removes the copy a crash left beside a file, so Redo can put a file in place of the folder', async () => {
+    const cwd = workspace({ 'data/a': 'A', 'data/b': 'B' })
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'make data a file', () => {
+      rmSync(join(cwd, 'data'), { recursive: true })
+      writeFileSync(join(cwd, 'data'), 'agent')
+    })
+    // A crash between putting data/b in place and removing the copy it came from.
+    unlinkSync(join(cwd, 'data'))
+    mkdirSync(join(cwd, 'data'))
+    for (const [name, text] of [['a', 'A'], ['b', 'B'], ['.regatta-0123456789ab.tmp', 'B']] as const) writeFileSync(join(cwd, 'data', name), text)
+    // Not ours, though they look alike, and one that lies where nothing was restored.
+    writeFileSync(join(cwd, '.regatta-notes.tmp'), 'mine')
+    mkdirSync(join(cwd, 'other'))
+    writeFileSync(join(cwd, 'other', '.regatta-0123456789ab.tmp'), 'mine')
+    const paths = ['data', 'data/a', 'data/b']
+    const dir = shadowDirOf(base)
+    writeFileSync(join(dir, 'op.json'), JSON.stringify({ v: 2, kind: 'rollback', stepId: step.id, opId: 'abc', paths, rewoundBefore: [], pre: step.end, startedAt: 1 }))
+    writeFileSync(join(dir, 'op.applied'), paths.map((path) => `\n["abc","${path}"]\n`).join(''))
+
+    const after = make({}, base).c
+    expect((await after.redo(step.id)).verified).toBe(true)
+    expect(readFileSync(join(cwd, 'data'), 'utf8')).toBe('agent')
+    expect(readFileSync(join(cwd, '.regatta-notes.tmp'), 'utf8')).toBe('mine')
+    expect(existsSync(join(cwd, 'other', '.regatta-0123456789ab.tmp'))).toBe(true)
+  })
+
+  it.each([false, true])('offers redo only for recorded rollback writes after a crash (first write: %s)', async (written) => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'edit two files', () => {
+      writeFileSync(join(cwd, 'a.txt'), 'a agent\n')
+      writeFileSync(join(cwd, 'c.txt'), 'c agent\n')
+    })
+    const dir = shadowDirOf(base)
+    writeFileSync(join(dir, 'op.json'), JSON.stringify({
+      v: 2, kind: 'rollback', stepId: step.id, opId: 'abc', paths: ['a.txt', 'c.txt'], rewoundBefore: [], pre: step.end, startedAt: 1
+    }))
+    if (written) {
+      writeFileSync(join(dir, 'op.applied'), '\n["abc","a.txt"]\n')
+      writeFileSync(join(cwd, 'a.txt'), 'a original\n')
+    }
+
+    const after = make({}, base).c
+    expect(after.list('s1')[0]).toMatchObject({ rolledBack: written, partial: true, partialDirection: 'rollback' })
+    if (written) {
+      const redo = await after.redo(step.id)
+      expect(redo.files.find((f) => f.path === 'a.txt')?.action).toBe('restored')
+      expect(redo.files.find((f) => f.path === 'c.txt')).toMatchObject({ action: 'kept', note: 'not rolled back' })
+      expect(readFileSync(join(cwd, 'c.txt'), 'utf8')).toBe('c agent\n')
+    } else {
+      expect((await after.redo(step.id)).refused).toMatch(/Nothing to redo/)
+      expect((await after.rollback(step.id)).files.map((f) => f.action)).toEqual(['rewound', 'rewound'])
+    }
+  })
+
   it('a rollback that was recorded but never started can still be rolled back after recovery', async () => {
     const cwd = workspace()
     const { c, base } = make()
@@ -172,7 +228,7 @@ describe('finding 3: operations are journaled and recoverable', () => {
     const { c, base } = make()
     const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
     const dir = shadowDirOf(base)
-    mkdirSync(join(dir, 'steps.json.tmp'))
+    mkdirSync(join(dir, `steps.json.${process.pid}.tmp`))
 
     const res = await c.rollback(step.id)
 
@@ -181,7 +237,7 @@ describe('finding 3: operations are journaled and recoverable', () => {
     expect(res.summary).toMatch(/history could not be saved/)
     expect(existsSync(join(dir, 'op.json'))).toBe(true)
 
-    rmSync(join(dir, 'steps.json.tmp'), { recursive: true })
+    rmSync(join(dir, `steps.json.${process.pid}.tmp`), { recursive: true })
     const { c: after } = make({}, base)
     expect(after.list('s1')[0]?.rolledBack).toBe(true)
     await after.redo(step.id)
@@ -189,22 +245,45 @@ describe('finding 3: operations are journaled and recoverable', () => {
   })
 })
 
-describe('a journal that could not be cleared blocks other steps until recovery', () => {
-  it('refuses to change another step while an earlier operation is not recorded', async () => {
+describe('an operation that could not be saved', () => {
+  it('blocks other steps until it is, and does not ask for a restart', async () => {
     const cwd = workspace()
     const { c, base } = make()
     const one = await turn(c, 's1', cwd, 'one', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
     const two = await turn(c, 's1', cwd, 'two', () => writeFileSync(join(cwd, 'c.txt'), 'c agent\n'))
     const dir = shadowDirOf(base)
-    mkdirSync(join(dir, 'steps.json.tmp'))
+    mkdirSync(join(dir, `steps.json.${process.pid}.tmp`))
     await c.rollback(one.id) // history save fails: the journal stays
-    rmSync(join(dir, 'steps.json.tmp'), { recursive: true })
     expect(existsSync(join(dir, 'op.json'))).toBe(true)
 
     const res = await c.rollback(two.id)
-
-    expect(res.refused).toMatch(/Restart Regatta/)
+    expect(res.refused).toMatch(/could not be saved .* Keep Regatta open until then/)
     expect(readFileSync(join(cwd, 'c.txt'), 'utf8')).toBe('c agent\n')
+
+    rmSync(join(dir, `steps.json.${process.pid}.tmp`), { recursive: true })
+    expect((await c.rollback(two.id)).verified).toBe(true)
+    expect(readFileSync(join(cwd, 'c.txt'), 'utf8')).toBe('c original\n')
+    expect(existsSync(join(dir, 'op.json'))).toBe(false)
+    const { c: after } = make({}, base)
+    expect(after.list('s1').map((s) => [s.label, s.rolledBack, s.partial ?? false])).toEqual([['two', true, false], ['one', true, false]])
+  })
+
+  it('of another Regatta still needs a restart, after this one has saved what it has', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const one = await turn(c, 's1', cwd, 'one', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
+    const dir = shadowDirOf(base)
+    const blocked = join(dir, `steps.json.${process.pid}.tmp`)
+    mkdirSync(blocked)
+    const two = await turn(c, 's1', cwd, 'two', () => writeFileSync(join(cwd, 'c.txt'), 'c agent\n'))
+    expect(c.list('s1').map((s) => [s.label, s.unsaved ?? false])).toEqual([['two', true], ['one', false]])
+    writeFileSync(join(dir, 'op.json'), JSON.stringify({ v: 1, kind: 'rollback', stepId: one.id, opId: 'abc', paths: ['a.txt'], rewoundBefore: [], pre: one.start, startedAt: 1 }))
+    expect((await c.rollback(two.id)).refused).toMatch(/Keep Regatta open/)
+    rmSync(blocked, { recursive: true })
+    expect((await c.rollback(two.id)).refused).toMatch(/Restart Regatta/)
+    expect(c.list('s1').some((s) => s.unsaved)).toBe(false)
+    const { c: after } = make({}, base)
+    expect(after.list('s1').map((s) => s.label)).toEqual(['two', 'one'])
   })
 })
 

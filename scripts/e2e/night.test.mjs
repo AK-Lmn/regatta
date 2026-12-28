@@ -692,7 +692,12 @@ async function noRepo() {
       const text = (await win.locator(q('night-error')).innerText()).trim()
       t.check('main\'s sentence is shown, without the wrapper around it', text === 'Night watch needs a git repository with at least one commit.', text)
       t.check('the task is still queued and no night was made', (await taskCount(win)) === 1 && (await win.locator('[data-testid^=night-row-]:not([data-testid=night-row-tonight])').count()) === 0)
-      t.check('the Start buttons are back on', await win.locator(q('night-start-now')).isEnabled())
+      await buttonOn(win, 'night-start-now')
+      await buttonOn(win, 'night-schedule')
+      t.check(
+        'the Start buttons are back on',
+        (await win.locator(q('night-start-now')).isEnabled()) && (await win.locator(q('night-schedule')).isEnabled())
+      )
       await shot(t, '01-refused-inline')
       await win.locator(`${q('night-error')} button`).click()
       await win.waitForSelector(q('night-error'), { state: 'detached', timeout: 3000 })

@@ -4,6 +4,7 @@
 import { create } from 'zustand'
 import type { NewVideo, PointNote, VideoProject } from '@shared/video'
 import { bridge } from '../lib/bridge'
+import { cleanError as message } from '../lib/format'
 
 /** The three tabs of the right column. */
 export type VideoTab = 'plan' | 'activity' | 'render'
@@ -17,6 +18,7 @@ interface VideoState {
   tab: VideoTab
   /** PLAN.md as last read from the file or saved to it, by video id. The Plan tab shows it at once when it opens again. */
   plans: Record<string, string>
+  planErrors: Record<string, string>
   /** Plan text typed and not saved yet, by video id, so a look at another tab or another video does not lose it. */
   drafts: Record<string, string>
   /** The last error from main, shown inline where the action happened. */
@@ -48,12 +50,6 @@ interface VideoState {
 
 let subscribed = false
 
-/** The bridge wraps main's throws in a long prefix; show the plain sentence. */
-function message(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err)
-  return text.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
-}
-
 function upsert(state: VideoState, video: VideoProject): Record<string, VideoProject> {
   return { ...state.videos, [video.id]: video }
 }
@@ -74,7 +70,9 @@ function ensureSubscribed(set: (partial: Partial<VideoState>) => void, get: () =
     delete drafts[id]
     const plans = { ...state.plans }
     delete plans[id]
-    set({ videos, drafts, plans, selectedId: state.selectedId === id ? null : state.selectedId })
+    const planErrors = { ...state.planErrors }
+    delete planErrors[id]
+    set({ videos, drafts, plans, planErrors, selectedId: state.selectedId === id ? null : state.selectedId })
   })
 }
 
@@ -83,6 +81,7 @@ export const useVideo = create<VideoState>((set, get) => ({
   selectedId: null,
   tab: 'plan',
   plans: {},
+  planErrors: {},
   drafts: {},
   error: null,
   loaded: false,
@@ -157,10 +156,18 @@ export const useVideo = create<VideoState>((set, get) => ({
   readPlan: async (id) => {
     try {
       const body = await bridge.invoke('video:readPlan', id)
-      set((state) => ({ plans: { ...state.plans, [id]: body } }))
+      set((state) => {
+        const planErrors = { ...state.planErrors }
+        delete planErrors[id]
+        return { plans: { ...state.plans, [id]: body }, planErrors }
+      })
       return body
     } catch (err) {
-      set({ error: message(err) })
+      set((state) => {
+        const plans = { ...state.plans }
+        delete plans[id]
+        return { plans, planErrors: { ...state.planErrors, [id]: message(err) } }
+      })
       return ''
     }
   },

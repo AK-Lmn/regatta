@@ -4,13 +4,14 @@ import { useCallback, useEffect, useState } from 'react'
 import { FolderOpen, RefreshCw } from 'lucide-react'
 import type { EmptyTrashEntryReport, StorageReport } from '@shared/types'
 import { bridge } from '../../lib/bridge'
+import { cleanError, clock } from '../../lib/format'
 import { useNow } from '../../lib/useNow'
 import { Button, IconButton } from '../../components/ui'
 import { SectionTitle } from './common'
 import { LeftoverRow } from './storage/LeftoverRow'
 import { RemoveConfirm } from './storage/RemoveConfirm'
 import { TrashBlock } from './storage/TrashBlock'
-import { cleanError, clock, removalResult, storageBytesLabel } from './storage/labels'
+import { removalSummary, storageBytesLabel } from './storage/labels'
 
 export function StorageSection(): React.JSX.Element {
   const now = useNow()
@@ -94,12 +95,10 @@ export function StorageSection(): React.JSX.Element {
     void bridge
       .invoke('storage:removeWorktrees', paths)
       .then((next) => {
-        const listed = new Set(next.leftovers.map((l) => l.path))
-        const kept = paths.filter((p) => listed.has(p)).length
         setReport(next)
         setSelected(new Set())
         setShowConfirm(false)
-        setResult(removalResult(paths.length - kept, kept))
+        setResult(removalSummary(paths, next))
       })
       .catch((err) => setRemoveError(cleanError(err)))
       .finally(() => setRemoving(false))
@@ -199,7 +198,7 @@ export function StorageSection(): React.JSX.Element {
             </div>
 
             <p className="mt-2 text-[11.5px] leading-relaxed text-faint" data-testid="storage-hint">
-              Selected worktrees move into Regatta&apos;s trash with their files and commits kept. Branches stay until you empty the trash.
+              Selected worktrees move into Regatta&apos;s trash with their files and commits kept. When you empty the trash, Regatta checks which branches it can delete.
             </p>
 
             {showConfirm && (

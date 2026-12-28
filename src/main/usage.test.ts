@@ -114,6 +114,38 @@ describe('readUsage', () => {
     expect(claude!.daily.slice(0, 12)).toEqual(new Array(12).fill(0))
   })
 
+  it('counts a Claude reply once when it is written as several lines', async () => {
+    const home = tempHome()
+    const path = join(home, 'projects', 'repo', 'blocks.jsonl')
+    const line = (id: string, output: number): unknown => ({
+      type: 'assistant',
+      timestamp: iso(NOW - HOUR),
+      message: { id, usage: { input_tokens: 10, output_tokens: output, cache_creation_input_tokens: 100 } }
+    })
+    // One line per content block: the same message id, and the usage of the whole reply so far.
+    writeLines(path, [line('msg-1', 1), line('msg-1', 5), line('msg-1', 5), line('msg-2', 7)])
+    const summary = await readUsage(deps({ sessions: () => [makeSession({ transcriptPath: path })], home: () => home }))
+
+    expect(summary.agents.find((a) => a.agent === 'claude')!.tokensToday).toBe(10 + 5 + 100 + 10 + 7 + 100)
+  })
+
+  it('counts a Claude reply once across copied transcript files, using its largest count', async () => {
+    const home = tempHome()
+    const line = (id: string | null, output: number): unknown => ({
+      type: 'assistant',
+      timestamp: iso(NOW - HOUR),
+      message: { ...(id ? { id } : {}), usage: { input_tokens: 10, output_tokens: output, cache_creation_input_tokens: 100 } }
+    })
+    const first = join(home, 'projects', 'repo', 'first.jsonl')
+    const second = join(home, 'projects', 'repo', 'second.jsonl')
+    writeLines(first, [line('msg-1', 1), line('msg-1', 5), line(null, 3)])
+    writeLines(second, [line('msg-1', 1), line('msg-1', 5), line(null, 3)])
+    const sessions = [first, second].map((path, index) => makeSession({ id: `s${index}`, transcriptPath: path }))
+    const summary = await readUsage(deps({ sessions: () => sessions, home: () => home }))
+
+    expect(summary.agents.find((a) => a.agent === 'claude')!.tokensToday).toBe(10 + 5 + 100 + 2 * (10 + 3 + 100))
+  })
+
   it('skips a transcript that is not there and reports nothing when none can be read', async () => {
     const home = tempHome()
     const summary = await readUsage(
@@ -130,13 +162,15 @@ describe('readUsage', () => {
       { timestamp: iso(NOW - DAY), payload: { info: { total_token_usage: { input_tokens: 400, output_tokens: 50 } } } }
     ], home)
     rollout('2026-06', '15', 'rollout-b.jsonl', [
-      { timestamp: iso(NOW - 20 * HOUR), payload: { info: { total_token_usage: { input_tokens: 5, output_tokens: 5 } } } }
+      { timestamp: iso(NOW - 2 * HOUR), payload: { info: { total_token_usage: { input_tokens: 5, output_tokens: 5 } } } }
     ], home)
-    // Last month is not read at all.
+    // An inactive file from last month is not read.
     rollout('2026-05', '30', 'rollout-old.jsonl', [
       { payload: { info: { total_token_usage: { input_tokens: 99999, output_tokens: 99999 } } } }
     ], home)
 
+    const old = new Date(2026, 4, 30)
+    utimesSync(join(home, '.codex', 'sessions', '2026', '05', '30', 'rollout-old.jsonl'), old, old)
     const summary = await readUsage(deps({ home: () => home }))
     const codex = summary.agents.find((a) => a.agent === 'codex')
     expect(codex).toBeDefined()
@@ -147,6 +181,74 @@ describe('readUsage', () => {
     expect(codex!.daily[12]).toBe(450)
     expect(codex!.daily[13]).toBe(10)
     expect(codex!.tokensMonth).toBe(460)
+  })
+
+  it('counts Codex increases in file order when the clock goes back', async () => {
+    const home = tempHome()
+    const reading = (at: number, input_tokens: number) => ({
+      timestamp: iso(at), payload: { info: { total_token_usage: { input_tokens } } }
+    })
+    rollout('2026-06', '15', 'rollout-clock.jsonl', [
+      reading(NOW - HOUR, 100),
+      reading(NOW - 2 * HOUR, 150),
+      reading(NOW, 200)
+    ], home)
+
+    const summary = await readUsage(deps({ home: () => home }))
+    expect(summary.agents.find((a) => a.agent === 'codex')?.tokensToday).toBe(200)
+  })
+
+  it('counts new tokens in a Codex session started before the chart window last month', async () => {
+    const home = tempHome()
+    const start = new Date(2026, 4, 31, 12).getTime()
+    const now = new Date(2026, 5, 15, 12).getTime()
+    rollout('2026-05', '31', 'rollout-resumed.jsonl', [
+      { timestamp: iso(start), payload: { info: { total_token_usage: { input_tokens: 100 } } } },
+      { timestamp: iso(now), payload: { info: { total_token_usage: { input_tokens: 150 } } } }
+    ], home)
+
+    utimesSync(join(home, '.codex', 'sessions', '2026', '05', '31', 'rollout-resumed.jsonl'), new Date(now), new Date(now))
+    const summary = await readUsage(deps({ home: () => home, now: () => now }))
+    const codex = summary.agents.find((a) => a.agent === 'codex')
+    expect(codex?.tokensToday).toBe(50)
+    expect(codex?.tokensMonth).toBe(50)
+    expect(codex?.daily[13]).toBe(50)
+    expect(codex?.runs).toBe(0)
+  })
+
+  it('charges Codex increases to the local day each increase was reported, across midnight', async () => {
+    const home = tempHome()
+    const before = new Date(2026, 5, 15, 23, 50).getTime()
+    const after = new Date(2026, 5, 16, 0, 10).getTime()
+    const now = new Date(2026, 5, 16, 0, 20).getTime()
+    rollout('2026-06', '15', 'rollout-cross.jsonl', [
+      { timestamp: iso(before), payload: { info: { total_token_usage: { input_tokens: 70, output_tokens: 30 } } } },
+      { timestamp: iso(after), payload: { info: { total_token_usage: { input_tokens: 100, output_tokens: 50 } } } }
+    ], home)
+
+    const summary = await readUsage(deps({ home: () => home, now: () => now }))
+    const codex = summary.agents.find((a) => a.agent === 'codex')
+    expect(codex?.tokensToday).toBe(50)
+    expect(codex?.daily[12]).toBe(100)
+    expect(codex?.daily[13]).toBe(50)
+  })
+
+  it('starts again from a lower Codex cumulative count without making a negative day', async () => {
+    const home = tempHome()
+    const before = new Date(2026, 5, 15, 23, 50).getTime()
+    const drop = new Date(2026, 5, 16, 0, 5).getTime()
+    const rise = new Date(2026, 5, 16, 0, 10).getTime()
+    const now = new Date(2026, 5, 16, 0, 20).getTime()
+    rollout('2026-06', '15', 'rollout-drop.jsonl', [
+      { timestamp: iso(before), payload: { info: { total_token_usage: { input_tokens: 100, output_tokens: 50 } } } },
+      { timestamp: iso(drop), payload: { info: { total_token_usage: { input_tokens: 15, output_tokens: 5 } } } },
+      { timestamp: iso(rise), payload: { info: { total_token_usage: { input_tokens: 35, output_tokens: 15 } } } }
+    ], home)
+
+    const summary = await readUsage(deps({ home: () => home, now: () => now }))
+    const codex = summary.agents.find((a) => a.agent === 'codex')
+    expect(codex?.daily[12]).toBe(150)
+    expect(codex?.tokensToday).toBe(30)
   })
 
   it('includes previous month Codex days in the 14-day chart on the 1st while counting runs and tokensMonth for the current month only', async () => {
@@ -396,7 +498,7 @@ describe('usage cache', () => {
     expect(getUsageCacheSize()).toBe(1)
 
     for (let i = 0; i < USAGE_CACHE_MAX_FILES - 1; i += 1) {
-      __usageFileCache.set(`/fake/cache-${i}.jsonl`, { kind: 'claude', size: 1, mtimeMs: 1, days: [], ok: true })
+      __usageFileCache.set(`/fake/cache-${i}.jsonl`, { kind: 'claude', size: 1, mtimeMs: 1, messages: [], loose: [], ok: true })
     }
     expect(getUsageCacheSize()).toBe(USAGE_CACHE_MAX_FILES)
 

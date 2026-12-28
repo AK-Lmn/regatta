@@ -27,10 +27,14 @@ export interface AgentDefinition {
   args: string[]
   /** Two letter mark drawn in our own badge style. */
   monogram: string
-  /** Badge color (hex). */
+  /** Badge color (hex) in the dark themes. */
   color: string
+  /** The same for the light themes, where that one would be too pale to read. */
+  lightColor?: string
   /** Best signal this agent offers. "output" means Regatta reads the terminal only. */
   signals: SignalSource
+  /** The command from the agent's official page that installs it. Only shown and copied, never run. */
+  install?: string
   /** Hidden from menus unless running tests. */
   internal?: boolean
 }
@@ -75,6 +79,10 @@ export interface SessionInfo {
   branch: string | null
   /** Set when the agent hit its usage limit (see docs/design/phase4.md, Relay). */
   limit: LimitInfo | null
+  /** The user has written something here that the agent did not get yet, so the pane is not idle for them. */
+  draft?: boolean
+  /** A prompt has waited a moment by now, because the undo point of its step is still being made. */
+  saving?: boolean
   /** Claude Code's transcript file for this session, from its hook payloads. */
   transcriptPath: string | null
   /** The sign-in this pane runs with (an AccountInfo id); null for agents without accounts. */
@@ -180,6 +188,8 @@ export interface GitStatus {
 
 export interface WorktreeInfo {
   path: string
+  /** The project's folder in it: the worktree itself, or the same folder below it when the project is below the top of its repository. */
+  cwd: string
   branch: string
 }
 

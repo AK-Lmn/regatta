@@ -2,45 +2,18 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { AGENTS, AGENT_ORDER } from '@shared/agents'
+import { AGENTS, agentOrder } from '@shared/agents'
 import type { AgentKind, DetectedAgent } from '@shared/types'
-import type { AgentUsage, LiveLimits, UsageSummary } from '@shared/usage'
+import { DAILY_DAYS, recentDays, type AgentUsage, type LiveLimits, type UsageSummary } from '@shared/usage'
 import { bridge } from '../../lib/bridge'
+import { clock, formatTokens } from '../../lib/format'
 import { useNow } from '../../lib/useNow'
 import { useSessions } from '../../store/sessions'
 import { AgentBadge } from '../../components/marks'
 import { Button, cx } from '../../components/ui'
 import { BudgetsPanel } from './usage/BudgetsPanel'
 
-const DAYS = 14
-
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-
-/** "0", "942", "4.1k", "86.3k", "1.2m". */
-function formatTokens(tokens: number): string {
-  if (tokens < 1000) return String(Math.round(tokens))
-  if (tokens < 1_000_000) return `${(tokens / 1000).toFixed(1)}k`
-  return `${(tokens / 1_000_000).toFixed(1)}m`
-}
-
-/** "18:42" in local time. */
-function clock(ms: number): string {
-  const d = new Date(ms)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-}
-
-/** Day keys for the last 14 days ending today, oldest first, matching what the main process sends. */
-function dayKeys(count: number): string[] {
-  const cursor = new Date()
-  cursor.setHours(0, 0, 0, 0)
-  const pad = (n: number): string => String(n).padStart(2, '0')
-  const keys = [`${cursor.getFullYear()}-${pad(cursor.getMonth() + 1)}-${pad(cursor.getDate())}`]
-  for (let i = 1; i < count; i += 1) {
-    cursor.setDate(cursor.getDate() - 1)
-    keys.unshift(`${cursor.getFullYear()}-${pad(cursor.getMonth() + 1)}-${pad(cursor.getDate())}`)
-  }
-  return keys
-}
 
 /** "Jun 12" from a "YYYY-MM-DD" key. */
 function dayLabel(key: string): string {
@@ -63,7 +36,7 @@ function resetIn(ms: number): string {
 
 /** Fourteen bars, tallest one full height, with the date and count in a tooltip. */
 function DailyBars({ daily }: { daily: number[] }): React.JSX.Element {
-  const keys = useMemo(() => dayKeys(daily.length || DAYS), [daily.length])
+  const keys = useMemo(() => recentDays(Date.now(), daily.length || DAILY_DAYS), [daily.length])
   const max = Math.max(1, ...daily)
   return (
     <div className="mt-2 flex h-9 items-end gap-[3px]" data-testid="usage-chart">
@@ -119,7 +92,17 @@ function LimitRow({
   )
 }
 
-function AgentCard({ agent, usage }: { agent: DetectedAgent; usage: AgentUsage | null }): React.JSX.Element {
+function AgentCard({
+  agent,
+  usage,
+  partial,
+  unreadable
+}: {
+  agent: DetectedAgent
+  usage: AgentUsage | null
+  partial: boolean
+  unreadable?: string
+}): React.JSX.Element {
   return (
     <div data-testid="usage-card" data-agent={agent.kind} className="rounded-lg border border-line bg-panel px-3 py-2.5">
       <div className="flex items-center gap-2.5">
@@ -138,15 +121,15 @@ function AgentCard({ agent, usage }: { agent: DetectedAgent; usage: AgentUsage |
           <DailyBars daily={usage.daily} />
         </>
       ) : (
-        <p className="mt-1.5 text-[12px] text-muted">Not reported by this CLI</p>
+        !partial && <p className="mt-1.5 text-[12px] text-muted">Not reported by this CLI</p>
+      )}
+      {partial && (
+        <p data-testid="usage-partial" className="mt-1.5 break-words text-[11.5px] leading-relaxed text-st-waiting">
+          Could not read all usage. The real total may be higher.{unreadable ? ` Check the folder ${unreadable}` : ''}
+        </p>
       )}
     </div>
   )
-}
-
-function agentOrder(kind: AgentKind): number {
-  const index = AGENT_ORDER.indexOf(kind)
-  return index === -1 ? AGENT_ORDER.length : index
 }
 
 export function UsageSection(): React.JSX.Element {
@@ -160,7 +143,7 @@ export function UsageSection(): React.JSX.Element {
     void bridge
       .invoke('usage:summary')
       .then((next) => setSummary(next))
-      .catch(() => setSummary({ agents: [], limits: [], checkedAt: Date.now() }))
+      .catch(() => setSummary(null))
       .finally(() => setBusy(false))
   }, [])
 
@@ -206,12 +189,21 @@ export function UsageSection(): React.JSX.Element {
       </div>
 
       <div className="mt-3 space-y-1.5" data-testid="usage-cards">
-        {cards.map((card) => (
-          <AgentCard key={card.agent.kind} agent={card.agent} usage={card.usage} />
+        {!summary && !busy && (
+          <p role="alert" className="text-[12.5px] text-st-waiting">Could not load usage. Click Refresh to try again.</p>
+        )}
+        {summary && cards.map((card) => (
+          <AgentCard
+            key={card.agent.kind}
+            agent={card.agent}
+            usage={card.usage}
+            partial={summary?.incomplete?.includes(card.agent.kind) ?? false}
+            unreadable={summary?.unreadable?.[card.agent.kind]}
+          />
         ))}
       </div>
 
-      {cards.length === 0 && (
+      {summary && cards.length === 0 && (
         <p className="mt-3 text-[12.5px] leading-relaxed text-muted">
           No CLI records yet. Start an agent and its runs show up here.
         </p>

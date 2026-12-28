@@ -5,6 +5,7 @@
 import { create } from 'zustand'
 import type { BoardData } from '@shared/board'
 import { bridge } from '../../lib/bridge'
+import { cleanError as message } from '../../lib/format'
 
 interface BoardState {
   data: BoardData
@@ -15,11 +16,6 @@ interface BoardState {
   unarchive: (id: string) => Promise<void>
   sendBack: (id: string, note: string) => Promise<boolean>
   clearError: () => void
-}
-
-function message(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err)
-  return text.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 }
 
 const EMPTY: BoardData = { archived: [], notes: {} }
@@ -41,7 +37,7 @@ export const useBoard = create<BoardState>((set) => ({
     try {
       set({ data: await bridge.invoke('board:archive', id), error: null })
     } catch (err) {
-      set({ error: message(err) })
+      set({ error: `Not saved. ${message(err)}` })
     }
   },
 
@@ -49,7 +45,7 @@ export const useBoard = create<BoardState>((set) => ({
     try {
       set({ data: await bridge.invoke('board:unarchive', id), error: null })
     } catch (err) {
-      set({ error: message(err) })
+      set({ error: `Not saved. ${message(err)}` })
     }
   },
 
@@ -58,7 +54,7 @@ export const useBoard = create<BoardState>((set) => ({
       set({ data: await bridge.invoke('board:sendBack', id, note), error: null })
       return true
     } catch (err) {
-      set({ error: message(err) })
+      set({ error: `Not saved. ${message(err)}` })
       return false
     }
   },

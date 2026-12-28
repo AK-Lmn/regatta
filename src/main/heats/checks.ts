@@ -12,6 +12,8 @@ export { KILL_GRACE_MS }
 /** A check that never finishes inside ten minutes is a hang, not a slow test suite. */
 export const CHECK_TIMEOUT_MS = 10 * 60 * 1000
 const MAX_TAIL_LINES = 40
+/** A line can be megabytes long, and the tail goes to the next agent as part of one command line argument. */
+const MAX_TAIL_CHARS = 16 * 1024
 /** Output kept per command: the end of it, which is where failures are reported. */
 const MAX_OUTPUT_CHARS = 8 * 1024 * 1024
 
@@ -146,10 +148,13 @@ export function runShell(command: string, opts: ShellOptions): Promise<ShellResu
     })
     const group = supervise(child, opts.supervise)
 
-    const collect = (chunk: Buffer): void => {
-      output += chunk.toString('utf8')
+    const collect = (chunk: string): void => {
+      output += chunk
       if (output.length > MAX_OUTPUT_CHARS) output = output.slice(output.length - MAX_OUTPUT_CHARS)
     }
+    // Decoded by the stream, which keeps a letter whole when its bytes arrive in two chunks.
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', collect)
     child.stderr?.on('data', collect)
     child.on('error', (err) => {
@@ -219,5 +224,6 @@ export async function runChecks(
 export function tail(output: string, lines = MAX_TAIL_LINES): string {
   const all = output.replace(/\r/g, '').split('\n')
   while (all.length > 0 && all[all.length - 1]!.trim().length === 0) all.pop()
-  return all.slice(Math.max(0, all.length - lines)).join('\n')
+  const kept = all.slice(Math.max(0, all.length - lines)).join('\n')
+  return kept.length > MAX_TAIL_CHARS ? `…${kept.slice(1 - MAX_TAIL_CHARS)}` : kept
 }

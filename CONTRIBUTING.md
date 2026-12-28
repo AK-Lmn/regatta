@@ -4,11 +4,18 @@ Thanks for your interest. Regatta is an Electron app for macOS (Electron, React,
 
 ## Build and run
 
-You need macOS, Node.js 22.12 or newer, npm, and git.
+You need macOS, Node.js 22 (22.22.2 or newer) or 24.15 or newer, npm, and git.
 
 ```
 npm ci
 npm run dev
+```
+
+This uses the same app data as an installed Regatta, so only one of them can be open: the second one brings the window of
+the first to the front and ends. To have both open, give yours a folder of its own:
+
+```
+REGATTA_USER_DATA=~/.regatta-dev npm run dev
 ```
 
 ## Check your change

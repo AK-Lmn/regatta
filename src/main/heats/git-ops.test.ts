@@ -1,7 +1,7 @@
 // Git helpers for heats, against real repositories in temp folders.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -16,6 +16,7 @@ import {
   commitAll,
   commitCount,
   countTestsAt,
+  createBranchIfFree,
   currentBranch,
   diffBetween,
   diffFrom,
@@ -30,6 +31,7 @@ import {
   mergeHeadExists,
   operationInProgress,
   parseShortstat,
+  repoTop,
   tryGit
 } from './git-ops'
 
@@ -48,8 +50,8 @@ function temp(prefix: string): string {
 }
 
 /** A repository with one commit, a test file and a guard file. */
-function makeRepo(): string {
-  const dir = temp('regatta-heat-repo-')
+function makeRepo(dir = temp('regatta-heat-repo-')): string {
+  mkdirSync(dir, { recursive: true })
   sh(['init', '-b', 'main'], dir)
   mkdirSync(join(dir, 'test'), { recursive: true })
   writeFileSync(join(dir, 'test', 'cart.test.js'), CART)
@@ -196,9 +198,9 @@ describe('working in a lane worktree', () => {
 
   it('lets a read failure through instead of dropping the file', async () => {
     const repo = makeRepo()
-    // The tree names a test path whose content git cannot show (a submodule entry with no object).
-    sh(['update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},test/gone.test.js`], repo)
-    sh([...IDENTITY, 'commit', '-m', 'unreadable entry'], repo)
+    // The tree names a test file whose content git no longer has.
+    const id = sh(['rev-parse', 'HEAD:test/cart.test.js'], repo).trim()
+    rmSync(join(repo, '.git', 'objects', id.slice(0, 2), id.slice(2)), { force: true })
     await expect(countTestsAt(repo, 'HEAD')).rejects.toThrow()
   }, 30000)
 })
@@ -225,6 +227,21 @@ describe('dirtyTracked failing', () => {
 })
 
 describe('branches and history', () => {
+  it('never follows a symbolic ref when claiming a free branch name', async () => {
+    const repo = makeRepo()
+    const targetTip = sh(['rev-parse', 'HEAD'], repo).trim()
+    sh(['branch', 'target', targetTip], repo)
+    writeFileSync(join(repo, 'README.md'), '# regatta\nmore\n')
+    sh(['add', 'README.md'], repo)
+    sh([...IDENTITY, 'commit', '-m', 'second commit'], repo)
+    const base = sh(['rev-parse', 'HEAD'], repo).trim()
+    sh(['symbolic-ref', 'refs/heads/regatta/racey', 'refs/heads/target'], repo)
+
+    expect(await createBranchIfFree(repo, 'regatta/racey', base)).toBe(false)
+    expect(sh(['rev-parse', 'target'], repo).trim()).toBe(targetTip)
+    expect(sh(['symbolic-ref', 'refs/heads/regatta/racey'], repo).trim()).toBe('refs/heads/target')
+  }, 30000)
+
   it('names the branch, and says null on a detached HEAD', async () => {
     const repo = makeRepo()
     expect(await currentBranch(repo)).toBe('main')
@@ -317,6 +334,21 @@ function tmpIsCaseInsensitive(): boolean {
   return existsSync(join(dir, 'pROBE'))
 }
 
+describe('Git path output', () => {
+  it('does not trim a trailing space from the repository path', async () => {
+    const parent = temp('regatta-heat-space-')
+    const repo = makeRepo(join(parent, 'repo '))
+    const decoy = makeRepo(join(parent, 'repo'))
+    writeFileSync(join(decoy, 'test', 'cart.test.js'), "it('decoy', () => { expect(1).toBe(1) })\n")
+    sh(['add', '.'], decoy)
+    sh([...IDENTITY, 'commit', '-m', 'decoy'], decoy)
+
+    expect(await countTestsAt(repo, 'HEAD')).toEqual({ 'test/cart.test.js': { cases: 2, assertions: 2 } })
+    // Git prints the real path; the temporary folder of macOS is behind a link.
+    expect(await repoTop(repo)).toBe(realpathSync(repo))
+  })
+})
+
 describe('ignoredCollisions', () => {
   const ignore = (repo: string, text: string): void => writeFileSync(join(repo, '.gitignore'), text)
   /** Commits `files` (path to content, null deletes) on a branch `topic` made from main, then returns to main. */
@@ -405,7 +437,3 @@ describe('ignoredCollisions', () => {
     expect(isCaseInsensitive(join(dir, 'nowhere'))).toBe(false)
   })
 })
-
-function readFile(path: string): string {
-  return execFileSync('/bin/cat', [path], { encoding: 'utf8' })
-}

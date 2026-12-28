@@ -28,8 +28,9 @@ import {
   writeFileSync
 } from 'node:fs'
 import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-export const repo = new URL('../..', import.meta.url).pathname
+export const repo = fileURLToPath(new URL('../..', import.meta.url))
 
 const standinsDir = join(repo, 'scripts', 'e2e', 'standins')
 
@@ -145,6 +146,11 @@ export function buildPath(machinePath, standinsBin, mirrorRoot, hidden) {
   return dirs.join(delimiter)
 }
 
+/** Puts the stand-in for one agent command on a world's PATH, as if that agent had just been installed. */
+export function installStandin(world, name) {
+  symlinkSync(join(standinsDir, 'agent.sh'), join(world, 'bin', name))
+}
+
 /**
  * Makes the world folder with its home, git config, stand-ins and worktrees folder, and returns its paths and the
  * environment variables that point an app at it. `launch` calls this; the world test calls it to look at the result.
@@ -162,7 +168,8 @@ export function makeWorld(opts = {}) {
     const file = join(standinsDir, script)
     if (!isExecutable(file)) chmodSync(file, 0o755)
   }
-  for (const name of AGENT_COMMANDS) symlinkSync(join(standinsDir, 'agent.sh'), join(bin, name))
+  const missing = opts.missingAgents ?? []
+  for (const name of AGENT_COMMANDS) if (!missing.includes(name)) installStandin(world, name)
   for (const name of SERVICE_COMMANDS) symlinkSync(join(standinsDir, 'service.sh'), join(bin, name))
   if (isExecutable(REAL_SSH)) symlinkSync(join(standinsDir, 'ssh.sh'), join(bin, 'ssh'))
 
@@ -181,7 +188,7 @@ export function makeWorld(opts = {}) {
     REGATTA_TEST_HOME: home,
     GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1',
-    PATH: buildPath(process.env.PATH ?? '', bin, join(world, 'path'), ABSENT_COMMANDS),
+    PATH: buildPath(process.env.PATH ?? '', bin, join(world, 'path'), [...ABSENT_COMMANDS, ...missing]),
     REGATTA_WORKTREES_DIR: process.env.REGATTA_WORKTREES_DIR || join(world, 'worktrees')
   }
   return { world, home, env }
@@ -199,7 +206,7 @@ async function captureWindow(app, url) {
       const wins = BrowserWindow.getAllWindows()
       const target = wins.find((w) => w.webContents.getURL() === pageUrl) ?? null
       if (!target) return null
-      const image = await target.webContents.capturePage()
+      const image = await target.webContents.capturePage(undefined, { stayHidden: true })
       if (image.isEmpty()) return null
       const data = image.toPNG()
       if (!data || data.length === 0) return null
@@ -215,10 +222,11 @@ async function captureWindow(app, url) {
 /**
  * Launches the built app (run `npm run build` first) in a fake world and returns helpers.
  * @param {string} name test name, used for the screenshot folder
- * @param {{ cwd?: string, visible?: boolean, env?: Record<string, string>, profile?: string, executablePath?: string, realHome?: boolean, homeFiles?: Record<string, string>, welcome?: boolean }} [opts]
+ * @param {{ cwd?: string, visible?: boolean, env?: Record<string, string>, profile?: string, executablePath?: string, realHome?: boolean, homeFiles?: Record<string, string>, welcome?: boolean, missingAgents?: string[] }} [opts]
  *   `env` adds environment variables and wins over the world's; `profile` is the user data folder to use (made
  *   fresh inside the world when absent); `realHome` keeps the machine's real home (and nothing else real);
  *   `homeFiles` maps paths inside the fake home to the text to write there before the app starts.
+ *   `missingAgents` lists agent commands (see AGENT_COMMANDS) that are not on PATH.
  *   `welcome` shows the first-run welcome sheet (every launch otherwise starts with it already seen).
  *   `executablePath` launches a packaged app binary directly (no app-path argument) instead of the dev build.
  */

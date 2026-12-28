@@ -1,19 +1,26 @@
 // Git helpers for heats: worktrees under one folder, lane commits, live diffs, merges.
 // Every command is an argument list for execFile, never a shell string, and always has a timeout.
 
-import { execFile, execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { createHash, randomBytes } from 'node:crypto'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { availableParallelism, tmpdir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { countTests, isTestFile } from '../../shared/heats'
-import type { TestCounts } from '../../shared/heats'
+import type { CheckSpec, TestCounts } from '../../shared/heats'
 import { processesInside } from './procgroup'
 import { withoutRepoRouting } from '../env'
 
 /** Git commands here are small local ones; a minute is a hang, not a slow disk. */
 export const GIT_TIMEOUT_MS = 60_000
+
+/** Removes Git's record newline without trimming whitespace that belongs to a path. */
+export function stripGitNewline(text: string): string {
+  return text.replace(/\r?\n$/, '')
+}
+
 const MAX_BUFFER = 8 * 1024 * 1024
+/** How many processes copy or check out files side by side: half the cores, so the computer stays usable, but 2 to 4. */
+const JOBS = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)))
 
 /** The identity lane commits are made with, so a heat never needs the user's git config. */
 export const HEAT_AUTHOR = 'Regatta <regatta@localhost>'
@@ -76,9 +83,6 @@ const FILTER_CONFIG_PATTERN = '^filter\\..*\\.(clean|smudge|process)$'
 const SANDBOX_CONFIG_PATTERN = '^(filter\\..*\\.(clean|smudge|process)|hook\\..*\\.(command|event))$'
 const FILTER_CONFIG_LINE = /^filter\.([\s\S]+)\.(clean|smudge|process)$/
 const HOOK_CONFIG_LINE = /^hook\.([\s\S]+)\.(command|event)$/
-
-export const CLEAN_FILTER_KEPT =
-  'Kept: this repository uses a clean filter (for example Git LFS), so Regatta leaves the worktree for you; remove it with git worktree remove when you are done.'
 
 export class HooksSandboxError extends Error {}
 
@@ -313,8 +317,9 @@ export async function branchName(cwd: string): Promise<string> {
 
 /** The branch `cwd` is on, or null when HEAD is detached. */
 export async function currentBranch(cwd: string): Promise<string | null> {
-  const name = (await tryGit(['symbolic-ref', '--short', '-q', 'HEAD'], cwd))?.trim()
-  return name ? name : null
+  // --short can print heads/main when a tag is also named main.
+  const ref = (await tryGit(['symbolic-ref', '-q', 'HEAD'], cwd))?.replace(/\n$/, '')
+  return ref?.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : null
 }
 
 /** True when the local branch exists. */
@@ -348,7 +353,7 @@ export async function isAncestor(cwd: string, commit: string, ref: string): Prom
 
 /** The folder with git's own files for `cwd` (for a linked worktree, its private folder). */
 async function gitDirOf(cwd: string): Promise<string> {
-  const out = (await git(['rev-parse', '--git-dir'], cwd)).trim()
+  const out = stripGitNewline(await git(['rev-parse', '--git-dir'], cwd))
   return isAbsolute(out) ? out : resolve(cwd, out)
 }
 
@@ -393,23 +398,9 @@ export async function abortMerge(cwd: string): Promise<boolean> {
   return true
 }
 
-/**
- * Whose merge is underway in `cwd`: none, one for exactly the commit `sha` (ours: a merge of that
- * commit is what we ran), or one for anything else (the user's own).
- */
-export async function mergeHeadOwner(cwd: string, sha: string): Promise<'none' | 'ours' | 'foreign'> {
-  const file = join(await gitDirOf(cwd), 'MERGE_HEAD')
-  if (!existsSync(file)) return 'none'
-  const heads = readFileSync(file, 'utf8')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-  return heads.length === 1 && heads[0] === sha ? 'ours' : 'foreign'
-}
-
 /** The git folder that every worktree of this repository shares, as an absolute path. */
 export async function gitCommonDir(cwd: string): Promise<string> {
-  const out = (await git(['rev-parse', '--git-common-dir'], cwd)).trim()
+  const out = stripGitNewline(await git(['rev-parse', '--git-common-dir'], cwd))
   return isAbsolute(out) ? out : resolve(cwd, out)
 }
 
@@ -422,9 +413,28 @@ export async function projectPrefix(cwd: string): Promise<string> {
   return (await git(['rev-parse', '--show-prefix'], cwd)).replace(/\n$/, '')
 }
 
+/**
+ * Git reports a physical project prefix in the original checkout. The commit can have a link
+ * there instead. Check each directory before creating children or starting a process in it.
+ */
+export function worktreeProjectFolder(worktree: string, prefix: string): string {
+  if (!lstatSync(worktree).isDirectory()) throw new Error(`The worktree folder at ${worktree} was replaced.`)
+  let folder = worktree
+  for (const part of prefix.split('/')) {
+    if (!part) continue
+    if (part === '.' || part === '..') throw new Error('Invalid project folder in the worktree.')
+    folder = join(folder, part)
+    const entry = lstatSync(folder, { throwIfNoEntry: false })
+    if (!entry) mkdirSync(folder)
+    else if (entry.isSymbolicLink()) throw new Error(`The project folder in the worktree goes through a symlink at ${folder}.`)
+    else if (!entry.isDirectory()) throw new Error(`The project needs a folder at ${folder}, but a file is there.`)
+  }
+  return folder
+}
+
 /** The top folder of the working tree that `cwd` is in. */
 export async function repoTop(cwd: string): Promise<string> {
-  return (await git(['rev-parse', '--show-toplevel'], cwd)).trim()
+  return stripGitNewline(await git(['rev-parse', '--show-toplevel'], cwd))
 }
 
 /** True when the volume `dir` is on treats names that differ only in case as the same file. */
@@ -493,9 +503,9 @@ function pathExists(top: string, relative: string): boolean {
 
 /** Every worktree git knows for this repository, with the branch it has checked out (null when detached). */
 export async function registeredWorktrees(cwd: string): Promise<{ path: string; branch: string | null }[]> {
-  const out = await git(['worktree', 'list', '--porcelain'], cwd)
+  const out = await git(['worktree', 'list', '--porcelain', '-z'], cwd)
   const list: { path: string; branch: string | null }[] = []
-  for (const line of out.split('\n')) {
+  for (const line of out.split('\0')) {
     if (line.startsWith('worktree ')) list.push({ path: line.slice('worktree '.length), branch: null })
     else if (line.startsWith('branch ') && list.length > 0) list[list.length - 1]!.branch = line.slice('branch '.length).replace(/^refs\/heads\//, '')
   }
@@ -524,7 +534,7 @@ export function worktreeGitdir(path: string): string | null {
  */
 export function worktreeIdentity(path: string): string | null {
   const pointer = worktreeGitdir(path)
-  const written = pointer?.match(/^gitdir:\s*(.+)$/)?.[1]?.trim()
+  const written = pointer?.match(/^gitdir:\s*(.+)$/s)?.[1]?.trim()
   if (!written) return null
   // With worktree.useRelativePaths the pointer is relative to the worktree's folder, not to this process.
   const dir = isAbsolute(written) ? written : resolve(path, written)
@@ -546,8 +556,8 @@ export function sameWorktree(path: string, recorded: string | null): boolean {
   const now = worktreeIdentity(path)
   if (now === null) return false
   if (now === recorded) return true
-  const old = recorded.match(/^(.*)\|\d+:(\d+)\|([\d.e+-]+)$/)
-  const current = now.match(/^(.*)\|i(\d+)\|([\d.e+-]+)$/)
+  const old = recorded.match(/^(.*)\|\d+:(\d+)\|([\d.e+-]+)$/s)
+  const current = now.match(/^(.*)\|i(\d+)\|([\d.e+-]+)$/s)
   return old !== null && current !== null && old[1] === current[1] && old[2] === current[2] && old[3] === current[3]
 }
 
@@ -556,14 +566,55 @@ export async function branchCheckedOut(cwd: string, branch: string): Promise<boo
   return (await registeredWorktrees(cwd)).some((entry) => entry.branch === branch)
 }
 
-/** Adds a worktree of `root` on a new branch at `base`. */
+/**
+ * Creates a branch only when it is still free, in one git ref update. Returns false when another
+ * actor won the race; anything else throws, and then the branch is left alone because ownership is unsure.
+ */
+export async function createBranchIfFree(root: string, branch: string, base: string): Promise<boolean> {
+  try {
+    await git(['update-ref', '--no-deref', `refs/heads/${branch}`, base, ''], root)
+    return true
+  } catch (err) {
+    if (await branchExists(root, branch).catch(() => false)) return false
+    throw err
+  }
+}
+
+const CREATED_BRANCH_HERE = 'regattaCreatedBranchHere'
+
+function markWorktreeAddError(err: unknown, createdBranch: boolean): Error {
+  const failure = err instanceof Error ? err : new Error(String(err))
+  Object.defineProperty(failure, CREATED_BRANCH_HERE, { value: createdBranch, configurable: true })
+  return failure
+}
+
+/** True when the error came from `addWorktree` after that call itself created the branch. */
+export function worktreeAddCreatedBranch(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as Record<string, unknown>)[CREATED_BRANCH_HERE] === true
+}
+
+/** Git writes the files of a large checkout with a few processes. Below 100 files, or with a filter on a file, it uses one. */
+const CHECKOUT_WORKERS = ['-c', `checkout.workers=${JOBS}`]
+
+/** Adds a worktree of `root` on a new branch at `base`. The branch is first created atomically, so it is never someone else's. */
 export async function addWorktree(root: string, path: string, branch: string, base: string): Promise<void> {
-  await git(['worktree', 'add', '-b', branch, path, base], root, { allowHooks: true })
+  let created = false
+  try {
+    created = await createBranchIfFree(root, branch, base)
+    if (!created) throw new Error(`a branch named '${branch}' already exists`)
+  } catch (err) {
+    throw markWorktreeAddError(err, false)
+  }
+  try {
+    await git([...CHECKOUT_WORKERS, 'worktree', 'add', path, branch], root, { allowHooks: true })
+  } catch (err) {
+    throw markWorktreeAddError(err, true)
+  }
 }
 
 /** Adds a detached worktree of `root` at `base`, used for the baseline. */
 export async function addDetachedWorktree(root: string, path: string, base: string): Promise<void> {
-  await git(['worktree', 'add', '--detach', path, base], root, { allowHooks: true })
+  await git([...CHECKOUT_WORKERS, 'worktree', 'add', '--detach', path, base], root, { allowHooks: true })
 }
 
 /** What became of a branch the engine meant to delete. */
@@ -592,15 +643,17 @@ export const PARKED_PREFIX = 'refs/regatta/discarded/'
 const KEEP_CHUNK = 500
 const ZERO_ID = /^0+$/
 
-/**
- * Reads a reflog file as git wrote it and returns every commit id in it, old and new. `%H` of
- * `git reflog` lists only the new ids, but after a partial expiry the oldest retained entry's old
- * id can be the only trace of a commit. Returns [] when there is no reflog; throws when the
- * repository does not store reflogs as files (then nothing can be promised, and callers keep everything).
- */
+async function requireFileReflogs(gitDir: string): Promise<void> {
+  const format = (await git(['rev-parse', '--show-ref-format'], gitDir)).replace(/\r?\n$/, '')
+  // Before Git 2.44, rev-parse echoed unknown options. Those versions only read file refs.
+  if (format === 'files' || format === '--show-ref-format') return
+  if (!format) throw new Error('git did not report how reflogs are stored')
+  throw new Error(`reflogs are stored as ${format}, which this cannot read`)
+}
+
+/** Read the whole file: the oldest entry's old id can be the only trace of a commit after a partial expiry. */
 async function reflogSnapshot(commonDir: string, logPath: string): Promise<string> {
-  const format = (await tryGit(['rev-parse', '--show-ref-format'], commonDir))?.trim()
-  if (format && format !== 'files') throw new Error(`reflogs are stored as ${format}, which this cannot read`)
+  await requireFileReflogs(commonDir)
   return readLogText(commonDir, logPath)
 }
 
@@ -754,10 +807,31 @@ export async function keepCommits(root: string, ids: string[], name: string, mes
   throw new Error(`no free name below ${PARKED_PREFIX}${name}`)
 }
 
+/** One history walk for all branches and tags. Symbolic aliases are not independent copies. */
+async function otherRefContaining(root: string, ref: string, tip: string): Promise<{ name: string; oid: string } | null> {
+  const { stdout, stderr } = await gitFull([
+    'for-each-ref', '--contains', tip, '--format=%(refname)%00%(objectname)%00%(symref)',
+    'refs/heads', 'refs/remotes', 'refs/tags'
+  ], root)
+  // Git can skip broken refs with a warning and still exit successfully.
+  if (stderr.trim()) throw new Error(stderr.trim())
+  let foundLane = false
+  let other = null
+  for (const line of stdout.split('\n')) {
+    const [name, oid, symbolic] = line.split('\0')
+    if (!name || !oid || symbolic !== '') continue
+    if (name === ref) foundLane = oid === tip
+    else if (!other) other = { name, oid }
+    if (foundLane && other) return other
+  }
+  return null
+}
+
 /**
  * Deletes a branch the engine made, and only that: it must not be a symbolic ref, must not be
  * checked out in any worktree, and must point exactly at `expectedSha` (the tested commit, or the
- * commit a lane that never committed was started at). A branch that moved, was made symbolic or is
+ * commit a lane that never committed was started at). With null, another branch or tag must
+ * contain the current tip at deletion time. A branch that moved, was made symbolic or is
  * in use is kept, with the reason. A branch that is already gone is not an error.
  *
  * Deleting also drops the branch's reflog, so before it goes everything it could be the last
@@ -771,12 +845,12 @@ export async function keepCommits(root: string, ids: string[], name: string, mes
 export async function deleteOwnedBranch(
   root: string,
   name: string,
-  expectedSha: string,
+  expectedSha: string | null,
   opts: DeleteBranchOptions = {}
 ): Promise<BranchDeletion> {
   const ref = `refs/heads/${name}`
   const keep = (reason: string): BranchDeletion => ({ deleted: false, reason })
-  if (!/^[0-9a-f]{40,64}$/.test(expectedSha)) return keep(`Branch ${name} was kept: no commit was recorded for it.`)
+  if (expectedSha !== null && !/^[0-9a-f]{40,64}$/.test(expectedSha)) return keep(`Branch ${name} was kept: no commit was recorded for it.`)
   try {
     hooksSandbox()
   } catch (err) {
@@ -793,8 +867,18 @@ export async function deleteOwnedBranch(
     if (err instanceof HooksSandboxError) return keep(`Branch ${name} was kept: ${err.message}.`)
     return { deleted: false, reason: null }
   }
-  if (tip !== expectedSha) return keep(`Branch ${name} was kept: it has commits Regatta did not make or test.`)
+  if (expectedSha !== null && tip !== expectedSha) return keep(`Branch ${name} was kept: it no longer points to the recorded commit.`)
   if (await branchCheckedOut(root, name)) return keep(`Branch ${name} was kept: it is checked out in a worktree.`)
+
+  let other = null
+  if (expectedSha === null) {
+    try {
+      other = await otherRefContaining(root, ref, tip)
+    } catch (err) {
+      return keep(`Branch ${name} was kept: Git could not check other branches and tags (${errorText(err)}).`)
+    }
+    if (!other) return keep(`Branch ${name} was kept: Regatta could not confirm that another branch or tag contains its latest commit.`)
+  }
 
   let parked: string
   let logPath = ''
@@ -806,7 +890,7 @@ export async function deleteOwnedBranch(
     snapshot = await reflogSnapshot(common, logPath)
     parked = await keepCommits(
       root,
-      [expectedSha, ...idsInLog(snapshot)],
+      [tip, ...idsInLog(snapshot)],
       opts.parkAs ?? name.replace(/^regatta\//, ''),
       `Kept commits of branch ${name} before Regatta deleted it`
     )
@@ -821,7 +905,13 @@ export async function deleteOwnedBranch(
   // The last look before the delete: someone may have checked it out while we were looking.
   if (await branchCheckedOut(root, name)) return { deleted: false, reason: `Branch ${name} was kept: it is checked out in a worktree.`, parked }
   try {
-    await git(['update-ref', '--no-deref', '-d', ref, expectedSha], root)
+    if (other) {
+      // Verify both values in one transaction. A concurrent fetch or tag deletion must cancel the delete.
+      await gitFull(['update-ref', '--no-deref', '--stdin', '-z'], root,
+        `verify ${other.name}\0${other.oid}\0delete ${ref}\0${tip}\0`)
+    } else {
+      await git(['update-ref', '--no-deref', '-d', ref, tip], root)
+    }
     return { deleted: true, reason: null, parked }
   } catch (err) {
     return { deleted: false, reason: `Branch ${name} was kept: ${err instanceof Error ? err.message : String(err)}`, parked }
@@ -1079,6 +1169,34 @@ function splitLines(out: string, sep: string): string[] {
   return out.split(sep).filter((entry) => entry.length > 0)
 }
 
+/**
+ * The git repositories inside the folder that `to` brings in as a bare pointer (a gitlink) since it left
+ * `from`: a repository an agent made or cloned there. Its files are not in the commit, so a merge would
+ * bring in an empty folder. A submodule, which .gitmodules says where to fetch, is not one of them.
+ */
+async function innerRepositories(cwd: string, from: string, to: string): Promise<string[]> {
+  const raw = await git(['diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', `${from}...${to}`], cwd)
+  const fields = raw.split('\0')
+  const added: string[] = []
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const [before, after] = fields[i]!.split(' ')
+    if (after === '160000' && before !== ':160000') added.push(fields[i + 1]!)
+  }
+  if (added.length === 0) return []
+  const listed = await tryGit(['config', '--blob', `${to}:.gitmodules`, '-z', '--get-regexp', '^submodule\\..*\\.path$'], cwd)
+  const submodules = new Set((listed ?? '').split('\0').map((entry) => entry.slice(entry.indexOf('\n') + 1)))
+  return added.filter((path) => !submodules.has(path))
+}
+
+/** Why the change from `from` to `to` cannot be merged without losing files, or null when it can. */
+export async function innerRepositoryProblem(cwd: string, from: string, to: string): Promise<string | null> {
+  const found = await innerRepositories(cwd, from, to)
+  if (found.length === 0) return null
+  return found.length === 1
+    ? `${found[0]} is a git repository of its own, so a merge would bring in a pointer to it without its files. Remove its .git folder to make it part of the change.`
+    : `${found.join(', ')} are git repositories of their own, so a merge would bring in pointers to them without their files. Remove their .git folders to make them part of the change.`
+}
+
 /** How many commits `to` is ahead of `from`. */
 export async function commitCount(cwd: string, from: string, to: string): Promise<number> {
   const out = await tryGit(['rev-list', '--count', `${from}..${to}`], cwd)
@@ -1089,21 +1207,60 @@ export async function commitCount(cwd: string, from: string, to: string): Promis
  * Test files at a revision and how many cases and assertions each one holds. Names are read
  * exactly as stored (NUL separated, whole tree, never quoted), contents with `git show` from the
  * repository top level. A name that cannot be read throws: a silently shorter list would let a
- * lane delete protected tests without the integrity gate noticing.
+ * lane delete protected tests without the integrity gate noticing. A submodule in a test folder has no
+ * text here and is left out. A file too large to read (a recording, not a test) is listed with nothing
+ * in it, so that deleting it still shows.
  */
 export async function countTestsAt(cwd: string, rev: string): Promise<TestCounts> {
-  const top = (await git(['rev-parse', '--show-toplevel'], cwd)).trim()
-  const listed = await git(['ls-tree', '--full-tree', '-r', '-z', '--name-only', rev], top)
-  const paths = listed.split('\0').filter((name) => name.length > 0 && isTestFile(name))
+  const top = await repoTop(cwd)
+  const listed = await git(['ls-tree', '--full-tree', '-r', '-l', '-z', rev], top)
   const counts: TestCounts = {}
+  const paths: string[] = []
+  for (const entry of listed.split('\0')) {
+    // "<mode> <type> <id> <size>", a tab, and the name.
+    const tab = entry.indexOf('\t')
+    const path = entry.slice(tab + 1)
+    const [, type, , size] = entry.slice(0, tab).split(/ +/)
+    if (type !== 'blob' || !isTestFile(path)) continue
+    if (Number(size) > MAX_BUFFER) counts[path] = { cases: 0, assertions: 0 }
+    else paths.push(path)
+  }
   await mapLimit(paths, 8, async (path) => {
-    counts[path] = countTests(await git(['show', `${rev}:${path}`], top))
+    counts[path] = countTests(await git(['show', `${rev}:${path}`], top), path)
   })
   return counts
 }
 
+/** The test files of `from` whose content is different in `to`. */
+export async function testsEditedBetween(cwd: string, from: string, to: string): Promise<string[]> {
+  const out = await git(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--no-renames', '--diff-filter=MT', '--name-only', '-z', from, to], cwd)
+  return splitLines(out, '\0').filter(isTestFile)
+}
+
+/**
+ * The checks that run a package.json script (`npm test`, `pnpm run lint`) which `to` has changed. `prefix` is
+ * where the project sits below the top of the repository.
+ */
+export async function checksEditedBetween(cwd: string, prefix: string, checks: CheckSpec[], from: string, to: string): Promise<string[]> {
+  const scriptsAt = async (rev: string): Promise<Record<string, unknown>> => {
+    const text = await tryGit(['show', `${rev}:${prefix ? `${prefix.replace(/\/+$/, '')}/` : ''}package.json`], cwd)
+    try {
+      return (JSON.parse(text ?? '{}') as { scripts?: Record<string, unknown> }).scripts ?? {}
+    } catch {
+      return {}
+    }
+  }
+  const [before, after] = await Promise.all([scriptsAt(from), scriptsAt(to)])
+  return checks
+    .filter((check) => {
+      const script = /^\s*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([\w:.-]+)/.exec(check.command)?.[1]
+      return script !== undefined && before[script] !== undefined && before[script] !== after[script]
+    })
+    .map((check) => check.name)
+}
+
 /** Runs at most `limit` of `fn` at a time and keeps the order of the results. */
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length)
   let next = 0
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -1121,17 +1278,6 @@ export interface SetupLink {
   dev: number
   ino: number
   target: string
-}
-
-/** Reads the `node_modules` link in a worktree as it is now, or null when there is none. */
-export function readSetupLink(path: string): SetupLink | null {
-  try {
-    const link = join(path, 'node_modules')
-    const stat = lstatSync(link)
-    return stat.isSymbolicLink() ? { dev: stat.dev, ino: stat.ino, target: readlinkSync(link) } : null
-  } catch {
-    return null
-  }
 }
 
 /** The copy of `node_modules` that `provideModules` made: its top folder's inode and creation time (no device number). */
@@ -1189,39 +1335,241 @@ function within(path: string, base: string): boolean {
   return path === base || path.startsWith(base.endsWith(sep) ? base : base + sep)
 }
 
-/**
- * The symlinks in the copy, now in place at `to`, whose real target is not inside the real worktree
- * or cannot be worked out at all (a loop, a dangling link). The operating system resolves each one
- * (`realpath` on the link's own path), so every ancestor and every chain is followed exactly as a
- * write through it would follow them, including `..` after a link, which a hand-written resolver
- * gets wrong. Links that stay inside (`.bin`, workspace packages under the worktree) are fine.
- */
-async function linksLeaving(to: string, worktree: string): Promise<string[]> {
+/** The symlinks in a copy, as paths inside it. */
+async function linksIn(copy: string): Promise<string[]> {
   const listing = await new Promise<string>((done, fail) => {
-    execFile('find', [to, '-type', 'l', '-print0'], { timeout: CLONE_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024 }, (err, stdout) =>
+    execFile('find', [copy, '-type', 'l', '-print0'], { timeout: CLONE_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024 }, (err, stdout) =>
       err ? fail(err) : done(String(stdout))
     )
   })
+  return listing.split('\0').filter((name) => name.length > 0).map((name) => name.slice(copy.length + 1))
+}
+
+/**
+ * True when one of `links` in the copy, now in place at `to`, has a real target that is not inside the
+ * real worktree or cannot be worked out at all (a loop, a dangling link). The operating system resolves
+ * each one (`realpath` on the link's own path), so every ancestor and every chain is followed exactly as
+ * a write through it would follow them, including `..` after a link, which a hand-written resolver
+ * gets wrong. Links that stay inside (`.bin`, workspace packages under the worktree) are fine.
+ */
+function anyLinkLeaves(to: string, links: string[], worktree: string): boolean {
   const real = realpathSync(worktree)
-  const out: string[] = []
-  for (const link of listing.split('\0').filter((name) => name.length > 0)) {
+  return links.some((link) => {
     try {
-      if (!within(realpathSync(link), real)) out.push(link)
+      return !within(realpathSync(join(to, link)), real)
     } catch {
-      out.push(link)
+      return true
+    }
+  })
+}
+
+/** Runs one `cp` and waits until it has really ended, also when it is stopped, so nothing is written after that. */
+function runCopy(args: string[], signal: AbortSignal): Promise<void> {
+  return new Promise((done, fail) => {
+    if (signal.aborted) return fail(new Error('The copy was stopped.'))
+    // At a low priority: an agent, a check or the app that wants the processor meanwhile gets it.
+    const child = spawn('nice', ['-n', '10', 'cp', ...args], { stdio: 'ignore' })
+    const stop = (): void => void child.kill('SIGTERM')
+    signal.addEventListener('abort', stop, { once: true })
+    const end = (err: Error | null): void => {
+      signal.removeEventListener('abort', stop)
+      if (err) fail(err)
+      else done()
+    }
+    child.once('error', end)
+    child.once('close', (code) => end(code === 0 ? null : new Error(`cp ended with ${code ?? 'a signal'}`)))
+  })
+}
+
+/** Folders of a package manager's store, whose entries are copied side by side like packages at the top. */
+const STORE_FOLDERS = new Set(['.pnpm', '.store'])
+/** This many packages go to one `cp`. */
+const COPY_CHUNK = 20
+
+/**
+ * Copies a `node_modules` folder with a few `cp` side by side, each with some of the packages. One `cp` spends most of
+ * its time waiting for the disk's bookkeeping, about 0.5 ms a file.
+ */
+async function copyPackages(from: string, copy: string, args: string[], signal: AbortSignal): Promise<void> {
+  const calls: string[][] = []
+  const spread = (source: string, target: string): void => {
+    mkdirSync(target, { mode: (lstatSync(source).mode & 0o777) | 0o700 })
+    const names: string[] = []
+    for (const entry of readdirSync(source, { withFileTypes: true })) {
+      if (source === from && entry.isDirectory() && STORE_FOLDERS.has(entry.name)) spread(join(source, entry.name), join(target, entry.name))
+      else names.push(join(source, entry.name))
+    }
+    for (let i = 0; i < names.length; i += COPY_CHUNK) calls.push([...args, ...names.slice(i, i + COPY_CHUNK), `${target}/`])
+  }
+  spread(from, copy)
+  const failed = new AbortController()
+  const either = AbortSignal.any([signal, failed.signal])
+  let first: unknown = null
+  await mapLimit(calls, JOBS, async (call) => {
+    try {
+      await runCopy(call, either)
+    } catch (err) {
+      first ??= err
+      failed.abort()
+    }
+  })
+  if (first) throw first
+}
+
+/** A finished copy of a project's `node_modules` in Regatta's private folder, not in any worktree yet. */
+export interface ModulesCopy {
+  staging: string
+  links: string[]
+}
+
+/** Removes a private folder in a process of its own, which goes on when the app quits meanwhile. Resolves when it is gone. */
+export function removeStaging(staging: string): Promise<void> {
+  return new Promise((done) => {
+    const end = (): void => {
+      try {
+        rmdirSync(dirname(staging))
+      } catch {
+        // Other copies are being made, or something else lives there.
+      }
+      done()
+    }
+    const child = spawn('rm', ['-rf', staging], { stdio: 'ignore', detached: true })
+    child.unref()
+    child.once('error', end)
+    child.once('close', end)
+  })
+}
+
+/** The folder copies are made in: on the same volume as the worktrees, so that putting one in place is a rename. */
+export function modulesStagingFolder(worktreesDir: string): string {
+  return join(resolve(worktreesDir), '.regatta-tmp')
+}
+
+/** No copy takes this long to make or waits this long for its lane. */
+const COPY_MAX_AGE_MS = 24 * 60 * 60_000
+
+/**
+ * Removes copies left by a Regatta that is no longer running (the process id is in the name). After a restart of the
+ * computer another program can have that id, so an old copy goes in any case.
+ */
+export function sweepStaging(base: string): void {
+  let names: string[]
+  try {
+    names = readdirSync(base)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    const pid = Number(/^copy-(\d+)-\w+$/.exec(name)?.[1] ?? NaN)
+    if (!Number.isInteger(pid) || pid === process.pid) continue
+    const copy = join(base, name)
+    try {
+      // A time far ahead counts as old too: the clock was set back since.
+      if (Math.abs(Date.now() - lstatSync(copy).mtimeMs) > COPY_MAX_AGE_MS) {
+        void removeStaging(copy)
+        continue
+      }
+      process.kill(pid, 0)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') void removeStaging(copy)
     }
   }
-  return out
+}
+
+/**
+ * Copies the project's `node_modules` into a private folder below `base`. A string is what to tell the user when there is
+ * no copy, null means that there is nothing to copy. A copy that fails or is stopped leaves nothing behind; its removal is
+ * waited for, or added to `removing` when the caller does that itself.
+ */
+export async function makeModulesCopy(
+  projectRoot: string,
+  base: string,
+  signal?: AbortSignal,
+  removing?: Promise<void>[]
+): Promise<ModulesCopy | string | null> {
+  const from = join(projectRoot, 'node_modules')
+  try {
+    if (!lstatSync(from).isDirectory()) throw new Error('not a folder')
+  } catch {
+    // No dependencies to give (or a link in the project, which a copy of would still lead out of the worktree).
+    return pathStillThere(from) ? NOT_COPIED : null
+  }
+  // -P: a link among the packages is copied as the link it is.
+  const args =
+    process.platform === 'darwin' ? ['-c', '-R', '-P'] : process.platform === 'linux' ? ['--reflink=always', '-R', '-P'] : null
+  if (!args) return NOT_COPIED
+
+  let staging: string | null = null
+  try {
+    // Another copy finishing may remove the empty folder between these two steps: try again.
+    for (let attempt = 0; staging === null; attempt++) {
+      try {
+        mkdirSync(base, { recursive: true })
+        staging = mkdtempSync(join(base, `copy-${process.pid}-`))
+      } catch (err) {
+        if (attempt >= 3) throw err
+      }
+    }
+    const copy = join(staging, 'node_modules')
+    const limit = AbortSignal.timeout(CLONE_TIMEOUT_MS)
+    await copyPackages(from, copy, args, signal ? AbortSignal.any([signal, limit]) : limit)
+    // The marker is written into the copy; a copy that already has such an entry (a link in the project's own
+    // node_modules, say) would have the write land wherever the entry leads.
+    if (pathStillThere(join(copy, COPY_MARKER))) {
+      await removeStaging(staging)
+      return MARKER_TAKEN
+    }
+    const stat = lstatSync(copy)
+    writeFileSync(join(copy, COPY_MARKER), `${stat.ino}:${stat.birthtimeMs}\n`, { flag: 'wx' })
+    return { staging, links: await linksIn(copy) }
+  } catch {
+    // Not a clone, not a half copy: only the private folder goes.
+    const gone = staging ? removeStaging(staging) : Promise.resolve()
+    if (removing) removing.push(gone)
+    else await gone
+    return NOT_COPIED
+  }
+}
+
+/** Puts a finished copy into a worktree, or removes it when it may not go there. */
+export async function placeModulesCopy(made: ModulesCopy, worktree: string): Promise<ProvidedModules> {
+  const copy = join(made.staging, 'node_modules')
+  const to = join(worktree, 'node_modules')
+  try {
+    // Into place only if nothing has appeared there meanwhile; the rename keeps the folder's inode and creation time.
+    if (pathStillThere(to)) return { clone: null, note: null }
+    renameSync(copy, to)
+    // Only now, in place and before anything runs in the worktree, are the links looked at: the system resolves them.
+    let leaves: boolean
+    try {
+      leaves = anyLinkLeaves(to, made.links, worktree)
+    } catch {
+      leaves = true
+    }
+    if (!leaves) return { clone: readModulesClone(worktree), note: null }
+    // Back to the private folder, and gone from there.
+    try {
+      renameSync(to, copy)
+    } catch {
+      // If it cannot be moved back it is not deleted where the user can see it: the note says what to do.
+      return { clone: null, note: `${LINKS_OUT} (the copy stays at ${to}; remove it before installing)` }
+    }
+    return { clone: null, note: LINKS_OUT }
+  } catch {
+    return { clone: null, note: NOT_COPIED }
+  } finally {
+    await removeStaging(made.staging)
+  }
 }
 
 /**
  * Gives a worktree its own `node_modules`: a copy-on-write clone of the project's (`cp -c -R` on
- * macOS APFS, which takes seconds and no extra disk until a file changes; `--reflink=always` where
+ * macOS APFS, which takes no extra disk until a file changes; `--reflink=always` where
  * Linux supports it). It is a copy, never a link, because anything that runs in a worktree
  * (`npm ci`, `rm -rf node_modules`) must not be able to touch the user's own dependencies.
  *
  * The copy is made in a private folder of Regatta's own (`<worktrees folder>/.regatta-tmp/<random>`,
- * on the same volume), checked, marked, and only then renamed into place, and only if nothing is
+ * on the same volume), marked, and only then renamed into place, and only if nothing is
  * there by then. A failure cleans up that private folder and nothing else, so a file the user made
  * in the worktree meanwhile is never touched. The check refuses a copy with a symlink that leaves
  * the worktree (`npm link`, absolute links into the project): the worktree then gets no
@@ -1233,80 +1581,23 @@ async function linksLeaving(to: string, worktree: string): Promise<string[]> {
  * `pristineCheck` later exempts: the worktree's own marked copy.
  */
 export async function provideModules(projectRoot: string, worktree: string, tmpDir?: string): Promise<ProvidedModules> {
-  const from = join(projectRoot, 'node_modules')
-  const to = join(worktree, 'node_modules')
-  try {
-    if (!lstatSync(from).isDirectory()) throw new Error('not a folder')
-  } catch {
-    // No dependencies to give (or a link in the project, which a copy of would still lead out of the worktree).
-    return { clone: null, note: pathStillThere(from) ? NOT_COPIED : null }
-  }
-  if (pathStillThere(to)) return { clone: null, note: null }
-  const args =
-    process.platform === 'darwin' ? ['-c', '-R'] : process.platform === 'linux' ? ['--reflink=always', '-R'] : null
-  if (!args) return { clone: null, note: NOT_COPIED }
+  // A worktree that brings its own needs no copy, only the word when the project's cannot be copied at all.
+  if (isRealFolder(join(projectRoot, 'node_modules')) && pathStillThere(join(worktree, 'node_modules'))) return { clone: null, note: null }
+  const made = await makeModulesCopy(projectRoot, tmpDir ?? modulesStagingFolder(dirname(resolve(worktree))))
+  return made === null || typeof made === 'string' ? { clone: null, note: made } : placeModulesCopy(made, worktree)
+}
 
-  const base = tmpDir ?? join(dirname(resolve(worktree)), '.regatta-tmp')
-  let staging: string | null = null
+function isRealFolder(path: string): boolean {
   try {
-    // Another copy finishing may remove the empty folder between these two steps: try again.
-    for (let attempt = 0; staging === null; attempt++) {
-      try {
-        mkdirSync(base, { recursive: true })
-        staging = mkdtempSync(join(base, 'copy-'))
-      } catch (err) {
-        if (attempt >= 3) throw err
-      }
-    }
-    const copy = join(staging, 'node_modules')
-    await new Promise<void>((done, fail) => {
-      execFile('cp', [...args, from, copy], { timeout: CLONE_TIMEOUT_MS }, (err) => (err ? fail(err) : done()))
-    })
-    // The marker is written into the copy; a copy that already has such an entry (a link in the project's own
-    // node_modules, say) would have the write land wherever the entry leads.
-    if (pathStillThere(join(copy, COPY_MARKER))) {
-      rmSync(staging, { recursive: true, force: true })
-      return { clone: null, note: MARKER_TAKEN }
-    }
-    const stat = lstatSync(copy)
-    writeFileSync(join(copy, COPY_MARKER), `${stat.ino}:${stat.birthtimeMs}\n`, { flag: 'wx' })
-    // Into place only if nothing has appeared there meanwhile; the rename keeps the folder's inode and creation time.
-    if (pathStillThere(to)) {
-      rmSync(staging, { recursive: true, force: true })
-      return { clone: null, note: null }
-    }
-    renameSync(copy, to)
-    // Only now, in place and before anything runs in the worktree, are the links looked at: the system resolves them.
-    let leaving: string[]
-    try {
-      leaving = await linksLeaving(to, worktree)
-    } catch {
-      leaving = [to]
-    }
-    if (leaving.length > 0) {
-      // Back to the private folder, and gone from there.
-      try {
-        renameSync(to, copy)
-      } catch {
-        // If it cannot be moved back it is not deleted where the user can see it: the note says what to do.
-        return { clone: null, note: `${LINKS_OUT} (the copy stays at ${to}; remove it before installing)` }
-      }
-      rmSync(staging, { recursive: true, force: true })
-      return { clone: null, note: LINKS_OUT }
-    }
-    rmSync(staging, { recursive: true, force: true })
+    return lstatSync(path).isDirectory()
   } catch {
-    // Not a clone, not a half copy: only the private folder goes.
-    if (staging) rmSync(staging, { recursive: true, force: true })
-    return { clone: null, note: NOT_COPIED }
-  } finally {
-    try {
-      rmdirSync(base)
-    } catch {
-      // Other copies are being made, or something else lives there.
-    }
+    return false
   }
-  return { clone: readModulesClone(worktree), note: null }
+}
+
+/** Whether the top of the repository holds a `node_modules` in this commit: its worktrees then bring their own. */
+export async function tracksModules(root: string, commit: string): Promise<boolean> {
+  return (await tryGit(['cat-file', '-e', `${commit}:node_modules`], root)) !== null
 }
 
 import { closeSync, fsyncSync, openSync } from 'node:fs'
@@ -1332,6 +1623,8 @@ export interface OwnedWorktree {
   path: string
   /** The branch checked out in the worktree, when known. */
   branch?: string | null
+  /** The commit the engine last recorded, before any later user commits. */
+  expectedBranchTip?: string
   /** `worktreeIdentity(path)` taken when git created it. Null means it could not be read: never retired. */
   identity: string | null
   /** The folder Regatta keeps its worktrees in. For a lane worktree `path` must be inside it. */
@@ -1368,6 +1661,8 @@ export interface TrashEntryMeta {
   originalPath: string
   root: string
   branch: string | null
+  /** The commit the engine last recorded, before any later user commits. */
+  expectedBranchTip?: string
   identity: string
   keepRef: string
   movedAt: string
@@ -1470,9 +1765,8 @@ export async function keepWorktreeHistory(
 ): Promise<string> {
   const target = resolve(worktreePath)
   const resolvedFromDotGit = worktreeGitDir ? resolve(worktreeGitDir) : readDotGitTarget(target)
-  const gitDir = resolvedFromDotGit ?? (await git(['rev-parse', '--absolute-git-dir'], target)).trim()
-  const format = (await tryGit(['rev-parse', '--show-ref-format'], gitDir))?.trim()
-  if (format && format !== 'files') throw new Error(`reflogs are stored as ${format}, which this cannot read`)
+  const gitDir = resolvedFromDotGit ?? stripGitNewline(await git(['rev-parse', '--absolute-git-dir'], target))
+  await requireFileReflogs(gitDir)
   const ids: string[] = []
   const head = (await tryGit(['rev-parse', '--verify', '-q', 'HEAD'], gitDir))?.trim()
   if (head) ids.push(head)
@@ -1537,7 +1831,7 @@ function worktreeGitStateSnapshot(gitDir: string): string | null {
 
 function parseWorktreeIdentity(identity: string | null): { gitDir: string; ino: string; birthtimeMs: string } | null {
   if (!identity) return null
-  const match = identity.match(/^(.*)\|(?:i|\d+:)(\d+)\|([\d.e+-]+)$/)
+  const match = identity.match(/^(.*)\|(?:i|\d+:)(\d+)\|([\d.e+-]+)$/s)
   if (!match) return null
   return { gitDir: match[1]!, ino: match[2]!, birthtimeMs: match[3]! }
 }
@@ -1612,7 +1906,7 @@ function readDotGitTarget(worktreePath: string, fallbackBase?: string): string |
     const st = lstatSync(dotGit)
     if (!st.isFile() || st.isSymbolicLink()) return null
     const text = readFileSync(dotGit, 'utf8').trim()
-    const written = text.match(/^gitdir:\s*(.+)$/)?.[1]?.trim()
+    const written = text.match(/^gitdir:\s*(.+)$/s)?.[1]?.trim()
     if (!written) return null
     if (isAbsolute(written)) return resolve(written)
     const fromWorktree = resolve(worktreePath, written)
@@ -1674,7 +1968,7 @@ function inspectTrashDotGit(trashPath: string, originalPath: string, identity: s
   } catch {
     return { status: 'invalid', reason: 'The trashed worktree .git file could not be read.' }
   }
-  const written = pointer.match(/^gitdir:\s*(.+)$/)?.[1]?.trim()
+  const written = pointer.match(/^gitdir:\s*(.+)$/s)?.[1]?.trim()
   if (!written) {
     return { status: 'invalid', reason: 'The trashed worktree .git file has no gitdir pointer.' }
   }
@@ -1870,6 +2164,7 @@ export async function trashOwnedWorktree(record: OwnedWorktree): Promise<Worktre
     originalPath: target,
     root: effectiveRoot,
     branch,
+    expectedBranchTip: record.expectedBranchTip,
     identity: record.identity,
     keepRef,
     movedAt: new Date().toISOString(),
@@ -2035,6 +2330,7 @@ function inspectEntryMetaFile(entryPath: string, expectedChildName?: string): Me
     originalPath: raw.originalPath,
     root: raw.root,
     branch: typeof raw.branch === 'string' ? raw.branch : null,
+    ...(typeof raw.expectedBranchTip === 'string' ? { expectedBranchTip: raw.expectedBranchTip } : {}),
     identity: raw.identity,
     keepRef: typeof raw.keepRef === 'string' ? raw.keepRef : '',
     movedAt: typeof raw.movedAt === 'string' ? raw.movedAt : new Date(0).toISOString(),
@@ -2071,7 +2367,7 @@ function recoverLostTrashEntry(trashPath: string, realWorktreesDir: string): Rec
     const st = lstatSync(dotGit)
     if (!st.isFile() || st.isSymbolicLink()) return null
     const text = readFileSync(dotGit, 'utf8').trim()
-    const written = text.match(/^gitdir:\s*(.+)$/)?.[1]?.trim()
+    const written = text.match(/^gitdir:\s*(.+)$/s)?.[1]?.trim()
     if (!written) return null
 
     const folderName = basename(trashPath)
@@ -2149,12 +2445,15 @@ function describeProcessesInside(users: readonly { pid: number }[]): string[] {
   })
 }
 
-/** The programs using something inside `entryPath`, for the Storage list. */
-async function inUseInside(entryPath: string): Promise<string[]> {
+/** What `inUseInside` answers when it cannot tell. */
+export const COULD_NOT_CHECK = 'unknown (could not check running programs)'
+
+/** The programs using something inside `entryPath`, by name and pid. Not empty when that cannot be told. */
+export async function inUseInside(entryPath: string): Promise<string[]> {
   try {
     return describeProcessesInside(await processesInside(entryPath, isCaseInsensitive(entryPath)))
   } catch {
-    return ['unknown (could not check running programs)']
+    return [COULD_NOT_CHECK]
   }
 }
 
@@ -2531,7 +2830,7 @@ function dotGitFileNames(folder: string, gitDir: string): boolean {
     const dotGit = join(folder, '.git')
     const st = lstatSync(dotGit)
     if (!st.isFile() || st.isSymbolicLink()) return false
-    const written = readFileSync(dotGit, 'utf8').trim().match(/^gitdir:\s*(.+)$/)?.[1]?.trim()
+    const written = readFileSync(dotGit, 'utf8').trim().match(/^gitdir:\s*(.+)$/s)?.[1]?.trim()
     if (!written) return false
     return realpathSync(isAbsolute(written) ? written : resolve(folder, written)) === realpathSync(gitDir)
   } catch {
@@ -2782,15 +3081,15 @@ function recordEmptyError(entryPath: string, meta: TrashEntryMeta | null, msg: s
  * 3. Resolve the git folder and repository from `meta.identity` (or from `<trashPath>/.git` and `<gitDir>/commondir`
  *    when `entry.json` was lost). Skip it, touching nothing in git, when that git folder is used from anywhere but this
  *    entry (`attachedElsewhere`: a copy the user restored, repaired or not, even one missing for a moment).
- * 4. Snapshot the worktree git folder, keep its commits (`keepWorktreeHistory`, chained into `meta.keepRef`), read
- *    the branch tip, and mark `entry.json` as being emptied (`emptying`).
+ * 4. Snapshot the worktree git folder, keep its commits (`keepWorktreeHistory`, chained into `meta.keepRef`),
+ *    and mark `entry.json` as being emptied (`emptying`).
  * 5. As the very last step before each deletion, re-read the snapshot and check that the entry (and the worktree
  *    folder in it) is still the real folder it was, never a link, with no volume mounted inside: the worktree folder
  *    (renamed to `.regatta-deleting` and deleted there, then `folderDeleted` is marked), then the entry folder (only
  *    when it holds nothing but `entry.json`), then the git folder, which also must not be used from elsewhere, must
  *    still point to this entry and hold nothing off the known list. Every delete stays on the entry's volume
  *    (`removeOnOneVolume`). A git folder that is kept keeps its lock and the branch too, and the result says where it is.
- * 6. Delete the owned branch (only `regatta/*` when `entry.json` was lost); the keep ref's first parent stays the
+ * 6. Delete only a branch under `regatta/`; the keep ref's first parent stays the
  *    worktree's HEAD.
  */
 export async function emptyTrash(
@@ -3059,7 +3358,7 @@ export async function emptyTrash(
         }
       }
 
-      // 2. Snapshot the worktree git state, keep its commits from the git folder, and read the branch tip.
+      // 2. Snapshot the worktree git state, keep its commits from the git folder.
       const baseName = basename(originalPath)
       const snapBefore = worktreeGitStateSnapshot(worktreeGitDir)
       if (snapBefore === null) {
@@ -3082,14 +3381,9 @@ export async function emptyTrash(
       }
 
       const activeBranch = entryBranch ?? readBranchFromGitDir(worktreeGitDir)
-      const deletableBranch = meta
-        ? meta.branch
-        : activeBranch && activeBranch.startsWith('regatta/')
-          ? activeBranch
-          : null
-      const branchTip = deletableBranch
-        ? ((await tryGit(['rev-parse', '--verify', '--quiet', `refs/heads/${deletableBranch}`], entryRoot))?.trim() ?? null)
-        : null
+      // An intact record can name a user's branch too. A recorded null explicitly opts out.
+      const candidateBranch = meta ? meta.branch : activeBranch
+      const deletableBranch = candidateBranch?.startsWith('regatta/') ? candidateBranch : null
 
       // 3. Mark entry.json before the first deletion, so an interruption from here on is finished by the next
       //    Empty trash. A lost entry.json is written again from what the git folder says (branch only under regatta/).
@@ -3282,12 +3576,12 @@ export async function emptyTrash(
         }
       }
 
-      // 7. Delete the owned branch at the tip read above, once its git folder is gone.
+      // 7. Without an engine tip, check for another ref separately for each entry.
       let branchDeleted = false
       let branchParked: string | undefined
       let branchReason: string | null = gitFolderKept
-      if (!gitFolderKept && deletableBranch && branchTip) {
-        const deleted = await deleteOwnedBranch(entryRoot, deletableBranch, branchTip, { parkAs: baseName })
+      if (!gitFolderKept && deletableBranch) {
+        const deleted = await deleteOwnedBranch(entryRoot, deletableBranch, meta.expectedBranchTip ?? null, { parkAs: baseName })
         branchDeleted = deleted.deleted
         branchParked = deleted.parked
         branchReason = deleted.reason
@@ -3476,6 +3770,9 @@ export async function mergeIntoCurrentBranch(
     return { fastForward: false, head: captured.head, alreadyMerged: true }
   }
 
+  const inner = await innerRepositoryProblem(root, captured.head, testedSha)
+  if (inner) throw new MergeRefused('failed', `${inner} Nothing was merged.`)
+
   let target = testedSha
   let fastForward = true
   if (!(await isAncestor(root, captured.head, testedSha))) {
@@ -3488,7 +3785,7 @@ export async function mergeIntoCurrentBranch(
   await checkMergeTarget(root, captured)
   opts.beforeLaunch?.()
   try {
-    await git(['merge', '--ff-only', '--no-overwrite-ignore', target], root, { allowHooks: true })
+    await git(['merge', '--ff-only', '--no-squash', '--no-overwrite-ignore', target], root, { allowHooks: true })
   } catch (err) {
     throw await explainRefusal(root, target, captured, err)
   }

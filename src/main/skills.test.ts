@@ -158,6 +158,54 @@ describe('importable', () => {
     expect(found[0]!.path).toBe(join(home, '.claude', 'skills', 'alpha-skill', 'SKILL.md'))
   })
 
+  it('reads folded, literal and single-line front matter descriptions', async () => {
+    const { store, home } = setup()
+    writeSkillFile(
+      home,
+      'folded',
+      '---\nname: Folded\ndescription: >\n  Reads a change\n  and lists what is wrong.\n---\nBody.\n'
+    )
+    writeSkillFile(
+      home,
+      'literal',
+      '---\nname: Literal\ndescription: |\n  Reads a change\n  and lists what is wrong.\n---\nBody.\n'
+    )
+    writeSkillFile(
+      home,
+      'single',
+      '---\nname: Single\ndescription: Reads a change.\n---\nBody.\n'
+    )
+    const found = await store.importable()
+    const byName = Object.fromEntries(found.map((s) => [s.name, s.description]))
+    expect(byName['Folded']).toBe('Reads a change and lists what is wrong.')
+    expect(byName['Literal']).toBe('Reads a change\nand lists what is wrong.')
+    expect(byName['Single']).toBe('Reads a change.')
+  })
+
+  it('decodes escaped quotes in single and double quoted front matter', async () => {
+    const { store, home } = setup()
+    const file = writeSkillFile(
+      home,
+      'quoted',
+      '---\nname: \'It\'\'s helpful\'\ndescription: "First line\\nSecond \\"quoted\\" line"\n---\nBody.\n'
+    )
+    const found = await store.importable()
+    expect(found).toHaveLength(1)
+    expect(found[0]!.name).toBe("It's helpful")
+    expect(found[0]!.description).toBe('First line\nSecond "quoted" line')
+    const imported = await store.import(file)
+    expect(imported[0]!.name).toBe("It's helpful")
+    expect(imported[0]!.description).toBe('First line\nSecond "quoted" line')
+  })
+
+  it('keeps an indented divider inside a block scalar in the front matter', async () => {
+    const { store, home } = setup()
+    writeSkillFile(home, 'blocked', '---\nname: Blocked\ndescription: |\n  first\n  ---\n  last\n---\nBody.\n')
+    const found = await store.importable()
+    expect(found).toHaveLength(1)
+    expect(found[0]!.description).toBe('first\n---\nlast')
+  })
+
   it('falls back to the folder name when there is no front matter', async () => {
     const { store, home } = setup()
     writeSkillFile(home, 'plain', 'Just a body, no front matter.\n')
@@ -198,6 +246,39 @@ describe('import', () => {
     expect(after[0]!.instructions).toBe('Body of alpha.')
   })
 
+  it('allows an imported long description to stay the same or shrink, but not grow', async () => {
+    const { store, home } = setup()
+    const description = 'x'.repeat(200)
+    const file = writeSkillFile(home, 'review', '---\nname: review\ndescription: ' + description + '\n---\nBody.\n')
+    const skill = (await store.import(file))[0]!
+    const edited = store.save({ ...skill, instructions: 'New instructions.' })[0]!
+    expect(edited.instructions).toBe('New instructions.')
+    expect(edited.description).toBe(description)
+    const shorter = store.save({ ...edited, description: description.slice(0, 160) })[0]!
+    expect(shorter.description).toHaveLength(160)
+    expect(() => store.save({ ...shorter, description })).toThrow(/160 characters/)
+    store.save({ ...shorter, description: 'Short.' })
+    expect(() => store.save({ ...shorter, description: 'x'.repeat(141) })).toThrow(/140 characters/)
+  })
+
+  it('imports folded and literal multiline descriptions without keeping the indicator', async () => {
+    const { store, home } = setup()
+    const foldedFile = writeSkillFile(
+      home,
+      'review',
+      '---\nname: review\ndescription: >-\n  Reads a change\n  and lists what is wrong.\n\n  Focuses on bugs.\n---\nBody.\n'
+    )
+    const literalFile = writeSkillFile(
+      home,
+      'checklist',
+      '---\nname: checklist\ndescription: |\n  First step.\n  Second step.\n---\nBody.\n'
+    )
+    const afterFolded = await store.import(foldedFile)
+    expect(afterFolded[0]!.description).toBe('Reads a change and lists what is wrong.\nFocuses on bugs.')
+    const afterLiteral = await store.import(literalFile)
+    expect(afterLiteral[1]!.description).toBe('First step.\nSecond step.')
+  })
+
   it('refuses any path Regatta did not find, including tricks and files outside the skills folder', async () => {
     const { store, home } = setup()
     const file = writeSkillFile(home, 'alpha-skill', '---\nname: Alpha\n---\nBody.\n')
@@ -211,6 +292,14 @@ describe('import', () => {
     await expect(store.import(join(home, 'nope', 'SKILL.md'))).rejects.toThrow('That skill file is not one Regatta found.')
     // A path that leaves the skills folder through a found file still realpaths to itself, so it is accepted.
     await expect(store.import(file)).resolves.toHaveLength(1)
+  })
+
+  it('preserves dividers in a skill without front matter', async () => {
+    const { store, home } = setup()
+    const body = 'Step one.\n---\nStep two.\n---\nStep three.'
+    const file = writeSkillFile(home, 'steps', body)
+    const imported = await store.import(file)
+    expect(imported[0]!.instructions).toBe(body)
   })
 
   it('adds a suffix when the name is taken', async () => {

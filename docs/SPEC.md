@@ -71,7 +71,12 @@ accounts and subscriptions.
   the winner and cleans up the other worktrees and branches.
 - **Checkpoints:** before every agent step Regatta records the files the step will touch. Rolling
   back a step restores exactly those files, keeps anything the user edited since, and never moves
-  HEAD, the index or branches. Redo is available right after.
+  HEAD, the index or branches. Redo is available right after. A project is recorded when its first
+  agent pane opens, so the first Enter waits only when it comes before that is done, and 30 seconds at most. After a second the
+  pane says so.
+  What a step changed but could not be recorded (a file over 50 MB, one that cannot be read) is named.
+  The last 200 steps of a project stay, also of closed panes and after a restart. Before a roll back Regatta shows which
+  files will change. Steps come off in order: a file that a later step changed stays until that step is rolled back.
 - **Skipper:** describe a task; Skipper suggests which agent should lead and which backs it up
   (based on what the task involves and the user's preference for balance, quality or speed), runs
   the checks after each attempt, and hands the work to the backup if the leader gets stuck.

@@ -17,6 +17,11 @@ import { teammateInstructions } from './chat/args'
 const ATTEMPT_LIMIT_MIN = 15
 const STOPPED_ON_RESTART_NOTE = 'Stopped when Regatta closed before its heat finished.'
 
+/** For a task whose heat was won and is gone: closing Regatta removes no worktree and no branch of it. */
+function reviewLostNote(heatId: string): string {
+  return `Regatta closed before this was merged. Its finished work is still on the branches that start with regatta/heat-${heatId}.`
+}
+
 export interface TaskStoreDeps {
   /** App data folder: <dataDir>/tasks.json. */
   dataDir: string
@@ -36,7 +41,7 @@ export interface TaskStoreDeps {
 
 export class TaskStore {
   private tasks: Task[] = []
-  private readonly starting = new Set<string>()
+  private readonly starting = new Map<string, Task>()
   private readonly sessionHeats = new Set<string>()
   private readonly seenInHeats = new Set<string>()
 
@@ -150,13 +155,8 @@ export class TaskStore {
     const lead = this.leadOf(found)
     const order = [lead, ...found.backups]
     const prompt = this.promptFor(found)
-    const previous = {
-      status: found.status,
-      heatId: found.heatId,
-      note: found.note,
-      updatedAt: found.updatedAt
-    }
-    this.starting.add(id)
+    // Other tasks can save while the heat starts. Keep the original task on disk until it succeeds.
+    this.starting.set(id, found)
     const startedAt = this.clock()
     this.tasks = this.tasks.map((task) =>
       task.id === id ? { ...task, status: 'running', note: '', updatedAt: startedAt } : task
@@ -175,6 +175,7 @@ export class TaskStore {
         askBeforeNext: false,
         allowCommands: false
       })
+      this.starting.delete(id)
       this.sessionHeats.add(heat.id)
       const now = this.clock()
       this.tasks = this.tasks.map((task) =>
@@ -184,11 +185,11 @@ export class TaskStore {
       return this.list()
     } catch (err) {
       this.tasks = this.tasks.map((task) =>
-        task.id === id ? { ...task, ...previous } : task
+        task.id === id ? found : task
       )
-      throw err
-    } finally {
       this.starting.delete(id)
+      this.deps.emit(this.list())
+      throw err
     }
   }
 
@@ -256,7 +257,7 @@ export class TaskStore {
       base = `${instructions}\n\n${task.prompt}`
     }
     const note = task.note.trim()
-    if (!note || note === STOPPED_ON_RESTART_NOTE) return base
+    if (!note || note === STOPPED_ON_RESTART_NOTE || (task.heatId && note === reviewLostNote(task.heatId))) return base
     return `${base}\n\nNote from your review: ${note}`
   }
 
@@ -288,7 +289,7 @@ export class TaskStore {
   }
 
   private persist(): void {
-    saveToDisk(this.deps.dataDir, this.tasks)
+    saveToDisk(this.deps.dataDir, this.tasks.map((task) => this.starting.get(task.id) ?? task))
     this.deps.emit(this.list())
   }
 
@@ -368,6 +369,7 @@ function loadFromDisk(dataDir: string, liveHeats: ReadonlySet<string>, now: numb
         out.push({
           ...task,
           status: 'stopped',
+          note: task.heatId ? reviewLostNote(task.heatId) : task.note,
           updatedAt: now
         })
       } else {

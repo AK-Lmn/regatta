@@ -16,6 +16,7 @@ import {
   branchesWithPrefix,
   branchTip,
   captureTarget,
+  checksEditedBetween,
   commitAll,
   commitCount,
   countTestsAt,
@@ -26,19 +27,24 @@ import {
   dirtyTracked,
   gitFull,
   headSha,
+  innerRepositoryProblem,
   isAncestor,
   isRepoWithCommit,
   projectPrefix,
   provideModules,
+  tracksModules,
   readModulesClone,
   mergeIntoCurrentBranch,
   removeOwnedWorktree,
   sameWorktree,
+  testsEditedBetween,
   trashOwnedWorktree,
   tryGit,
+  worktreeAddCreatedBranch,
   worktreeIdentity
 } from './git-ops'
 import type { CapturedTarget, DiffStat, ModulesClone, OwnedWorktree } from './git-ops'
+import { ModulesSupply } from './modules-supply'
 import { repoLockKey, withRepoLock } from './repo-lock'
 import type { RunHandle, RunOptions } from './runner'
 
@@ -109,6 +115,10 @@ interface Runtime {
   prefix: string
   /** The copy of node_modules made in a worktree, by path. Exactly that copy is exempt from the pristine check. */
   modules: Map<string, ModulesClone>
+  /** Copies of node_modules made ahead. Null with a setup command, or when the commit brings its own node_modules. */
+  supply: ModulesSupply | null
+  /** The removal of the baseline worktree, which goes on while the first lanes start. */
+  releasing: Promise<void>
   /** Check worktrees that exist right now, so Storage knows they are in use. */
   checkTrees: Set<string>
   /** Worktrees a process that could not be stopped may still be using, with the reason. Never removed. */
@@ -166,13 +176,16 @@ export class HeatEngine {
    * commit, no merge), and what is running is told to stop. Everything already recorded stays as it
    * is. Synchronous and safe to call again.
    */
-  quit(): void {
+  quit(): Promise<void> {
     this.quitting = true
+    const supplies: Promise<void>[] = []
     for (const runtime of this.runtimes.values()) {
       runtime.abort.abort()
       if (runtime.overallTimer) clearTimeout(runtime.overallTimer)
       if (runtime.heat.mode === 'handoff') for (const handle of runtime.handles) handle.stop()
+      if (runtime.supply) supplies.push(runtime.supply.quit())
     }
+    return Promise.all(supplies).then(() => undefined)
   }
 
   /**
@@ -269,6 +282,8 @@ export class HeatEngine {
       baselineOwn: null,
       prefix: '',
       modules: new Map(),
+      supply: null,
+      releasing: Promise.resolve(),
       checkTrees: new Set(),
       held: new Map(),
       notes: [],
@@ -290,7 +305,8 @@ export class HeatEngine {
     }
     // Keep the caller's options stable even if its object changes after start returns.
     const runOptions = structuredClone(opts)
-    runtime.racing = this.race(runtime, runOptions).catch((err: unknown) => {
+    runtime.racing = this.race(runtime, runOptions).catch(async (err: unknown) => {
+      await runtime.releasing
       if (runtime.cancelled) {
         this.end(runtime)
         return
@@ -300,9 +316,10 @@ export class HeatEngine {
       heat.status = 'error'
       heat.error = messageOf(err)
       this.flush(runtime)
-    }).finally(() => {
+    }).finally(async () => {
       if (runtime.overallTimer) clearTimeout(runtime.overallTimer)
       runtime.overallTimer = null
+      await runtime.supply?.close()
     })
     return clone(heat)
   }
@@ -443,6 +460,12 @@ export class HeatEngine {
     if (this.quitting) return
     this.touch(runtime)
 
+    if (!opts.setup.trim() && !(await tracksModules(root, base))) {
+      runtime.supply = new ModulesSupply(root, runtime.dir, signal)
+      // One for the baseline and one for every lane that starts right after it.
+      runtime.supply.expect(1 + (heat.mode === 'handoff' ? 1 : heat.lanes.length))
+    }
+
     const baselinePath = join(runtime.dir, `heat-${heat.id}-base`)
     // Only a worktree this heat created is ever removed again.
     await this.createWorktree(runtime, baselinePath, null, base, (own) => {
@@ -457,15 +480,20 @@ export class HeatEngine {
       if (messageOf(err) !== SYMLINK_REFUSAL) throw err
       if (!runtime.cancelled) heat.baselineTests = await countTestsAt(root, base)
     } finally {
-      await this.releaseBaseline(runtime)
+      // The lanes do not wait for it: deleting a big project takes seconds.
+      runtime.releasing = this.releaseBaseline(runtime)
     }
-    if (runtime.cancelled) return this.end(runtime)
+    if (runtime.cancelled) {
+      await runtime.releasing
+      return this.end(runtime)
+    }
     if (this.quitting) return
 
     heat.status = 'racing'
     this.touch(runtime)
     if (heat.mode === 'handoff') return this.handoff(runtime, opts, env)
     await Promise.all(heat.lanes.map((lane) => this.runLane(runtime, opts, lane, env)))
+    await runtime.releasing
     if (runtime.cancelled) return this.end(runtime)
     if (this.quitting) return
 
@@ -496,7 +524,9 @@ export class HeatEngine {
         if (baseResult.blocked) return this.finishHandoff(runtime, baseResult.blocked)
         latestCommit = baseResult.base
       }
+      if (index > 0) runtime.supply?.expect(1)
       const scored = await this.runLane(runtime, opts, lane, env, previous, latestCommit)
+      await runtime.releasing
       if (runtime.cancelled) return this.end(runtime)
       if (this.quitting) return
       if (this.overallExpired(runtime)) return this.finishHandoff(runtime, 'Stopped: the overall time limit was reached.')
@@ -619,6 +649,7 @@ export class HeatEngine {
         this.touch(runtime)
       }
       await this.createWorktree(runtime, worktree, branch, laneBase, adopt)
+      this.requireLaneWorktree(runtime, lane)
       await this.setup(runtime, worktree, opts.setup, root, env, runtime.abort.signal)
       if (runtime.cancelled) {
         await this.endLane(runtime, lane, opts)
@@ -632,7 +663,10 @@ export class HeatEngine {
       }
       if (this.quitting) return false
       if (handoff && this.overallExpired(runtime)) throw new Error('The overall time limit was reached.')
+      this.requireLaneWorktree(runtime, lane)
       lane.phase = 'running'
+      // For the checks at the end, made while the agent works.
+      runtime.supply?.expect(1)
       const detected = this.agentFor(lane.agent)
       const handle = this.deps.run({
         agent: lane.agent,
@@ -677,6 +711,7 @@ export class HeatEngine {
       try {
         const result = await handle.done
         lane.exitCode = result.exitCode
+        if (result.refused) lane.refused = result.refused
         lane.durationMs = result.durationMs || Date.now() - (lane.startedAt ?? Date.now())
         lane.tokens = result.tokens ?? lane.tokens
         if (result.stuck) {
@@ -761,12 +796,20 @@ export class HeatEngine {
       const rel = rawPath.replace(/\/$/, '')
       if (exemptCopy && !trackedModules && (rel === 'node_modules' || rel.startsWith('node_modules/'))) continue
       if (status === '??' && (rawPath.endsWith('/') || pathTaken(join(worktree, rel, '.git')))) {
-        exclude.push(`:(top,exclude)${rel}`)
+        exclude.push(`:(top,literal,exclude)${rel}`)
         continue
       }
       hasChanges = true
     }
     return { hasChanges, exclude }
+  }
+
+  /** The user can recreate a worktree at the same path on the same branch. */
+  private requireLaneWorktree(runtime: Runtime, lane: LaneState): void {
+    const own = runtime.owned.get(lane.id)
+    if (!own || own.worktree !== lane.worktree || !sameWorktree(own.worktree, own.identity)) {
+      throw new Error('Regatta cannot confirm this is the original lane worktree, so the lane was stopped.')
+    }
   }
 
   /** Commits what the agent left behind, runs the checks at the committed tip and scores its gates. */
@@ -789,6 +832,7 @@ export class HeatEngine {
     const base = heat.base ?? ''
     let checksProblem: string | null = null
     if (cwd) {
+      this.requireLaneWorktree(runtime, lane)
       this.workDir(runtime, cwd)
       // The agent may have moved the worktree off its branch; what would be merged is then not what is scored.
       const expected = lane.branch
@@ -799,7 +843,11 @@ export class HeatEngine {
       // What counts is the committed change: it is what a merge would bring in.
       // commitAll leaves out the worktree's own copy of node_modules.
       try {
-        await commitAll(cwd, `Heat ${heat.id}: ${lane.agent}`, [], stopped)
+        await commitAll(cwd, `Heat ${heat.id}: ${lane.agent}`, [], () => {
+          if (stopped()) return true
+          this.requireLaneWorktree(runtime, lane)
+          return false
+        })
       } catch (err) {
         if (stopped()) return stopLane()
         throw err
@@ -811,6 +859,10 @@ export class HeatEngine {
       const own = runtime.owned.get(lane.id)
       if (own) own.tip = committed
       lane.diff = await diffBetween(heat.root, base, committed)
+      // What a live measurement could not read is settled by this one.
+      lane.error = null
+      const inner = await innerRepositoryProblem(heat.root, base, committed)
+      if (inner) throw new Error(inner)
       // Checks never run in the lane's own folder, which the user can open: they run in a temporary
       // worktree at the committed tip, so the lane stays exactly as it was committed.
       if (stopped()) return stopLane()
@@ -851,6 +903,8 @@ export class HeatEngine {
         }
         if (stopped()) return stopLane()
         lane.tests = await countTestsAt(heat.root, committed)
+        lane.testsEdited = await testsEditedBetween(heat.root, base, committed)
+        lane.checksEdited = await checksEditedBetween(heat.root, runtime.prefix, heat.checks, base, committed)
       } finally {
         await this.releaseTemporary(runtime, checkOwn)
         if (!runtime.held.has(checkPath) && !pathTaken(checkPath)) runtime.checkTrees.delete(checkPath)
@@ -908,7 +962,7 @@ export class HeatEngine {
     }
     // Its own copy of the project's dependencies, never a link: whatever runs here (npm ci, rm -rf node_modules)
     // must not reach the user's own node_modules.
-    const provided = await provideModules(root, worktree)
+    const provided = runtime.supply ? await runtime.supply.provide(worktree) : await provideModules(root, worktree)
     if (provided.clone) runtime.modules.set(worktree, provided.clone)
     if (provided.note) this.note(runtime, provided.note)
   }
@@ -927,7 +981,7 @@ export class HeatEngine {
       throw new Error(SYMLINK_REFUSAL)
     }
     if (!runtime.prefix) return worktree
-    const segments = runtime.prefix.split(/[\\/]+/).filter((part) => part.length > 0)
+    const segments = runtime.prefix.split('/').filter((part) => part.length > 0)
     if (segments.length === 0) return worktree
 
     let probe = worktree
@@ -1069,14 +1123,14 @@ export class HeatEngine {
           } catch {
             // Git removed it, or it holds something: either way it is no longer a folder we made empty.
           }
-          // `git worktree add` can fail after it made the worktree and the branch: a hook of the user's
-          // (post-checkout) that writes a file and exits with an error leaves both registered. What is
+          // `git worktree add` can fail after it made the worktree: a hook of the user's
+          // (post-checkout) that writes a file and exits with an error leaves it registered. What is
           // there now is ours to deal with, not to forget: the folder with its identity if that can be read
-          // (otherwise it is unproven and never removed), and the branch if it exists. Removal still asks
-          // for a pristine worktree, so a file the hook wrote keeps it.
+          // (otherwise it is unproven and never removed), and the branch only when this call created it.
+          // Removal still asks for a pristine worktree, so a file the hook wrote keeps it.
           const there = pathTaken(path)
-          const made = branch ? await branchExists(root, branch).catch(() => false) : false
-          if (there || made) claim({ worktree: path, branch: branch ?? '', identity: there ? worktreeIdentity(path) : null, base })
+          const made = branch ? worktreeAddCreatedBranch(err) && (await branchExists(root, branch).catch(() => false)) : false
+          if (there || made) claim({ worktree: path, branch: made ? (branch ?? '') : '', identity: there ? worktreeIdentity(path) : null, base })
           throw err
         }
         claim({ worktree: path, branch: branch ?? '', identity: worktreeIdentity(path), base })
@@ -1096,6 +1150,7 @@ export class HeatEngine {
    */
   private async cleanup(runtime: Runtime): Promise<{ worktrees: number; branches: number; kept: string[] }> {
     const root = runtime.heat.root
+    await runtime.releasing
     const kept: string[] = []
     let worktrees = 0
     let branches = 0
@@ -1112,7 +1167,7 @@ export class HeatEngine {
         if (result.status === 'trashed') {
           worktrees++
           kept.push(
-            `Moved its worktree to Regatta's trash (${result.trashPath}). Its branch ${own.branch} stays until you empty the trash in Settings > Storage.`
+            `Moved its worktree to Regatta's trash (${result.trashPath}). Its branch ${own.branch} was kept. When you empty the trash in Settings > Storage, Regatta checks whether it can delete that branch.`
           )
           if (result.keepRef) {
             let restored = `heat-${runtime.heat.id}-${lane.id}-restored`
@@ -1166,6 +1221,7 @@ export class HeatEngine {
       root: runtime.heat.root,
       path: own.worktree,
       branch: own.branch || null,
+      expectedBranchTip: own.tip ?? own.base,
       identity: own.identity,
       dir: runtime.dir,
       keepAs: keepAs ?? `${runtime.heat.id}/${basename(own.worktree).replace(/^heat-[a-z0-9]+-/, '')}-worktree`,

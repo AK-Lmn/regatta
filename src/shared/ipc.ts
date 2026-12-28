@@ -55,10 +55,11 @@ export interface InvokeChannels {
   'app:info': () => AppInfo
   'app:openExternal': (url: string) => void
   'agents:list': () => DetectedAgent[]
-  'agents:rescan': () => DetectedAgent[]
+  /** `problem` says what kept the search from being complete. */
+  'agents:rescan': () => { agents: DetectedAgent[]; problem: string | null }
   'session:create': (opts: CreateSessionOptions) => SessionInfo
   'session:list': () => SessionInfo[]
-  'session:snapshot': (id: string) => string
+  'session:snapshot': (id: string) => { data: string; end: number }
   'session:kill': (id: string) => void
   'session:remove': (id: string) => void
   'session:restart': (id: string) => SessionInfo
@@ -99,7 +100,12 @@ export interface InvokeChannels {
   'heats:merge': (id: string, laneId: string) => MergeResult
   'heats:discard': (id: string) => void
   'checkpoints:list': (sessionId: string) => CheckpointStep[]
-  'checkpoints:rollback': (stepId: string) => RollbackResult
+  /** Every step kept for this folder, of any pane and from before a restart. */
+  'checkpoints:project': (cwd: string) => CheckpointStep[]
+  /** What a roll back would do now. Changes nothing. */
+  'checkpoints:preview': (stepId: string) => RollbackResult
+  /** `agreed`: the files of the preview that change. If another one would change by now, the roll back is refused. */
+  'checkpoints:rollback': (stepId: string, deleteAll?: boolean, agreed?: string[]) => RollbackResult
   'checkpoints:redo': (stepId: string) => RollbackResult
   'chat:list': () => Conversation[]
   'chat:create': (opts: NewConversation) => Conversation
@@ -144,7 +150,7 @@ export interface InvokeChannels {
   'services:check': () => ServiceStatus[]
   'storage:scan': () => StorageReport
   /** Moves the chosen leftover worktrees to Regatta's trash while nothing is running inside them; any other is kept with its reason. */
-  'storage:removeWorktrees': (paths: string[]) => StorageReport
+  'storage:removeWorktrees': (paths: string[]) => StorageReport & { moved: string[] }
   /** Permanently deletes entries in Regatta's trash and their branches, skipping any in use. */
   'storage:emptyTrash': () => EmptyTrashResult
   /** Shows a folder from the last scan in Finder. */
@@ -285,8 +291,10 @@ export type AppCommand =
 export interface EventChannels {
   'app:command': { command: AppCommand }
   'session:created': SessionInfo
-  'session:data': { id: string; data: string }
+  'session:data': { id: string; data: string; end: number }
   'session:status': { id: string; status: SessionStatus }
+  'session:draft': { id: string; draft: boolean }
+  'session:saving': { id: string; saving: boolean }
   'session:exit': { id: string; exitCode: number | null }
   'session:removed': { id: string }
   'session:memory': MemorySample[]
@@ -361,6 +369,8 @@ export const INVOKE_CHANNELS = [
   'heats:merge',
   'heats:discard',
   'checkpoints:list',
+  'checkpoints:project',
+  'checkpoints:preview',
   'checkpoints:rollback',
   'checkpoints:redo',
   'chat:list',
@@ -488,6 +498,8 @@ export const EVENT_CHANNELS = [
   'session:created',
   'session:data',
   'session:status',
+  'session:draft',
+  'session:saving',
   'session:exit',
   'session:removed',
   'session:memory',

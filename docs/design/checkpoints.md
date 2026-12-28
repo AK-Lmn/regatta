@@ -6,11 +6,151 @@ branches. Redo puts the step's version back.
 
 ## Storage
 
-A private shadow repository per workspace at `~/.regatta/checkpoints/<sha1(workspace path) first 12>/`.
+A private shadow repository per workspace at `~/.regatta/checkpoints/<sha1(workspace path) first 12>/`, or in `checkpoints/` of
+the app data folder when `REGATTA_USER_DATA` names one.
+The path is the one the folder has on disk (`realpathSync.native`), so a project opened with other capitals has the same
+store. Up to 0.1.6 it got one for each spelling. Those stay where they are, and their steps can still be rolled back.
 All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
-`GIT_INDEX_FILE=<shadow>/index`, so the project's `.git` is never read or written. The project's
+`GIT_INDEX_FILE=<shadow>/index`, so the project's `.git` is never written, and read only to copy content (see "A big first
+snapshot"). The project's
 `.gitignore` rules still apply. `snapshot(label)` is `git add -A` then
 `git commit --allow-empty --no-verify -m <label>` and returns the commit sha.
+
+**The lists** (`steps.json`) are what a roll back needs after a restart, so a save never replaces one this run has not read.
+Regatta remembers which version of each it read or wrote last. When another one is there, it reads that first and adds its
+steps: the disk was connected later or came back, the storage leads somewhere else now, or another Regatta wrote it. Every
+save begins with what is in the list then, and takes a step out only when this run dropped exactly that one (the limit, an old
+failed record, a turn that changed nothing). This does not depend on where Regatta thinks a step belongs: a store can be known
+by its link while its disk is away and by its real folder later. A record that Regatta cannot read stays in the list too.
+
+A list that cannot be read at the moment stays as it is. When a save fails for that or another reason, such as a full disk, the
+steps that are not in the list say so in the panel until a later save takes them in. A roll back whose result could not be saved
+blocks the other steps of the folder until it is. Regatta tries that again first, and asks for a restart only when nothing
+unsaved would be lost with it.
+
+A damaged list is moved aside and its backup is used. When the storage was there and is gone, or a link leads to a disk that is not
+connected, Regatta makes no new one in its place. The turn is shown as not protected, with that reason.
+
+**Many files at once.** From 100 new or changed files on, `git add` runs with `core.bigFileThreshold=0`, so git writes
+their content into one pack and flushes it to the disk once. Without that it writes and flushes one file per object, about
+6 ms each on a Mac: 20 seconds for the first snapshot of 3,000 files, and a project of 20,000 files never got one.
+`pack.compression=1` is the level git uses for single objects; the usual 6 for packs takes three times as long for large
+files. A small step stays as it was, so there is no pack per step.
+
+The folder objects of such a snapshot (`git write-tree`) are written with `core.fsyncMethod=writeout-only` on macOS. That
+is safe because git ends the commit object that follows with `F_FULLFSYNC`, which empties the whole cache of the drive and
+not only that file; git's own `batch` mode rests on the same step. The index keeps its own full flush: that `write-tree`
+works on a copy of it.
+
+**A big first snapshot.** One git needs 10 to 40 seconds to store 80,000 files. It reads and packs one after the other, looks
+through its folder of packs for each and compares each with all it has packed before. So from 1,000 new or changed files or
+32 MB on, `storeAhead` does most of the work before the `git add`, in several gits side by side. Half the cores work on it, 2 to
+4 gits for all folders together; what a prompt waits for goes first, and when no prompt waits these gits have a lower priority than
+other programs. For a folder that has no index yet:
+
+1. **Read every file once.** On a Mac this is most of the time that is left, since files that are not in memory come from the
+   disk again at every pass. `git update-index` gets the files in parts of at most 2,000 files or 16 MB, each with an index of
+   its own. For a file that the project's own repository has in a pack it only works out the id. Others it also stores, each
+   part in a pack.
+2. **Copy** what that repository has, at the same time. Regatta reads the names and ids from the project's index.
+   `git pack-objects` writes the objects to a file, compressed as they are, and `git index-pack` takes that in and works out
+   every id from the content again: a damaged object of the project never gets in under a wrong name. The folder objects of the
+   last commit come along. Each of these gits runs with the store as its repository and has the project's object folder only as
+   a second place to look in. So nothing in the project is written, and its settings, hooks and filters are not used. A
+   partial clone is left out: its index names content that is not there, and git would fetch it. So is a sparse index, which git
+   would complete first and then mark packs of the project as used. The copy is complete, so the project may tidy up or be
+   deleted later.
+3. **Store what is missing.** The id of a file says whether its content came with the copy. It did not when the file was edited,
+   or when git keeps it in another form (other line ends, large file storage). These files are stored from the disk.
+4. **The index** is made from those of the parts, entry by entry as git wrote them. An entry of another kind than expected is not
+   used. It gets a time just before the start, and what was touched since is marked, so git reads each of those files again, also
+   one that looks the same. After the `git add` they are marked once more, for the next snapshot.
+
+A big change later (another branch, for example) is stored in parts too, without the copy.
+
+The `git add -A` after that is the same as always and decides alone what is in the snapshot: it compares every file with the
+index, as at each later step. So when something fails before it, only time is lost, and it stores everything itself. A git
+before 2.37 would make a pack for every file in the parts, so there one git does it all.
+
+Why every file is read, although the project's index says which ones have not changed: that index holds what git made of them. With
+a filter, or a small file in large file storage, that can be something else of the same size, and a roll back would restore it.
+
+**A `git add` that fails or is stopped** leaves its unfinished pack (`objects/pack/tmp_*`), as big as what it had written.
+Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
+open, no index lock is there and no other Regatta is storing in that folder. The gits of a big first snapshot take no index lock,
+so each Regatta keeps a file `storing.<process id>-*.tmp` there meanwhile.
+
+**A file cut short during a snapshot.** When another program cuts a file of more than 32 KB short while git has it mapped
+into memory, git can die. With `core.bigFileThreshold=0`, as at every big snapshot, git reads
+it piece by piece instead, and only that snapshot can fail.
+
+**Two copies of Regatta.** One app data folder belongs to one open copy: a second start brings the window that is open to the
+front and ends. A copy with app data of its own (`REGATTA_USER_DATA`) runs beside it and has its own checkpoints. But the
+agents of both see the same project folder. If they work in it at the same time, a step of one copy can take in what the
+agent of the other did, and its roll back undoes that too. So give them different folders or lanes.
+
+Where the lock cannot be made (a full disk, a read-only app data folder), Regatta opens without it and cannot tell whether
+another copy is open. An older version does not know the rule at all. Both can still write the same store, so no file of the
+store that a call needs for itself has a fixed name: the copy of the index, the ignore rules of one
+snapshot and the files of a roll back are called `<what>.<pid>-<random>.tmp`, and a snapshot removes those whose process no
+longer runs. Files that two copies read (`info/attributes`, `info/exclude`, the history) are replaced as a whole and only when
+they change. `git gc` keeps what is younger than an hour, since a snapshot has no ref until it is finished.
+
+**Snapshots of one store take turns.** Regatta keeps an exclusive lock on the file `snapshot` from before it reads the index
+until it has saved the tree and read the names of ignored files. On macOS it opens the file with `O_EXLOCK` and
+`O_NONBLOCK`. On Linux the system's `flock` command takes the lock on the open file. A second snapshot waits up to
+30 seconds, and the end of a turn does not try again after that. The file stays where it is, so both copies lock the same
+file. A disk without file locks is used without this one.
+
+Each git inherits a copy of the open descriptor. If Regatta dies first, even a paused git keeps the lock, including the
+moment between closing `index.lock` and renaming it. Once all the owners die, the system releases the lock.
+
+**An `index.lock` that was left behind.** The first byte of the file `snapshot` is 1 while a snapshot runs and 0 after it. If the
+next one finds the 1, the snapshot before was cut off and the leftover is its own, so it goes at once. So does the lock of a
+git that Regatta had to end by force. Any other lock has to be a minute old, since a git can close its lock and still need it
+(`git commit` waiting in its editor). That is also the rule when the mark could not be written, on a disk without file locks,
+and after a crash of a version that does not write it. A lock that a program has open always stays, and so does one that
+changes meanwhile or that `lsof` cannot check. `config.lock` and `HEAD.lock` of a store go by the same rules.
+
+**A tree that lost its files.** git takes a missing index for an empty one and writes an empty tree without an error, and
+rolling back to that would delete the project. So every tree is counted (from the header of the index it was written from,
+read before and after; the empty tree counts as none) and compared with what the folder holds at the least: the files git
+listed as new or changed, or those in the index that it found unchanged. Less than half of that is an error, and the turn is
+not protected. A roll back that would leave less than a tenth of the files in the folder asks a second time, whatever the
+record says.
+
+**What git cannot record.** One file that cannot be read, or a git repository without a commit in a subfolder, makes
+`git add -A` give up on everything. Both are left out of the snapshot like files over the size limit (50 MB). Ignored files
+and these are never deleted or replaced by a roll back; the other files of the step are rolled back as usual.
+
+**What a step says about them.** `skipped` names what was left out, `changed` marks what the step made, changed or
+removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
+mode, size or time of the last change differ between the two snapshots; for a repository without a commit the same over its
+files. The panel names only those: a large video that is there at every turn says nothing. A turn that changed nothing else
+is recorded as not protected, since otherwise it would leave no step at all. If git says it could not open a folder at
+either end of the step, its contents stay out of the file list. A change in access is reported under the folder's name.
+Changes inside a nested repository that has a commit go unnoticed (git records the commit only). Top-level dependency
+and build folders (`node_modules`, `dist`, ...) are never recorded and never marked as changed.
+
+**Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
+in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
+is there when the user presses Enter, and only has to store what changed since. Closing the last pane of the folder or
+quitting stops it. What it has stored by then stays, and the first step goes on from there. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
+came, the store is removed the next time a pane opens anywhere.
+
+**Quitting in the middle of a turn.** The panes close, so their turns end there. Quitting waits for their closing snapshots,
+as part of the 6 seconds it gives everything at most. Cut short, the turn would be a failed checkpoint after the restart.
+
+**A snapshot that takes too long.** After a second the pane says what the prompt waits for, also when Claude Code has the prompt
+already and waits for the answer to its hook. It is only a line. Keys go on as always: they reach the agent in order after the
+prompt, Escape too, and Ctrl-C drops what waits. A Cancel there could not keep every text: what waits can be a paste or a
+hand-over of several lines, and typing that into the agent would send a part of it. The first prompt waits 30 seconds at most,
+then the agent starts without a checkpoint, and so do the next prompts in that folder, at once, until the snapshot is through.
+When git reaches its time limit (120 seconds, not counting the time in line behind the gits of other folders), the next prompt
+tries again if the folder was recorded in time before: then the computer was
+probably busy. The second time in a row, or in a folder that was never recorded, the panel says that Regatta could not
+record it in time, prompts no longer wait, and one more try runs in the background at a prompt 10 minutes or more later.
+Git is asked to stop (SIGTERM) so it can remove its own `index.lock`. If it still runs 5 seconds later, Regatta sends SIGKILL.
 
 ## Steps
 
@@ -19,6 +159,15 @@ A step is one turn of one session.
 - Agents with hooks (Claude Code): start on `UserPromptSubmit` (the payload's prompt becomes the step
   label), end on `Stop`.
 - Other agents: start when the user presses Enter in the pane, end when the status leaves `working`.
+- Every Enter that starts or joins a step waits until the opening snapshot of its step is there, however it arrives: a key, a paste, a broadcast, a
+  hand-over. What comes after it waits behind it, in order. An agent that writes at once would otherwise change files that are
+  in no step.
+- What a program prints right after a key can be its echo, or work: a `y` may have been a yes. Nothing outside the program tells
+  the two apart, so for the steps it is work. Soon after a prompt, or in a quiet pane, it opens a step, which also makes the
+  step of another agent in the folder a shared one. Only what the user sees differs: the pane says "quiet" and not "working"
+  while it only answers keys, and the step is called "Between two prompts" until an Enter gives it a name.
+- So the snapshot is mostly there when Enter comes. In a pane at its prompt, more than 30 s after the last one, it starts at
+  the Enter.
 - On start: `start = snapshot("step start")`. On end: `end = snapshot("step end")`, then
   `files = git diff --numstat start end` (renames count as delete plus add). Steps with no files are
   dropped.
@@ -33,11 +182,84 @@ For each file in the step:
 |---|---|
 | equals the content at `end` (or both absent) | write the content at `start` (delete if it did not exist): "rewound" |
 | differs from `end` | leave it: "kept: you edited it since" |
+| there, but left out of a snapshot of this step | leave it: "kept: not touched: checkpoints left it out (larger than 50 MB)" |
 
 A file that was on disk when the step began but not in `start` (ignored, so not recorded) is never
 deleted: at the start the step lists those names (`git ls-files -o -i --exclude-standard --directory`,
 a wholly ignored folder as one `dir/` entry, nothing read) and keeps, as `existedPaths`, the step's
 files among them.
+
+When a file or link takes the place of a folder, or the other way round, the name and everything recorded under it is one
+group. Roll back removes a blocking file or link before restoring the children. In the other direction it removes only
+empty folders, after checking and removing each recorded file. Redo and Spot fix Undo use the same checks.
+
+- What had to go and is gone already is no conflict: the group is restored. What the user has put back by hand counts as
+  kept, not as rewound. A folder counts as put back when the recorded files in it are the same by content. If some are
+  missing, they are added, but only when nothing else is in the folder. Any other folder at that name, also an empty one,
+  is in the way. This is asked as long as Regatta has not put the folder back itself. Once it has, Retry looks at each file
+  alone and adds the missing ones, also when the user has put another folder there meanwhile.
+- An edit, a link or an extra file, even an ignored one, keeps the whole group and only that. The other files of the step
+  roll back. The result names the path in the way, `heldBack` is set, and the step stays `partial`: when the user has
+  moved it away, Retry finishes the group. The same goes for a folder of the user where a deleted file belongs.
+- A nested git repository in the folder is not in a checkpoint. It is named as kept, and nothing waits for it. Only a
+  folder that has to go is kept as long as the repository is in it.
+
+Retry of a roll back, and each further Spot fix Undo, looks at each file the first try rewound and compares it with what
+the roll backs left there: the `start` of this step, or that of an older step which was rolled back after it.
+
+- The same, or as the `start` of this step has it: it counts as rewound. A file that an older step took further back is not
+  touched again.
+- The version of this step is back: it is rewound again.
+- Anything else: the file is kept and named as changed after the roll back. It holds nothing up, since its part was done,
+  and it stays in `rewoundPaths`, so that Redo still has it when the change is taken back. Only something else at the name
+  of a folder whose files are not all back yet still counts as in the way.
+
+A restore writes a copy beside the file (`.regatta-<12 hex>.tmp`) and then puts it in place. After a crash the next start
+removes such copies from the folders of the unfinished operation, before anything takes them for a file of the user.
+
+**Steps come off a file in order.** Any step that is kept can be rolled back, also one of last week with others after it. For
+each file, Regatta looks which steps changed it later. If what is on disk is what such a step left, and that step is not
+rolled back, the file stays and the result names the step. The other files go back.
+
+- This holds as well when the later step left the same content as this one: a file that a second agent wrote again is the
+  work of that agent, although it looks like the version of the first.
+- A later change that the user took back by hand is not on disk any more, so it holds nothing up. What the user changed is
+  kept as before, and called that.
+- "Later" is the order in which the steps were recorded, not the clock, which can be changed. Each step gets a number when it
+  is saved (`order`), and a roll back notes the next one (`rolledBackOrder`). Within one store that decides.
+- Steps of other stores of the folder count, and those of folders inside and around it. Two stores have no common order that is
+  certain, for example with a second Regatta. There a step came before only when both the number and the clock say so.
+- When it cannot be told, the other step counts as later. A file that is kept without need is still there. One that is
+  overwritten is not.
+- What the other steps left is asked from git as one list of names per store, by blob id, without reading a file. If a store
+  cannot answer, the files its later steps changed stay.
+- A later turn that could not be recorded has no files to compare. It holds nothing up, since then nothing could be rolled back
+  any more, but the preview and the result name it (`unrecorded`), and it is in the list of the project.
+- The step remembers which files it waits for (`laterPaths`). When the later step is rolled back, Retry gives back the rest.
+  Until then the step names the newest one that holds them. When that one is rolled back, it only offers Retry.
+- A later step that cannot be rolled back itself, such as one of two agents that worked at once, never comes off. The file stays
+  for good, also when others changed it after that. The step says so and offers no Retry for it. The same goes for a later
+  step that is not kept any more. A redo does not wait for such a step either.
+- Redo goes the other way. If an older step that changed the same file is rolled back too, the redo is refused and names it:
+  that one first. What a step made that began after the roll back stays. The step remains rolled back for the files a redo
+  left to a later step, so Retry can finish it once that one is rolled back.
+
+Why not refuse a step in the middle altogether: often the later steps have nothing to do with it, and the user would have to
+undo a good day of work to get rid of one bad step. Why not write over the later version after a question: Redo of the older
+step could not bring the later one back, only the hidden safety copy has it.
+
+**The preview** is the roll back itself, stopped before the safety copy, with the same lookups and
+checks. It reads the saved copies too, so a damaged one is found here. It changes no file of the project and no step. The roll back gets the list of files the user agreed to. If another one would change by then, all of
+it is refused. A file that was edited in between stays, and the result says so.
+
+`order`, `rolledBackAt`, `rolledBackOrder`, `unsure` and `laterPaths` are new in `steps.json`. Versions up to 0.1.7 do not know
+them, and drop them when they save the list. Such a list was sorted by the time the steps ended, so their place in it gives
+the order (`order` of 0 and less). A step whose times overlap those of another one there is `unsure`: it counts as later than
+any other step. Not so two `shared` steps of different panes: they overlap because two agents worked at once, which says
+nothing against the clock. If the end of one of them is before its own start, both stay `unsure`. `order` of 0 and less alone
+never makes a step an earlier one, the times have to agree: it could be damage. A number that is not whole or far too large
+counts as missing. When the time of a roll back is missing, a redo counts every step as later that is not surely older than
+the step itself: of the same store, before it in the list, and over before it began.
 
 Before writing, take `pre = snapshot("before roll back")` so nothing is ever lost. After writing,
 read every rewound file back and compare bytes; any mismatch is reported. The result lists each file
@@ -46,13 +268,23 @@ back to `end`) for the files that were rewound.
 
 ## IPC
 
-`checkpoints:list (sessionId) -> Step[]`, `checkpoints:rollback (stepId) -> RollbackResult`,
+`checkpoints:list (sessionId) -> Step[]`, `checkpoints:project (cwd) -> Step[]`, `checkpoints:preview (stepId) -> RollbackResult`,
+`checkpoints:rollback (stepId, deleteAll, agreed) -> RollbackResult`,
 `checkpoints:redo (stepId) -> RollbackResult`, event `checkpoints:changed { sessionId }`.
 
 ## UI
 
-Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time,
-files and +/- totals). "Roll back" opens a confirmation listing what will be rewound and what will
-be kept; the result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or
-"kept: you edited it since" badge, a note that HEAD, the index and branches were not touched, and a
-Redo button.
+Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest first (label, time, files and +/- totals).
+"Whole project" shows every step that is kept for the folder of the pane: of the other panes, of closed ones and from before a
+restart, in one list, since the order matters for a roll back. Each says which agent it was, and its files open on request. A
+pane without steps of its own opens on that list. Quick actions (Cmd+K) has it too, for the project folder, without a pane.
+Only what is in `steps.json` is read for it. A step that could not be saved is in it too, and says so. A lane or another folder
+has its own list. But a step of a folder inside or around this one is listed here as well, with that folder, when it changed the
+same files, or when it is a later one that could not be recorded: a roll back never names a step that is not in the list.
+
+A step that changed files it did not record says which in one line: "Not recorded: a.mov (larger than 50 MB) and 2 more.
+A roll back leaves them as they are.", in quiet text when it is only about the size limit and in the waiting colour
+otherwise. The Spot fix card says the same about Undo. "Roll back" opens a confirmation with the preview: what goes
+back, what will be deleted and what stays, with the reason and the later step it belongs to. When it would delete nearly every file, the panel says how many and has a "Delete 120 files" button
+for it. The result card shows "Rewound 3 of 4 files +21 -25", each file with a "rewound" or "kept: you edited it since"
+badge, a note that HEAD, the index and branches were not touched, and a Redo button.

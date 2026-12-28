@@ -3,9 +3,11 @@
 import { execFileSync, spawn } from 'node:child_process'
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -196,13 +198,218 @@ describe('P1-4: durability settings', () => {
     const { c, base } = make()
     await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
     const config = readFileSync(join(shadowDirOf(base), 'git', 'config'), 'utf8')
-    expect(config).toMatch(/fsync\s*=\s*objects,reference,index/)
+    expect(config).toMatch(/fsync\s*=\s*objects,pack-metadata,reference,index/)
     expect(config).toMatch(/fsyncMethod\s*=\s*fsync/i)
-    expect(shadowGit(base, ['config', '--get', 'core.fsync']).trim()).toBe('objects,reference,index')
+    expect(shadowGit(base, ['config', '--get', 'core.fsync']).trim()).toBe('objects,pack-metadata,reference,index')
   })
 })
 
 describe('P2-6: retry continues the unfinished direction', () => {
+  it.each([
+    ['incomplete or stale', '["old","c.txt"]\n["new","c.txt"]'],
+    ['refused', '\n["new","c.txt"]\n\n["new","c.txt","refused"]\n']
+  ])('ignores %s rollback writes after a crash', async (_name, lines) => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const manual = join(cwd, 'c.txt')
+    const step = await turn(c, 's1', cwd, 'delete', () => rmSync(manual))
+    const dir = shadowDirOf(base)
+    writeFileSync(join(dir, 'op.json'), JSON.stringify({
+      v: 2, kind: 'rollback', stepId: step.id, opId: 'new', paths: ['c.txt'], rewoundBefore: [], pre: step.end, startedAt: 1
+    }))
+    writeFileSync(join(dir, 'op.applied'), lines)
+    writeFileSync(manual, 'c original\n')
+    const restarted = make({}, base).c
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      const redo = await restarted.redo(step.id)
+      expect(redo.files[0]?.action).toBe('kept')
+      expect(readFileSync(manual, 'utf8')).toBe('c original\n')
+    })
+  })
+
+  it('recovers writes from both rollback attempts when neither history save succeeds', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const edited = join(cwd, 'a.txt')
+    const deleted = join(cwd, 'c.txt')
+    const step = await turn(c, 's1', cwd, 'edit and delete', () => {
+      writeFileSync(edited, 'agent\n')
+      rmSync(deleted)
+    })
+    const blocked = join(shadowDirOf(base), `steps.json.${process.pid}.tmp`)
+    mkdirSync(blocked)
+    // The writer holds a.txt until Retry. Only c.txt is restored on the first attempt.
+    await withFakeCommand('lsof', "#!/bin/sh\nprintf 'p123\\nf3\\naw\\n'\n", async () => {
+      expect((await c.rollback(step.id)).summary).toContain('history could not be saved')
+      expect(readFileSync(edited, 'utf8')).toBe('agent\n')
+      expect(readFileSync(deleted, 'utf8')).toBe('c original\n')
+    })
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      expect((await c.rollback(step.id)).summary).toContain('history could not be saved')
+      expect(readFileSync(edited, 'utf8')).toBe('a original\n')
+      rmSync(blocked, { recursive: true })
+      await make({}, base).c.redo(step.id)
+      expect(readFileSync(edited, 'utf8')).toBe('agent\n')
+      expect(existsSync(deleted)).toBe(false)
+    })
+  })
+
+  it('recovers only actual rollback writes when the history save fails', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const manual = join(cwd, 'c.txt')
+    const step = await turn(c, 's1', cwd, 'edit and delete', () => {
+      writeFileSync(join(cwd, 'a.txt'), 'agent\n')
+      rmSync(manual)
+    })
+    const dir = shadowDirOf(base)
+    const blocked = join(dir, `steps.json.${process.pid}.tmp`)
+    mkdirSync(blocked)
+    // Restore c.txt by hand during the final writer check on a.txt, after the plan was saved.
+    await withFakeCommand('lsof', `#!/bin/sh
+if test -f "${join(dir, 'op.json')}"; then printf 'c original\\n' > "${manual}"; fi
+exit 1
+`, async () => {
+      const result = await c.rollback(step.id)
+      expect(result.summary).toContain('history could not be saved')
+      expect(result.files.find((f) => f.path === 'c.txt')?.action).toBe('kept')
+    })
+    rmSync(blocked, { recursive: true })
+    const restarted = make({}, base).c
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      const redo = await restarted.redo(step.id)
+      expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('agent\n')
+      expect(existsSync(manual)).toBe(true)
+      expect(redo.files.find((f) => f.path === 'c.txt')?.action).toBe('kept')
+    })
+  })
+
+  it('recovers the writes of a rollback that follows a crash in the middle of a record', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'agent\n'))
+    const dir = shadowDirOf(base)
+    writeFileSync(join(dir, 'op.applied'), '["old","c.txt"]')
+    const blocked = join(dir, `steps.json.${process.pid}.tmp`)
+    mkdirSync(blocked)
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      expect((await c.rollback(step.id)).summary).toContain('history could not be saved')
+      rmSync(blocked, { recursive: true })
+      const redo = await make({}, base).c.redo(step.id)
+      expect(redo.files.find((f) => f.path === 'a.txt')?.action).not.toBe('kept')
+      expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('agent\n')
+    })
+  })
+
+  it('does not touch a file whose write cannot be recorded first', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'agent\n'))
+    const blocked = join(shadowDirOf(base), 'op.applied')
+    mkdirSync(blocked)
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      const res = await c.rollback(step.id)
+      expect(res.files.find((f) => f.path === 'a.txt')?.note).toMatch(/could not be written/)
+      expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('agent\n')
+      rmSync(blocked, { recursive: true })
+      expect((await c.rollback(step.id)).verified).toBe(true)
+      expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('a original\n')
+    })
+  })
+
+  it('has the record of a rollback write before the file changes', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'edit', () => {
+      writeFileSync(join(cwd, 'a.txt'), 'agent\n')
+      writeFileSync(join(cwd, 'c.txt'), 'agent c\n')
+    })
+    const dir = shadowDirOf(base)
+    const killed = join(workspace(), 'copy')
+    // The second file is checked for writers after the first one was written: keep the state on disk at that moment.
+    await withFakeCommand('lsof', `#!/bin/sh
+if test -f "${join(dir, 'op.json')}" && grep -q original "${join(cwd, 'a.txt')}" && ! test -d "${killed}"; then
+  mkdir "${killed}"; cp "${join(dir, 'op.json')}" "${join(dir, 'op.applied')}" "${killed}/"
+fi
+exit 1
+`, async () => {
+      await c.rollback(step.id)
+    })
+    expect(readFileSync(join(killed, 'op.applied'), 'utf8')).toContain('"a.txt"]')
+    expect(readFileSync(join(killed, 'op.applied'), 'utf8')).not.toContain('"c.txt"]')
+  })
+
+  it('keeps the writes of an unrecorded rollback when the next record cannot be written', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'agent\n'))
+    const dir = shadowDirOf(base)
+    const blockedHistory = join(dir, `steps.json.${process.pid}.tmp`)
+    const blockedRecord = join(dir, `op.json.${process.pid}.tmp`)
+    mkdirSync(blockedHistory)
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      expect((await c.rollback(step.id)).summary).toContain('history could not be saved')
+      mkdirSync(blockedRecord)
+      await c.redo(step.id)
+      expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('a original\n')
+      rmSync(blockedRecord, { recursive: true })
+      rmSync(blockedHistory, { recursive: true })
+      const redo = await make({}, base).c.redo(step.id)
+      expect(redo.files.find((f) => f.path === 'a.txt')?.action).not.toBe('kept')
+      expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('agent\n')
+    })
+  })
+
+  it('never deletes a manually restored file on redo after a partial rollback', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const manual = join(cwd, 'c.txt')
+    const step = await turn(c, 's1', cwd, 'edit and delete', () => {
+      writeFileSync(join(cwd, 'a.txt'), 'agent\n')
+      rmSync(manual)
+    })
+    writeFileSync(manual, 'c original\n')
+
+    // Only a.txt is eligible. Report an open writer for the first attempt.
+    await withFakeCommand('lsof', "#!/bin/sh\nprintf 'p123\\nf3\\naw\\n'\n", async () => {
+      await c.rollback(step.id)
+      expect(c.list('s1')[0]?.partial).toBe(true)
+    })
+    const restarted = make({}, base).c
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      expect((await restarted.rollback(step.id)).verified).toBe(true)
+      const redo = await restarted.redo(step.id)
+      expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('agent\n')
+      expect(existsSync(manual)).toBe(true)
+      expect(redo.files.find((f) => f.path === 'c.txt')?.action).toBe('kept')
+    })
+  })
+
+  it('counts only files actually restored across redo retries', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'edit and create', () => {
+      for (const path of ['a.txt', 'b.txt', 'c.txt']) writeFileSync(join(cwd, path), 'agent\n')
+    })
+    writeFileSync(join(cwd, 'c.txt'), 'my edit\n')
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      expect((await c.rollback(step.id)).verified).toBe(true)
+    })
+    // Only a.txt has a writer. Redo creates b.txt and leaves the user's c.txt alone.
+    await withFakeCommand('lsof', "#!/bin/sh\nprintf 'p123\\nf3\\naw\\n'\n", async () => {
+      const first = await c.redo(step.id)
+      expect(first.verified).toBe(false)
+      expect(first.files.find((f) => f.path === 'b.txt')?.action).toBe('restored')
+    })
+    const restarted = make({}, base).c
+    await withFakeCommand('lsof', '#!/bin/sh\nexit 1\n', async () => {
+      const retry = await restarted.redo(step.id)
+      expect(readFileSync(join(cwd, 'c.txt'), 'utf8')).toBe('my edit\n')
+      expect(retry.files.find((f) => f.path === 'c.txt')?.action).toBe('kept')
+      expect(retry.summary).toContain('Restored 2 of 3 files')
+    })
+  })
+
   it('keeps "redo" as the direction of a partly finished redo, also after a restart', async () => {
     if (typeof process.getuid === 'function' && process.getuid() === 0) return
     const cwd = workspace({ 'a.txt': 'a original\n' })
@@ -299,6 +506,32 @@ describe('P2-8: a step that cannot be registered is shown as not protected', () 
     await expect(c.stepStart('s1', 'fake', join(tmpdir(), 'regatta-missing-folder-xyz'), 'gone')).rejects.toThrow()
     expect(c.list('s1')[0]?.unprotected).toMatch(/cannot be read/)
   })
+
+  it('names it after the prompt when that is sent only after the step opened', async () => {
+    const parent = workspace({ 'p.txt': 'p\n' })
+    const { c, base } = make({}, join(parent, '.store'))
+    const labels = (id: string): string[] => c.list(id).map((s) => s.label)
+    // It holds the storage, it cannot be read, or its snapshot failed.
+    await expect(c.stepStart('s1', 'fake', parent, 'not sent')).rejects.toThrow()
+    await expect(c.stepStart('s2', 'fake', join(tmpdir(), 'regatta-missing-folder-xyz'), 'not sent')).rejects.toThrow()
+    const cwd = workspace()
+    await turn(c, 's3', cwd, 'before', () => writeFileSync(join(cwd, 'a.txt'), '1\n'))
+    const lock = join(shadowDirOf(base), 'index.lock')
+    const held = openSync(lock, 'wx')
+    await expect(c.stepStart('s3', 'fake', cwd, 'not sent')).rejects.toThrow()
+    closeSync(held)
+    rmSync(lock)
+    for (const id of ['s1', 's2', 's3']) c.relabelStep(id, 'the prompt')
+    expect([labels('s1'), labels('s2'), labels('s3')]).toEqual([['the prompt'], ['the prompt'], ['the prompt', 'before']])
+
+    // The turn is over: the next prompt is not its name.
+    for (const id of ['s1', 's2', 's3']) {
+      const ending = c.stepEnd(id)
+      c.relabelStep(id, 'the next one')
+      await ending
+    }
+    expect([labels('s1')[0], labels('s2')[0], labels('s3')[0]]).toEqual(['the prompt', 'the prompt', 'the prompt'])
+  })
 })
 
 describe('P2-9: failed records are pruned as they are created', () => {
@@ -309,8 +542,9 @@ describe('P2-9: failed records are pruned as they are created', () => {
       await c.stepStart('s1', 'fake', cwd, `t${i}`)
       writeFileSync(join(cwd, 'a.txt'), `${i}\n`)
       const lock = join(shadowDirOf(base), 'index.lock')
-      writeFileSync(lock, '')
+      const held = openSync(lock, 'wx')
       await expect(c.stepEnd('s1')).rejects.toThrow()
+      closeSync(held)
       rmSync(lock)
     }
     expect(c.list('s1').filter((s) => s.failed)).toHaveLength(2)

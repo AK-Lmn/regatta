@@ -17,6 +17,9 @@ function isActive(c: Conversation): boolean {
 
 export function ChatMode(): React.JSX.Element {
   const conversations = useChat((s) => s.conversations)
+  const teammates = useChat((s) => s.teammates)
+  const loaded = useChat((s) => s.loaded)
+  const unsent = useChat((s) => s.unsent)
   const chatError = useChat((s) => s.error)
   const clearError = useChat((s) => s.clearError)
   const create = useChat((s) => s.create)
@@ -60,22 +63,27 @@ export function ChatMode(): React.JSX.Element {
   }, [agents, installedKinds])
 
   const chats = useMemo(
-    () =>
-      Object.values(conversations)
-        .filter((c) => !c.teammateId)
-        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt),
-    [conversations]
+    () => {
+      // Agents only shows conversations for current crew members. Keep the others reachable here.
+      const crew = new Set(teammates.map((t) => t.id))
+      return Object.values(conversations)
+        .filter((c) => {
+          if (!c.teammateId) return true
+          if (!loaded || crew.has(c.teammateId)) return false
+          // The selected chat's refused text moves from the store into the composer.
+          return c.messages.length > 0 || !!c.pending || !!unsent[c.id] || c.id === selectedId
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+    },
+    [conversations, teammates, loaded, unsent, selectedId]
   )
   const activeChats = useMemo(() => chats.filter(isActive), [chats])
   const earlierChats = useMemo(() => chats.filter((c) => !isActive(c)), [chats])
 
   useEffect(() => {
-    if (chats.length === 0) {
-      setSelectedId(null)
-      return
-    }
     if (!selectedId || !chats.some((c) => c.id === selectedId)) {
-      setSelectedId(chats[0]!.id)
+      // Chats of deleted crew members are listed, but only opened when picked.
+      setSelectedId(chats.find((c) => !c.teammateId)?.id ?? null)
     }
   }, [chats, selectedId])
 
@@ -108,6 +116,8 @@ export function ChatMode(): React.JSX.Element {
     if (created) {
       setSelectedId(created.id)
       await send(created.id, text)
+    } else {
+      useChat.getState().keepUnsent('', text)
     }
   }
 

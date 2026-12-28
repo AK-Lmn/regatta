@@ -1,6 +1,7 @@
 // What the Checkpoints panel offers for a step, decided from the state the engine reports.
 
-import type { CheckpointStep, RollbackFile, RollbackResult } from '@shared/checkpoints'
+import { leftOutFiles, leftOutSentence } from '@shared/checkpoints'
+import type { CheckpointStep, HeldFiles, RollbackFile, RollbackResult } from '@shared/checkpoints'
 
 export interface StepView {
   /** Why the engine would refuse to roll this step back or redo it, with a short heading. */
@@ -14,6 +15,33 @@ export interface StepView {
   canRedo: boolean
   /** Shown while a roll back is half done. */
   partialNote: string | null
+}
+
+/** What this turn changed but its checkpoint does not hold. Quiet when all of it is only over the size limit. */
+export function leftOutNote(step: CheckpointStep): { text: string; quiet: boolean } | null {
+  const files = leftOutFiles(step)
+  // A blocked step is never rolled back, and it says itself why.
+  if (!files || step.unprotected || step.failed || step.shared || step.blockedReason) return null
+  return {
+    text: leftOutSentence(files, 'A roll back'),
+    quiet: step.skipped!.every((s) => !s.changed || s.kind === 'size')
+  }
+}
+
+const some = (files: number): string => (files === 1 ? 'one of the files' : `${files} of the files`)
+
+function waitingText(held: HeldFiles | undefined): string {
+  if (!held) return 'Retry to roll back the rest too.'
+  const { files, label, several } = held
+  const who = several ? `${files} of the files were changed by later steps, the newest "${label}".` : `"${label}" changed ${some(files)} later.`
+  return `${who} Roll that step back first, then Retry.`
+}
+
+function stayingText({ files, label, several }: HeldFiles): string {
+  const stay = files === 1 ? 'it stays as it is' : 'they stay as they are'
+  if (label === undefined) return `A later step that is not kept any more changed ${some(files)}, so ${stay}.`
+  if (several) return `${files} of the files were changed by later steps that cannot be rolled back, the newest "${label}", so ${stay}.`
+  return `"${label}" changed ${some(files)} later and cannot be rolled back, so ${stay}.`
 }
 
 export function viewStep(step: CheckpointStep): StepView {
@@ -39,6 +67,17 @@ export function viewStep(step: CheckpointStep): StepView {
       partialNote: 'Nothing was rolled back yet: some files could not be changed. Retry to try again.'
     }
   }
+  if (step.rolledBack && step.partial !== true && (step.waiting || step.staying)) {
+    const waiting = step.waiting ?? 0
+    return {
+      blocked: null,
+      canRollback: false,
+      canRetry: waiting > 0,
+      retryDirection: waiting > 0 ? 'rollback' : null,
+      canRedo: true,
+      partialNote: ['Partly rolled back.', ...(waiting > 0 ? [waitingText(step.waitsFor)] : []), ...(step.staying ?? []).map(stayingText)].join(' ')
+    }
+  }
   const partial = step.rolledBack && step.partial === true
   const direction = step.partialDirection ?? 'rollback'
   if (partial && direction === 'redo') {
@@ -62,11 +101,37 @@ export function viewStep(step: CheckpointStep): StepView {
   }
 }
 
+/** "14:32" today, "Yesterday, 14:32", then "Mon, Dec 21, 14:32" as this computer writes dates. */
+export function stepTime(ms: number, now: number): string {
+  const at = new Date(ms)
+  const time = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const day = new Date(now)
+  if (at.toDateString() === day.toDateString()) return time
+  const thisYear = at.getFullYear() === day.getFullYear()
+  day.setDate(day.getDate() - 1)
+  if (at.toDateString() === day.toDateString()) return `Yesterday, ${time}`
+  const date = at.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', ...(thisYear ? {} : { year: 'numeric' }) })
+  return `${date}, ${time}`
+}
+
+/** What the confirmation says about the plan the engine made: how many files change and how many stay. */
+export function planText(files: RollbackFile[]): { text: string; changes: string[] } {
+  const changes = files.filter((f) => f.action !== 'kept').map((f) => f.path)
+  const stay = files.length - changes.length
+  if (changes.length === 0) return { text: stay === 1 ? 'The file stays as it is.' : `All ${stay} files stay as they are.`, changes }
+  const go = changes.length === 1 ? '1 file goes back to how it was before it.' : `${changes.length} files go back to how they were before it.`
+  const deleted = files.filter((f) => f.action !== 'kept' && f.note === 'will be deleted').length
+  const gone = deleted === 0 ? '' : deleted < changes.length ? ` ${deleted} of them will be deleted.` : deleted === 1 ? ' It will be deleted.' : ' All of them will be deleted.'
+  const rest = stay === 0 ? '' : stay === 1 ? ' 1 file stays as it is.' : ` ${stay} files stay as they are.`
+  return { text: `Roll back this step? ${go}${gone}${rest}`, changes }
+}
+
 /** The badge text for a file in a result: the engine's own note, never a guess. */
 export function fileLabel(file: RollbackFile): string {
-  if (file.action === 'rewound') return 'rewound'
+  if (file.action === 'rewound') return file.note || 'rewound'
   if (file.action === 'restored') return 'restored'
   if (file.error) return file.note || 'could not be written'
+  if (file.note === 'rolled back already') return file.note
   return `kept: ${file.note || 'you edited it since'}`
 }
 

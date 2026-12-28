@@ -3,6 +3,7 @@
 
 import { useEffect, useState } from 'react'
 import { Check, Loader2, RotateCcw, Trash2, Wand2, X } from 'lucide-react'
+import { leftOutSentence } from '@shared/checkpoints'
 import type { CheckSpec } from '@shared/heats'
 import type { SpotFix } from '@shared/spotfix'
 import { bridge } from '../../../lib/bridge'
@@ -75,6 +76,7 @@ export function SpotFixCard({ fix, error, onKeep, onUndo, onRefine, onStop, onRe
 
   const busy = canStopSpotFix(fix.status)
   const files = changedFilesAcrossRounds(fix)
+  const leftOut = fix.rounds.flatMap((r) => (r.leftOut ? [r.leftOut] : []))
   const noStep = unfinishedRounds(fix)
   const checks = fix.rounds[fix.rounds.length - 1]?.checks ?? []
   const lastAgentRound = [...fix.rounds].reverse().find((r) => r.kind !== 'checks')
@@ -193,7 +195,7 @@ export function SpotFixCard({ fix, error, onKeep, onUndo, onRefine, onStop, onRe
 
         <SectionLabel>Changed files</SectionLabel>
         {files.length === 0 ? (
-          <p className="text-[12px] text-faint">Nothing yet.</p>
+          leftOut.length === 0 && <p className="text-[12px] text-faint">Nothing yet.</p>
         ) : (
           <ul data-testid="spotfix-files" className="mt-1 space-y-0.5">
             {files.map((f) => (
@@ -207,6 +209,11 @@ export function SpotFixCard({ fix, error, onKeep, onUndo, onRefine, onStop, onRe
             ))}
           </ul>
         )}
+        {leftOut.map((l, i) => (
+          <p key={i} data-testid="spotfix-left-out" className="mt-1 text-[11.5px] leading-relaxed text-st-waiting [overflow-wrap:anywhere]">
+            {leftOutSentence(l, 'Undo')}
+          </p>
+        ))}
 
         {/* Checks: nothing ran on its own. The user opens the list, reads it, and starts them here. */}
         {checks.length > 0 && (
@@ -285,7 +292,7 @@ export function SpotFixCard({ fix, error, onKeep, onUndo, onRefine, onStop, onRe
           </div>
         )}
 
-        {undoResults.length > 0 && (
+        {(undoResults.length > 0 || fix.undoNote) && (
           <>
             <SectionLabel>Undo</SectionLabel>
             {fix.undoNote && (
@@ -401,7 +408,7 @@ export function SpotFixCard({ fix, error, onKeep, onUndo, onRefine, onStop, onRe
         ) : fix.status === 'kept' ? (
           <span className="text-[12px] text-muted">Kept as it is.</span>
         ) : fix.status === 'undone' ? (
-          <span className="text-[12px] text-muted">{fix.undoNote ? 'Undo stopped part way.' : 'Undone.'}</span>
+          <span className="text-[12px] text-muted">Undone.</span>
         ) : (
           <>
             <Button variant="subtle" size="sm" onClick={() => setConfirmUndo(true)} data-testid="spotfix-undo">

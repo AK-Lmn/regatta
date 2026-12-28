@@ -1,6 +1,6 @@
 // Skills: reusable instructions for crew members, kept in <dataDir>/skills.json.
 
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, realpathSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 import type { ImportableSkill, Skill } from '../shared/chat'
@@ -45,11 +45,12 @@ export class SkillStore {
     const instructions = skill.instructions.trim()
     if (!name) throw new Error('Name is required.')
     if (name.length > 60) throw new Error('Name must be 60 characters or fewer.')
-    if (description.length > 140) throw new Error('Description must be 140 characters or fewer.')
+    const existing = skill.id ? this.skills.find((s) => s.id === skill.id) : undefined
+    const limit = existing?.source === 'claude' ? Math.max(140, existing.description.length) : 140
+    if (description.length > limit) throw new Error(`Description must be ${limit} characters or fewer.`)
     if (!instructions) throw new Error('Instructions are required.')
     if (instructions.length > 20_000) throw new Error('Instructions must be 20,000 characters or fewer.')
 
-    const existing = skill.id ? this.skills.find((s) => s.id === skill.id) : undefined
     if (skill.id && !existing) throw new Error('That skill no longer exists.')
     const clash = (candidate: string): boolean =>
       this.skills.some((s) => s.id !== skill.id && s.name.toLowerCase() === candidate.toLowerCase())
@@ -57,21 +58,16 @@ export class SkillStore {
 
     const now = this.now()
     if (existing) {
-      existing.name = name
-      existing.description = description
-      existing.instructions = instructions
-      existing.updatedAt = now
-    } else {
-      let id = randomBytes(4).toString('hex')
-      while (this.skills.some((s) => s.id === id)) id = randomBytes(4).toString('hex')
-      this.skills.push({ id, name, description, instructions, source: 'regatta', createdAt: now, updatedAt: now })
+      const updated = { ...existing, name, description, instructions, updatedAt: now }
+      return this.persist(this.skills.map((s) => s === existing ? updated : s))
     }
-    return this.persist()
+    let id = randomBytes(4).toString('hex')
+    while (this.skills.some((s) => s.id === id)) id = randomBytes(4).toString('hex')
+    return this.persist([...this.skills, { id, name, description, instructions, source: 'regatta', createdAt: now, updatedAt: now }])
   }
 
   remove(id: string): Skill[] {
-    this.skills = this.skills.filter((s) => s.id !== id)
-    return this.persist()
+    return this.persist(this.skills.filter((s) => s.id !== id))
   }
 
   /** Claude Code skill folders on this computer that can be copied in. Never throws. */
@@ -124,7 +120,7 @@ export class SkillStore {
     const now = this.now()
     let id = randomBytes(4).toString('hex')
     while (this.skills.some((s) => s.id === id)) id = randomBytes(4).toString('hex')
-    this.skills.push({
+    const imported: Skill = {
       id,
       name,
       description: read.description,
@@ -132,15 +128,21 @@ export class SkillStore {
       source: 'claude',
       createdAt: now,
       updatedAt: now
-    })
-    return this.persist()
+    }
+    return this.persist([...this.skills, imported])
   }
 
-  private persist(): Skill[] {
+  private persist(next: Skill[]): Skill[] {
     mkdirSync(this.deps.dataDir, { recursive: true })
     const tmp = `${this.file}.${randomBytes(6).toString('hex')}.tmp`
-    writeFileSync(tmp, JSON.stringify(this.skills, null, 2))
-    renameSync(tmp, this.file)
+    try {
+      writeFileSync(tmp, JSON.stringify(next, null, 2))
+      renameSync(tmp, this.file)
+    } catch (err) {
+      rmSync(tmp, { force: true })
+      throw err
+    }
+    this.skills = next
     const list = this.list()
     this.deps.emit(list)
     return list
@@ -164,21 +166,46 @@ interface FrontMatter {
 /** Reads a SKILL.md: optional YAML front matter between two `---` lines, then the body. */
 function readSkillFile(file: string): FrontMatter | null {
   try {
-    const lines = readFileSync(file, 'utf8').split('\n')
-    const first = lines.findIndex((line) => line.trim() === '---')
-    const second = first === -1 ? -1 : lines.findIndex((line, i) => i > first && line.trim() === '---')
+    const lines = readFileSync(file, 'utf8').replace(/\r\n/g, '\n').split('\n')
+    const second = lines[0]?.trim() === '---' ? lines.findIndex((line, i) => i > 0 && /^---[ \t]*$/.test(line)) : -1
     const meta: Record<string, string> = {}
-    if (first !== -1 && second !== -1) {
-      for (const line of lines.slice(first + 1, second)) {
+    if (second !== -1) {
+      const frontLines = lines.slice(1, second)
+      for (let i = 0; i < frontLines.length; i++) {
+        const line = frontLines[i]!
+        if (/^[ \t]/.test(line)) continue
         const idx = line.indexOf(':')
         if (idx === -1) continue
         const key = line.slice(0, idx).trim()
         let value = line.slice(idx + 1).trim()
-        if (
+        const blockMatch = /^([>|])(?:[-+]?[1-9]?|[1-9]?[-+]?)$/.exec(value)
+        if (blockMatch) {
+          const style = blockMatch[1]
+          const block: string[] = []
+          while (i + 1 < frontLines.length) {
+            const next = frontLines[i + 1]!
+            if (next.trim() === '' || /^[ \t]/.test(next)) {
+              block.push(next)
+              i += 1
+            } else {
+              break
+            }
+          }
+          value = parseBlockScalar(block, style === '>')
+        } else if (
           value.length >= 2 &&
           ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
         ) {
-          value = value.slice(1, -1)
+          if (value.startsWith("'")) {
+            value = value.slice(1, -1).replace(/''/g, "'")
+          } else {
+            try {
+              value = JSON.parse(value) as string
+            } catch {
+              // YAML has escapes JSON does not; keep the old import behavior for those.
+              value = value.slice(1, -1)
+            }
+          }
         }
         if (key === 'name' || key === 'description') meta[key] = value
       }
@@ -189,4 +216,30 @@ function readSkillFile(file: string): FrontMatter | null {
   } catch {
     return null
   }
+}
+
+function parseBlockScalar(lines: string[], folded: boolean): string {
+  while (lines.length > 0 && lines[lines.length - 1]!.trim() === '') lines.pop()
+  const nonEmpty = lines.filter((line) => line.trim() !== '')
+  if (nonEmpty.length === 0) return ''
+  const indent = Math.min(...nonEmpty.map((line) => /^[ \t]*/.exec(line)![0].length))
+  const dedented = lines.map((line) => (line.trim() === '' ? '' : line.slice(indent)))
+  if (!folded) return dedented.join('\n')
+
+  const paragraphs: string[] = []
+  let current: string[] = []
+  for (const line of dedented) {
+    if (line === '') {
+      if (current.length > 0) {
+        paragraphs.push(current.join(' '))
+        current = []
+      } else if (paragraphs.length > 0) {
+        paragraphs.push('')
+      }
+    } else {
+      current.push(line)
+    }
+  }
+  if (current.length > 0) paragraphs.push(current.join(' '))
+  return paragraphs.join('\n')
 }

@@ -5,6 +5,7 @@
 import { create } from 'zustand'
 import type { ImportableSkill, Skill } from '@shared/chat'
 import { bridge } from '../lib/bridge'
+import { cleanError as message } from '../lib/format'
 
 interface SkillsState {
   skills: Skill[]
@@ -12,18 +13,13 @@ interface SkillsState {
   error: string | null
   load: () => Promise<void>
   save: (skill: Pick<Skill, 'name' | 'description' | 'instructions'> & { id?: string }) => Promise<Skill[] | null>
-  remove: (id: string) => Promise<void>
+  remove: (id: string) => Promise<Skill[] | null>
   loadImportable: () => Promise<void>
   importFrom: (path: string) => Promise<Skill[] | null>
   clearError: () => void
 }
 
 let subscribed = false
-
-function message(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err)
-  return text.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
-}
 
 export const useSkills = create<SkillsState>((set) => {
   const guard = async <T>(fn: () => Promise<T>): Promise<T | null> => {
@@ -49,9 +45,7 @@ export const useSkills = create<SkillsState>((set) => {
     },
 
     save: async (skill) => guard(() => bridge.invoke('skills:save', skill)),
-    remove: async (id) => {
-      await guard(() => bridge.invoke('skills:remove', id))
-    },
+    remove: async (id) => guard(() => bridge.invoke('skills:remove', id)),
     loadImportable: async () => {
       const list = await guard(() => bridge.invoke('skills:importable'))
       if (list) set({ importable: list })

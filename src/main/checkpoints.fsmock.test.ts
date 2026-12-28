@@ -1,6 +1,6 @@
 // Tests that need to watch or break the file system calls Checkpoints makes: folder syncs and disk errors.
 
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -13,8 +13,12 @@ interface Ctl {
   fds: Map<number, string>
   /** Make the nth lstat of this exact path fail with EIO (1 based, counting from when it was set). */
   fault: { path: string; at: number; seen: number } | null
+  /** Runs once, right after something was appended to a file. */
+  afterAppend: (() => void) | null
+  /** What taking the lock of a store, or writing its mark, runs into. */
+  guard: 'no locks' | 'disk full' | null
 }
-const ctl = vi.hoisted(() => ({ events: [], fds: new Map(), fault: null }) as Ctl)
+const ctl = vi.hoisted(() => ({ events: [], fds: new Map(), fault: null, afterAppend: null, guard: null }) as Ctl)
 
 vi.mock('node:fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs')>()
@@ -22,7 +26,10 @@ vi.mock('node:fs', async (importOriginal) => {
   return {
     ...real,
     openSync: (path: string, flags?: string, mode?: number) => {
+      const lock = String(path).endsWith('/snapshot')
+      if (lock && c.guard === 'no locks') throw Object.assign(new Error('ENOTSUP: operation not supported, open'), { code: 'ENOTSUP' })
       const fd = real.openSync(path, flags as string, mode)
+      if (lock) c.fds.set(fd, 'snapshot')
       if (flags === 'r') c.fds.set(fd, String(path))
       return fd
     },
@@ -31,6 +38,10 @@ vi.mock('node:fs', async (importOriginal) => {
       if (p) c.events.push(`fsync:${p}`)
       return real.fsyncSync(fd)
     },
+    writeSync: (fd: number, ...rest: unknown[]) => {
+      if (c.guard === 'disk full' && c.fds.get(fd) === 'snapshot') throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })
+      return (real.writeSync as (...a: unknown[]) => number)(fd, ...rest)
+    },
     closeSync: (fd: number) => {
       c.fds.delete(fd)
       return real.closeSync(fd)
@@ -38,6 +49,12 @@ vi.mock('node:fs', async (importOriginal) => {
     renameSync: (a: string, b: string) => {
       c.events.push(`rename:${b}`)
       return real.renameSync(a, b)
+    },
+    appendFileSync: (...args: Parameters<typeof real.appendFileSync>) => {
+      real.appendFileSync(...args)
+      const then = c.afterAppend
+      c.afterAppend = null
+      then?.()
     },
     unlinkSync: (p: string) => {
       c.events.push(`unlink:${p}`)
@@ -95,7 +112,51 @@ describe('P1-4: the operation record is flushed, folder included, before any wor
   })
 })
 
+describe('a save during a roll back', () => {
+  it.each([
+    ['an edited file', 'a.txt'],
+    ['a file the agent made', 'new.txt']
+  ])('is kept when it comes right after the record of the write (%s)', async (_name, file) => {
+    const { cwd, base, c } = setup({ 'a.txt': 'a original\n' })
+    const path = join(cwd, file)
+    await c.stepStart('s1', 'fake', cwd, 'edit')
+    writeFileSync(path, 'agent\n')
+    await c.stepEnd('s1')
+    const step = c.list('s1')[0]!
+    let recorded = ''
+    ctl.afterAppend = () => {
+      recorded = readFileSync(join(base, readdirSyncOne(base), 'op.applied'), 'utf8')
+      writeFileSync(path, 'user save\n')
+    }
+
+    const res = await c.rollback(step.id)
+
+    expect(recorded).toContain(file)
+    expect(res.files.find((f) => f.path === file)).toMatchObject({ action: 'kept', note: 'you edited it since' })
+    expect(readFileSync(path, 'utf8')).toBe('user save\n')
+  })
+})
+
 describe('P2-5: disk errors are not conflicts', () => {
+  it('can be retried when the record of a write is refused', async () => {
+    const { cwd, c } = setup({ 'a.txt': 'a original\n' })
+    const path = join(cwd, 'a.txt')
+    await c.stepStart('s1', 'fake', cwd, 'delete')
+    rmSync(path)
+    await c.stepEnd('s1')
+    const step = c.list('s1')[0]!
+    ctl.afterAppend = () => {
+      throw Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' })
+    }
+
+    const res = await c.rollback(step.id)
+
+    expect(res.verified).toBe(false)
+    expect(res.files[0]).toMatchObject({ error: true, note: expect.stringMatching(/could not be written/) })
+    expect((await c.rollback(step.id)).verified).toBe(true)
+    expect(readFileSync(path, 'utf8')).toBe('a original\n')
+  })
+
   it('refuses the whole operation when a path cannot be read while planning', async () => {
     const { cwd, c } = setup({ 'a.txt': 'a original\n', 'c.txt': 'c original\n' })
     await c.stepStart('s1', 'fake', cwd, 'edit')
@@ -198,3 +259,28 @@ describe('P2-2: a failed roll back that changed nothing stays retryable', () => 
 function readdirSyncOne(base: string): string {
   return readdirSync(base)[0]!
 }
+
+describe('a store whose lock or mark cannot be had', () => {
+  it.each(['no locks', 'disk full'] as const)('records as before, and only a lock a minute old goes: %s', async (guard) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-guard-')))
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-guard-base-')))
+    writeFileSync(join(cwd, 'a.txt'), 'one\n')
+    const c = new Checkpoints({ baseDir: () => base, emitChanged: () => {}, log: () => {}, retryDelayMs: 1 })
+    ctl.guard = guard
+    try {
+      await c.stepStart('s1', 'fake', cwd, 'edit')
+      writeFileSync(join(cwd, 'a.txt'), 'two\n')
+      await c.stepEnd('s1')
+      expect(c.list('s1')[0]!.files).toEqual([{ path: 'a.txt', added: 1, removed: 1 }])
+      const lock = join(base, readdirSync(base)[0]!, 'index.lock')
+      writeFileSync(lock, '')
+      await expect(c.stepStart('s1', 'fake', cwd, 'young')).rejects.toThrow(lock)
+      await c.stepEnd('s1')
+      utimesSync(lock, new Date(0), new Date(0))
+      await c.stepStart('s1', 'fake', cwd, 'old')
+    } finally {
+      ctl.guard = null
+      for (const dir of [cwd, base]) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

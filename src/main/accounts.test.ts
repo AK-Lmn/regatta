@@ -46,6 +46,25 @@ describe('AccountStore', () => {
     await teardownFixture()
   })
 
+  it('saves overlapping default changes for both agents', async () => {
+    const { store } = createStore()
+    const first = await store.add('codex', 'Work')
+    const second = await store.add('claude', 'Office')
+    await Promise.all([store.setDefault('codex', first.id), store.setDefault('claude', second.id)])
+    const { store: reopened } = createStore()
+    expect(reopened.resolve('codex', null)).toBe(first.id)
+    expect(reopened.resolve('claude', null)).toBe(second.id)
+  })
+
+  it('removes both selected accounts without shifting the second index onto a third account', async () => {
+    const { store } = createStore()
+    const first = await store.add('codex', 'One')
+    const second = await store.add('codex', 'Two')
+    const third = await store.add('codex', 'Three')
+    await Promise.all([store.remove(first.id), store.remove(second.id)])
+    expect(createStore().store.codexHomes()).toEqual([third.dir])
+  })
+
   it('lists computer sign-ins first and as default', async () => {
     const { store } = createStore()
     const list = await store.list()
@@ -83,6 +102,30 @@ describe('AccountStore', () => {
   it('add reserves "Your computer sign-in"', async () => {
     const { store } = createStore()
     await expect(store.add('claude', 'Your computer sign-in')).rejects.toThrow('reserved')
+  })
+
+  it('keeps a saved account named System separate from the computer sign-in', async () => {
+    const { store } = createStore()
+    const saved = await store.add('claude', 'System')
+    expect(store.envFor('claude', saved.id)).toEqual({ CLAUDE_CONFIG_DIR: saved.dir })
+    expect(store.envFor('claude', 'claude:system')).toEqual({})
+    expect((await store.list()).filter((a) => a.cli === 'claude' && a.isDefault)).toHaveLength(1)
+    await store.remove(saved.id)
+    expect((await store.list()).filter((a) => a.cli === 'claude').map((a) => a.id)).toEqual(['claude:system'])
+  })
+
+  it('recovers a saved System account without redirecting the existing computer default', async () => {
+    await writeFile(join(TEST_DATA, 'accounts.json'), JSON.stringify({
+      defaults: { codex: 'codex:system' },
+      accounts: [{ id: 'codex:system', cli: 'codex', name: 'System', folder: 'system' }]
+    }))
+    const { store } = createStore()
+    const saved = (await store.list()).find((a) => a.name === 'System')!
+    expect(saved.id).not.toBe('codex:system')
+    expect(store.envFor('codex', null)).toEqual({})
+    expect(store.envFor('codex', saved.id)).toEqual({ CODEX_HOME: join(TEST_ACCOUNTS, 'codex', 'system') })
+    await store.setDefault('codex', saved.id)
+    expect(createStore().store.resolve('codex', null)).toBe(saved.id)
   })
 
   it('folder clashes get -2, -3 suffix within same CLI', async () => {

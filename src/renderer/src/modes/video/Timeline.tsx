@@ -1,7 +1,7 @@
 // The timeline under the player: a ruler in seconds, the scene strip (one block per scene, as wide as
 // its share of the length, with its thumbnail), the captions, and a playhead you can drag.
 
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { VideoProject } from '@shared/video'
 import { cx, Kbd } from '../../components/ui'
 import { formatClock, formatSeconds, formatTick, rulerStep, rulerTicks, sceneAtTime } from './common'
@@ -23,7 +23,7 @@ interface TimelineProps {
 
 export function Timeline(props: TimelineProps): React.JSX.Element {
   // Two components, so the size the strip measures belongs to the strip's own element for as long as it exists.
-  return props.enabled ? <Strip {...props} /> : <Placeholder />
+  return props.enabled ? <Strip key={props.video.id} {...props} /> : <Placeholder />
 }
 
 /** Before there is a video: one calm box, and nothing that could be dragged. */
@@ -39,6 +39,20 @@ function Placeholder(): React.JSX.Element {
   )
 }
 
+/** The version last seen while no work was rewriting the pictures. A new version makes the browser load them again. */
+function useThumbVersion(video: VideoProject): number {
+  const busy =
+    video.status === 'planning' ||
+    video.status === 'building' ||
+    video.status === 'checking' ||
+    video.renders.some((render) => render.status === 'rendering')
+  const [version, setVersion] = useState(video.updatedAt)
+  useEffect(() => {
+    if (!busy) setVersion(video.updatedAt)
+  }, [busy, video.updatedAt])
+  return version
+}
+
 function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps): React.JSX.Element {
   const [rows, { width }] = useSize<HTMLDivElement>()
   const percent = (t: number): number => (total > 0 ? Math.max(0, Math.min(100, (t / total) * 100)) : 0)
@@ -46,6 +60,7 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
   // A wide frame fills its block like a film strip. A tall or square one is shown whole, or the strip would show
   // a band across its middle that no longer looks like anything.
   const wide = video.width / video.height >= 1.2
+  const thumbVersion = useThumbVersion(video)
 
   const ticks = useMemo(() => rulerTicks(total, rulerStep(total, width)), [total, width])
 
@@ -99,7 +114,7 @@ function Strip({ video, total, time, captions, onSeek, onGrab }: TimelineProps):
               >
                 {thumb && (
                   <img
-                    src={`regatta-video://${video.id}/${thumb}`}
+                    src={`regatta-video://${video.id}/${thumb}?v=${thumbVersion}`}
                     alt=""
                     draggable={false}
                     className={cx(

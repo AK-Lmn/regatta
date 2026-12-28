@@ -57,6 +57,7 @@ export class ScheduleEngine {
     }
 
     const existing = schedule.id ? this.schedules.find((s) => s.id === schedule.id) : undefined
+    let updated: Schedule[]
     if (existing) {
       const everyChanged = JSON.stringify(existing.every) !== JSON.stringify(every)
       const wasOn = existing.enabled
@@ -72,7 +73,7 @@ export class ScheduleEngine {
         enabled: on,
         nextRunAt
       }
-      this.schedules = this.schedules.map((s) => (s.id === existing.id ? next : s))
+      updated = this.schedules.map((s) => (s.id === existing.id ? next : s))
     } else {
       const next: Schedule = {
         id: shortId(),
@@ -84,15 +85,14 @@ export class ScheduleEngine {
         nextRunAt: schedule.enabled ? nextRunAfter(every, now) : null,
         runs: []
       }
-      this.schedules = [...this.schedules, next]
+      updated = [...this.schedules, next]
     }
-    this.persist()
+    this.commitEdit(updated)
     return this.list()
   }
 
   remove(id: string): Schedule[] {
-    this.schedules = this.schedules.filter((s) => s.id !== id)
-    this.persist()
+    this.commitEdit(this.schedules.filter((s) => s.id !== id))
     return this.list()
   }
 
@@ -100,19 +100,19 @@ export class ScheduleEngine {
     const found = this.schedules.find((s) => s.id === id)
     if (!found) throw new Error('That schedule is no longer here.')
     if (this.running.has(id)) return this.list()
-    await this.execute(found, false)
+    await this.execute(found, 'manual')
     return this.list()
   }
 
   /** Begins checking the clock (and catches up on a run missed while the app was closed). */
   start(): void {
     if (this.timer) return
-    // A schedule whose next run passed while the app was closed runs once now.
-    void this.tick(true)
     this.timer = setInterval(() => {
       void this.tick(false)
     }, TICK_MS)
     if (typeof this.timer.unref === 'function') this.timer.unref()
+    // A schedule whose next run passed while the app was closed runs once now.
+    void this.tick(true)
   }
 
   stop(): void {
@@ -124,40 +124,43 @@ export class ScheduleEngine {
 
   private async tick(caughtUp: boolean): Promise<void> {
     const now = this.clock()
+    const timer = this.timer
     const due = this.schedules.filter((s) => s.enabled && s.nextRunAt != null && s.nextRunAt <= now && !this.running.has(s.id))
     for (const schedule of due) {
-      // Sequential so one slow start does not pile up; the running set skips overlaps.
-      await this.execute(schedule, caughtUp)
+      if (this.timer !== timer) return
+      await this.execute(schedule, caughtUp ? 'catchup' : 'scheduled')
     }
   }
 
-  private async execute(schedule: Schedule, caughtUp: boolean): Promise<void> {
+  private async execute(schedule: Schedule, trigger: 'manual' | 'catchup' | 'scheduled'): Promise<void> {
     const current = this.schedules.find((s) => s.id === schedule.id)
     if (!current) return
+    // Another tick or an edit can change what is due while an earlier start is pending.
+    if (trigger !== 'manual' && (!current.enabled || current.nextRunAt == null || current.nextRunAt > this.clock())) return
     if (this.running.has(current.id)) return
     this.running.add(current.id)
     try {
       if (current.target.kind === 'crew') {
         const { conversationId } = await this.deps.runCrew(current.target.teammateId, current.target.prompt)
-        this.record(current.id, {
+        this.record(current, trigger !== 'manual', {
           at: this.clock(),
           ok: true,
-          note: caughtUp ? 'Caught up after Regatta was closed' : 'Started a conversation',
+          note: trigger === 'catchup' ? 'Caught up after Regatta was closed' : 'Started a conversation',
           conversationId,
           flowRunId: null
         })
       } else {
         const { flowRunId } = await this.deps.runFlow(current.target.flowId)
-        this.record(current.id, {
+        this.record(current, trigger !== 'manual', {
           at: this.clock(),
           ok: true,
-          note: caughtUp ? 'Caught up after Regatta was closed' : 'Started a flow run',
+          note: trigger === 'catchup' ? 'Caught up after Regatta was closed' : 'Started a flow run',
           conversationId: null,
           flowRunId
         })
       }
     } catch (err) {
-      this.record(current.id, {
+      this.record(current, trigger !== 'manual', {
         at: this.clock(),
         ok: false,
         note: messageOf(err),
@@ -169,23 +172,36 @@ export class ScheduleEngine {
     }
   }
 
-  private record(id: string, run: Schedule['runs'][number]): void {
+  private record(started: Schedule, advance: boolean, run: Schedule['runs'][number]): void {
     const now = this.clock()
     this.schedules = this.schedules.map((s) => {
-      if (s.id !== id) return s
+      if (s.id !== started.id) return s
       let nextRunAt: number | null
       try {
-        nextRunAt = s.enabled ? nextRunAfter(s.every, now) : null
+        // Only consume the due time that started this run, not one saved during startup.
+        // Run now also consumes a time that has already passed, or the next check would start it again.
+        const consumed = s.nextRunAt === started.nextRunAt && (advance || (s.nextRunAt != null && s.nextRunAt <= now))
+        nextRunAt = s.enabled && consumed ? nextRunAfter(s.every, now) : s.nextRunAt
       } catch {
         nextRunAt = s.nextRunAt
       }
       return { ...s, runs: [run, ...s.runs].slice(0, MAX_RUNS), nextRunAt }
     })
-    this.persist()
+    try {
+      saveToDisk(this.deps.dataDir, this.schedules)
+    } catch {
+      // The run already started. Keep its new due time in memory to avoid another start.
+    }
+    this.deps.emit(this.list())
   }
 
-  private persist(): void {
-    saveToDisk(this.deps.dataDir, this.schedules)
+  private commitEdit(updated: Schedule[]): void {
+    try {
+      saveToDisk(this.deps.dataDir, updated)
+    } catch {
+      throw new Error('Could not save schedules. The previous schedules are still in effect.')
+    }
+    this.schedules = updated
     this.deps.emit(this.list())
   }
 
@@ -212,15 +228,11 @@ function loadFromDisk(dataDir: string): Schedule[] {
 }
 
 function saveToDisk(dataDir: string, schedules: Schedule[]): void {
-  try {
-    mkdirSync(dataDir, { recursive: true })
-    const file = join(dataDir, 'schedules.json')
-    const tmp = join(dataDir, `schedules.json.tmp-${process.pid}`)
-    writeFileSync(tmp, JSON.stringify(schedules, null, 2), 'utf8')
-    renameSync(tmp, file)
-  } catch {
-    // The schedules still work while the app is open.
-  }
+  mkdirSync(dataDir, { recursive: true })
+  const file = join(dataDir, 'schedules.json')
+  const tmp = join(dataDir, `schedules.json.tmp-${process.pid}`)
+  writeFileSync(tmp, JSON.stringify(schedules, null, 2), 'utf8')
+  renameSync(tmp, file)
 }
 
 function sanitize(raw: unknown): Schedule | null {

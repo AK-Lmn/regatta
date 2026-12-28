@@ -4,9 +4,10 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { errorLine, gitCommit, gitEnv, gitDiff, gitLog, gitOverview, gitStage, gitUnstage, gitWorktrees, hooksFor, hooksFromPaths, setHooksSandbox } from './gitview'
-import { createWorktree, worktreesDir } from './git'
+import { createWorktree } from './git'
 
 const IDENTITY = ['-c', 'user.name=Regatta Test', '-c', 'user.email=test@regatta.local', '-c', 'commit.gpgsign=false']
 
@@ -125,6 +126,21 @@ describe('gitOverview', () => {
     expect(overview!.branch).toBeNull()
     expect(overview!.detached).toBe(true)
     expect(overview!.hasCommits).toBe(true)
+  })
+
+  it('names the branch as the worktree list does when a tag has the same name', async () => {
+    const repo = makeRepo()
+    sh(['tag', 'main'], repo)
+    expect((await gitOverview(repo))!.branch).toBe('main')
+    expect((await gitWorktrees(repo))[0]!.branch).toBe('main')
+    sh(['checkout', '-b', 'heads/topic'], repo)
+    expect((await gitOverview(repo))!.branch).toBe('heads/topic')
+  })
+
+  it('reports the branch before the first commit', async () => {
+    const fresh = temp('regatta-fresh-')
+    sh(['init', '-b', 'main'], fresh)
+    expect(await gitOverview(fresh)).toMatchObject({ branch: 'main', detached: false, hasCommits: false })
   })
 
   it('detects busy states', async () => {
@@ -396,6 +412,9 @@ function stagedRepo(): { repo: string; marker: string } {
   return { repo, marker: join(temp('regatta-marker-'), 'ran') }
 }
 
+// Git before 2.54 has file hooks only and returns a usage error for `git hook list`.
+const hasConfigHooks = spawnSync('git', ['hook', 'list', '-z', 'pre-commit'], { cwd: makeRepo(), timeout: 15000 }).status !== 129
+
 describe('hooks: the panel refuses instead of running them', () => {
   const REFUSAL = /does not run hooks yet, so commit from a terminal/
 
@@ -419,7 +438,7 @@ describe('hooks: the panel refuses instead of running them', () => {
     expect(existsSync(marker)).toBe(false)
   })
 
-  it('refuses for a config based hook and names it', async () => {
+  it.skipIf(!hasConfigHooks)('refuses for a config based hook and names it', async () => {
     const { repo, marker } = stagedRepo()
     sh(['config', 'hook.lint.command', `echo ran > "${marker}"`], repo)
     sh(['config', 'hook.lint.event', 'commit-msg'], repo)
@@ -448,7 +467,7 @@ describe('hooks: the panel refuses instead of running them', () => {
     await expect(gitCommit(repo, 'msg', ['a.txt'])).rejects.toThrow(/git hooks \(post-commit\)/)
   })
 
-  it('refuses even when the only configured hook is disabled, and names it', async () => {
+  it.skipIf(!hasConfigHooks)('refuses even when the only configured hook is disabled, and names it', async () => {
     const { repo, marker } = stagedRepo()
     sh(['config', 'hook.lint.command', `echo ran > "${marker}"`], repo)
     sh(['config', 'hook.lint.event', 'pre-commit'], repo)
@@ -458,7 +477,7 @@ describe('hooks: the panel refuses instead of running them', () => {
     expect((await gitOverview(repo))!.hooks).toEqual(['pre-commit (disabled lint)'])
   })
 
-  it('refuses a hook whose name contains a tab and starts with "disabled"', async () => {
+  it.skipIf(!hasConfigHooks)('refuses a hook whose name contains a tab and starts with "disabled"', async () => {
     const { repo, marker } = stagedRepo()
     // Git lists this as "disabled<TAB>writer", the same text as a disabled hook called "writer".
     const config = join(repo, '.git', 'config')
@@ -721,6 +740,46 @@ describe('diffs only show what status lists, and never follow links (findings 6,
     expect(diff.untracked).toBe(false)
     expect(diff.binary).toBe(false)
     expect(diff.text).toContain('-# regatta')
+  })
+
+  it.each(['', 'src'])('keeps a staged deletion visible beside its replacement in "%s"', async (folder) => {
+    const repo = makeRepo()
+    const cwd = join(repo, folder)
+    mkdirSync(cwd, { recursive: true })
+    writeFileSync(join(cwd, 'draft'), 'original\n')
+    sh(['add', 'draft'], cwd)
+    sh(['commit', '-m', 'add draft'], cwd)
+    sh(['rm', 'draft'], cwd)
+    writeFileSync(join(cwd, 'draft'), 'replacement\n')
+    writeFileSync(join(cwd, 'other'), 'another change\n')
+    sh(['add', 'other'], cwd)
+
+    const files = (await gitOverview(cwd))!.files
+    expect(files.filter((f) => f.path === 'draft' && f.staged === 'D')).toHaveLength(1)
+    expect(files.filter((f) => f.path === 'draft' && f.unstaged === '?')).toHaveLength(1)
+    await expect(gitCommit(cwd, 'only other', ['other'])).rejects.toThrow('The staged files changed')
+    expect((await gitDiff(cwd, 'draft', true)).text).toContain('-original')
+    expect((await gitDiff(cwd, 'draft', false)).text).toContain('+replacement')
+    await gitUnstage(cwd, ['draft'])
+    expect(sh(['diff', '--cached', '--name-only'], repo).trim()).toBe(folder ? 'src/other' : 'other')
+    expect(readFileSync(join(cwd, 'draft'), 'utf8')).toBe('replacement\n')
+  })
+
+  it('lists the old name once when a rename leaves the open folder and the name is reused', async () => {
+    const repo = makeRepo()
+    const cwd = join(repo, 'src')
+    mkdirSync(cwd)
+    writeFileSync(join(cwd, 'draft'), 'original\n')
+    sh(['add', 'src/draft'], repo)
+    sh(['commit', '-m', 'add draft'], repo)
+    sh(['mv', 'src/draft', 'published'], repo)
+    writeFileSync(join(cwd, 'draft'), 'replacement\n')
+
+    expect((await gitOverview(cwd))!.files).toEqual([{ path: 'draft', staged: 'D', unstaged: '?', from: null }])
+    expect((await gitDiff(cwd, 'draft', true)).text).toContain('-original')
+    expect((await gitDiff(cwd, 'draft', false)).text).toContain('+replacement')
+    await expect(gitCommit(cwd, 'only draft', ['draft'])).rejects.toThrow('outside this folder')
+    expect((await gitOverview(repo))!.files).toContainEqual({ path: 'published', from: 'src/draft', staged: 'R', unstaged: ' ' })
   })
 
   it('shows a staged rename as one diff', async () => {
@@ -1171,7 +1230,7 @@ describe('unstage does not run post-checkout', () => {
   })
 })
 
-describe('an unnamed config hook still counts', () => {
+describe.skipIf(!hasConfigHooks)('an unnamed config hook still counts', () => {
   it('lists a lone NUL and exits 0, and the panel refuses', async () => {
     const { repo, marker } = stagedRepo()
     const config = join(repo, '.git', 'config')
@@ -1225,6 +1284,22 @@ describe('diffs do not write the index or run programs', () => {
     expect(diff.text).not.toContain('CHANGED')
     expect(sh(['for-each-ref', 'refs/notes/textconv'], repo).trim()).toBe('')
     expect(existsSync(marker)).toBe(false)
+  })
+
+  it('shows the staged submodule update even when ordinary submodule changes are ignored', async () => {
+    const repo = makeRepo()
+    const sub = join(repo, 'sub')
+    sh(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', makeRepo(), 'sub'], repo)
+    sh(['commit', '-qm', 'add sub'], repo)
+    sh(['config', 'submodule.sub.ignore', 'all'], repo)
+    writeFileSync(join(sub, 'README.md'), 'new version\n')
+    sh([...IDENTITY, 'commit', '-qam', 'update sub'], sub)
+    writeFileSync(join(repo, 'README.md'), 'other change\n')
+    sh(['add', 'README.md', 'sub'], repo)
+
+    await expect(gitCommit(repo, 'only the readme', ['README.md'])).rejects.toThrow('The staged files changed')
+    expect((await gitOverview(repo))?.files).toContainEqual(expect.objectContaining({ path: 'sub', staged: 'M' }))
+    expect((await gitDiff(repo, 'sub', true)).text).toContain('+Subproject commit ' + head(sub))
   })
 
   it('a submodule diff runs neither the submodule hook nor diff.external', async () => {
@@ -1328,7 +1403,7 @@ function manyLooseObjects(repo: string): void {
   execFileSync('git', ['hash-object', '-w', '--stdin-paths'], { cwd: repo, input: paths.join('\n') + '\n', encoding: 'utf8' })
 }
 
-describe('a commit does not start maintenance that could run a hook added meanwhile', () => {
+describe.skipIf(!hasConfigHooks)('a commit does not start maintenance that could run a hook added meanwhile', () => {
   const configureGc = (repo: string, marker: string): string[][] => [
     ['config', 'maintenance.strategy', 'gc'],
     ['config', 'gc.auto', '1'],
@@ -1396,7 +1471,7 @@ describe('a partial clone is never fetched into', () => {
     sh(['add', '.'], source)
     sh(['commit', '-m', 'c3'], source)
     const clone = join(temp('regatta-pc-dst-'), 'clone')
-    execFileSync('git', ['clone', '-q', '--filter=blob:none', `file://${source}`, clone], { encoding: 'utf8', timeout: 30000 })
+    execFileSync('git', ['clone', '-q', '--filter=blob:none', pathToFileURL(source).href, clone], { encoding: 'utf8', timeout: 30000 })
     configure(clone)
     const marker = join(temp('regatta-marker-'), 'ran')
     const wrapper = join(temp('regatta-up-'), 'up.sh')

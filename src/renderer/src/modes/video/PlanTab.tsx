@@ -16,11 +16,12 @@ export function PlanTab({ video }: { video: VideoProject }): React.JSX.Element {
   const build = useVideo((s) => s.build)
   const plan = useVideo((s) => s.plan)
   const saved = useVideo((s) => s.plans[video.id])
+  const readError = useVideo((s) => s.planErrors[video.id])
   const draft = useVideo((s) => s.drafts[video.id])
   const setDraft = useVideo((s) => s.setDraft)
   const busy = isRunning(video.status)
   const writing = video.status === 'planning'
-  /** False until PLAN.md has been read once. */
+  /** A failed refresh also blocks saving until a read succeeds. */
   const loaded = saved !== undefined
   const text = draft ?? saved ?? ''
   const dirty = loaded && draft !== undefined && draft !== saved
@@ -54,10 +55,16 @@ export function PlanTab({ video }: { video: VideoProject }): React.JSX.Element {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
       <InlineError />
+      {readError && (
+        <div role="alert" className="flex items-center justify-between gap-2 text-[12px] text-st-failed">
+          <span>{readError}</span>
+          <Button size="sm" variant="subtle" onClick={() => void readPlan(video.id)}>Try again</Button>
+        </div>
+      )}
       <div className="flex shrink-0 items-center justify-between">
         <span className="font-mono text-[11px] text-faint">PLAN.md</span>
         <span className="text-[11px] text-faint" data-testid="video-plan-state">
-          {writing ? 'The agent is writing' : dirty ? 'Not saved' : 'Saved'}
+          {writing ? 'The agent is writing' : readError ? 'Could not read plan' : !loaded ? 'Loading' : dirty ? 'Not saved' : 'Saved'}
         </span>
       </div>
 
@@ -66,12 +73,12 @@ export function PlanTab({ video }: { video: VideoProject }): React.JSX.Element {
           className={cx(
             'h-full w-full resize-none rounded-lg border border-line-strong bg-panel p-2.5 font-mono text-[12px] leading-relaxed text-fg outline-none placeholder:text-faint read-only:text-muted focus-visible:ring-2 focus-visible:ring-accent/40',
             // Until the file has been read once the editor would show its placeholder for a blink.
-            !loaded && 'opacity-0'
+            !loaded && draft === undefined && 'opacity-0'
           )}
           data-testid="video-plan"
           value={text}
           spellCheck={false}
-          readOnly={writing}
+          readOnly={!loaded || writing}
           placeholder={writing ? '' : 'What the video should show, scene by scene.'}
           onChange={(e) => setDraft(video.id, e.target.value === saved ? null : e.target.value)}
         />
@@ -99,14 +106,14 @@ export function PlanTab({ video }: { video: VideoProject }): React.JSX.Element {
       )}
 
       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-        <Button variant="subtle" size="sm" data-testid="video-plan-save" disabled={busy} onClick={() => void save(false)}>
+        <Button variant="subtle" size="sm" data-testid="video-plan-save" disabled={!loaded || busy} onClick={() => void save(false)}>
           Save
         </Button>
         <Button
           variant="subtle"
           size="sm"
           data-testid="video-plan-tell"
-          disabled={busy || text.trim().length === 0}
+          disabled={!loaded || busy || text.trim().length === 0}
           onClick={() => void save(true)}
         >
           Save and tell the agent

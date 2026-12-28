@@ -1,11 +1,12 @@
 // The folder layout of a video project and the files in it. Everything below the videos folder
 // lives on disk, so it is pure file work with no Electron in it.
 
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import type { VideoAspect, VideoCheck, VideoProject, VideoRender, VideoScene, VideoTurn } from '../../shared/video'
 import { VIDEO_SIZES } from '../../shared/video'
+import { recoverSwap, swapSnapshot } from './undo'
 
 export const PROJECT_FILE = 'video.json'
 export const PLAN_FILE = 'PLAN.md'
@@ -15,6 +16,7 @@ export const RENDERS_DIR = 'renders'
 export const THUMBS_DIR = 'thumbs'
 export const HISTORY_DIR = '.history'
 export const SNAPSHOT_KEEP = 10
+const KEEP_LIVE = new Set([RENDERS_DIR, HISTORY_DIR, PROJECT_FILE])
 
 /** Videos live in <dataDir>/videos/<id>/. */
 export function videosDir(dataDir: string): string {
@@ -142,8 +144,9 @@ export function indexPath(folder: string): string {
 export function readPlan(folder: string): string {
   try {
     return readFileSync(planPath(folder), 'utf8')
-  } catch {
-    return ''
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return ''
+    throw new Error('Could not read PLAN.md. Check that it is a file you can open.')
   }
 }
 
@@ -152,7 +155,12 @@ export function writePlan(folder: string, text: string): void {
 }
 
 export function planIsFilled(folder: string): boolean {
-  return readPlan(folder).trim().length > 0
+  try {
+    return readPlan(folder).trim().length > 0
+  } catch {
+    // An unreadable plan cannot complete an agent turn.
+    return false
+  }
 }
 
 // What a video.json may hold. Anything outside these lists is dropped when it is read, so a file
@@ -328,15 +336,15 @@ export function snapshotsDir(folder: string): string {
 /** Snapshot names, newest last, as ["1", "2", "3"]. */
 export function listSnapshots(folder: string): string[] {
   const dir = snapshotsDir(folder)
-  let entries: string[]
   try {
-    entries = readdirSync(dir)
+    if (!lstatSync(dir).isDirectory()) return []
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => /^\d+$/.test(entry.name) && entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort((a, b) => Number(a) - Number(b))
   } catch {
     return []
   }
-  return entries
-    .filter((name) => /^\d+$/.test(name) && statSync(join(dir, name)).isDirectory())
-    .sort((a, b) => Number(a) - Number(b))
 }
 
 /** The next snapshot name: one past the highest there is. */
@@ -368,9 +376,17 @@ export function copyTree(from: string, to: string, skip: ReadonlySet<string> = n
  */
 export function snapshotFolder(folder: string, name: string): string {
   const target = join(snapshotsDir(folder), name)
-  rmSync(target, { recursive: true, force: true })
-  copyTree(folder, target, new Set([RENDERS_DIR, HISTORY_DIR, PROJECT_FILE]))
-  return target
+  // Undo only sees numbered folders. Publish the snapshot once every file is in place.
+  mkdirSync(snapshotsDir(folder), { recursive: true })
+  const pending = mkdtempSync(join(snapshotsDir(folder), '.pending-'))
+  try {
+    copyTree(folder, pending, KEEP_LIVE)
+    renameSync(pending, target)
+    return target
+  } catch (err) {
+    rmSync(pending, { recursive: true, force: true })
+    throw err
+  }
 }
 
 /** Keeps only the newest `keep` snapshots. */
@@ -381,19 +397,36 @@ export function trimSnapshots(folder: string, keep = SNAPSHOT_KEEP): void {
   }
 }
 
-/**
- * Puts the newest snapshot back over the folder. Renders, the other snapshots and video.json stay:
- * the user keeps the files they made, and thumbnails go with the check that runs next.
- */
-export function restoreSnapshot(folder: string, name: string): void {
-  const source = join(snapshotsDir(folder), name)
-  if (!existsSync(source)) throw new Error('Nothing to undo.')
-  for (const entry of readdirSync(folder, { withFileTypes: true })) {
-    if (entry.name === RENDERS_DIR || entry.name === HISTORY_DIR || entry.name === PROJECT_FILE) continue
-    rmSync(join(folder, entry.name), { recursive: true, force: true })
+/** Return a message for the player if files need the user's attention. */
+export function recoverUndo(folder: string): string | undefined {
+  try {
+    recoverSwap(folder, snapshotsDir(folder), KEEP_LIVE)
+  } catch (err) {
+    return (err as Error).message
   }
-  copyTree(source, folder, new Set())
-  rmSync(source, { recursive: true, force: true })
+}
+
+/** Renders, the other snapshots and video.json stay in place throughout Undo. */
+export function restoreSnapshot(folder: string, name: string): void {
+  recoverSwap(folder, snapshotsDir(folder), KEEP_LIVE)
+  const source = join(snapshotsDir(folder), name)
+  if (!/^\d+$/.test(name) || !lstatSync(source, { throwIfNoEntry: false })?.isDirectory()) throw new Error('Nothing to undo.')
+  const pending = mkdtempSync(join(snapshotsDir(folder), '.pending-'))
+  const created = lstatSync(pending, { bigint: true })
+  try {
+    copyTree(source, join(pending, 'staged'), KEEP_LIVE)
+    swapSnapshot(folder, source, pending, KEEP_LIVE)
+  } catch (err) {
+    // After publication someone else could take the old name. Never hide the recovery
+    // location behind a second error if even cleanup is impossible.
+    try {
+      const left = lstatSync(pending, { bigint: true, throwIfNoEntry: false })
+      if (left?.dev === created.dev && left.ino === created.ino) rmSync(pending, { recursive: true })
+    } catch {
+      // An unpublished copy has no originals in it.
+    }
+    throw err
+  }
 }
 
 /** Deletes a video's folder. Only ever a folder inside the videos folder. */

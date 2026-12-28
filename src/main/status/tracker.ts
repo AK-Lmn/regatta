@@ -25,12 +25,20 @@ export interface TrackerOptions {
 }
 
 const FINAL: SessionState[] = ['done', 'failed']
+/** What a program prints this soon after a key can be its echo, or it draws itself again. It can also be work. */
+const ECHO_MS = 1000
 
 export class StatusTracker {
   private status: SessionStatus
   private lastOutputAt = 0
   private lastSubmitAt = 0
   private lastHookAt = 0
+  /** When the last input without Enter came, or another size. */
+  private touchedAt = -Infinity
+  /** It is "working", but all it did since then was to answer keys. */
+  private echo = false
+  /** The screen ended with a prompt and nothing behind it. */
+  private bare = false
   /** Text of the question currently shown, and of the last question the user answered. */
   private liveQuestion: string | null = null
   private answeredQuestion: string | null = null
@@ -51,8 +59,24 @@ export class StatusTracker {
     this.status = { state: 'starting', since: this.now(), reason: 'launched', source: 'process' }
   }
 
+  /** What it does as far as anybody can tell. Whatever protects files or work goes by this. */
   get(): SessionStatus {
     return this.status
+  }
+
+  /** The pane only answered keys since it last rested. That is mostly the echo of a prompt being written, but not surely. */
+  onlyAnswersKeys(): boolean {
+    return this.echo
+  }
+
+  /** What the pane says. "Quiet" while it only answers keys: nobody has given it a new prompt, and it may be at work. */
+  shown(): SessionStatus {
+    return this.echo ? { ...this.status, state: 'quiet', reason: 'answers what you type' } : this.status
+  }
+
+  /** The screen, as last read, ends with a prompt and nothing behind it. */
+  atBarePrompt(): boolean {
+    return this.bare
   }
 
   /** Raw output arrived. Only counts as activity. */
@@ -63,6 +87,16 @@ export class StatusTracker {
     if (this.hookAuthority(t)) return null
     const submittedRecently = this.lastSubmitAt > 0 && t - this.lastSubmitAt <= this.submitWindowMs
     const s = this.status.state
+    const answers = this.agent !== 'shell' && t >= this.touchedAt && t - this.touchedAt <= ECHO_MS
+    if (s === 'working' && this.echo && !answers) {
+      this.echo = false
+      return this.status
+    }
+    if (answers && (s === 'quiet' || ((s === 'starting' || s === 'idle') && submittedRecently))) {
+      this.set('working', 'printing output', 'output')
+      this.echo = true
+      return this.status
+    }
     if (s === 'quiet') return this.set('working', 'printing output', 'output')
     if ((s === 'starting' || s === 'idle') && submittedRecently && this.agent !== 'shell') {
       return this.set('working', 'printing output', 'output')
@@ -86,6 +120,7 @@ export class StatusTracker {
     const recent = filled.slice(-8)
     const bottom = recent.map((r) => r.text).join('\n')
     const lastLine = filled[filled.length - 1]?.text ?? ''
+    this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
 
     // The lowest question on screen is live if the cursor sits on it, or if nobody answered it
     // and the agent has not started working again below it.
@@ -122,9 +157,14 @@ export class StatusTracker {
     return null
   }
 
-  /** The user typed into the pane. Enter counts as a submit. */
+  /** The user typed into the pane, or it got another size (no data). Enter counts as a submit. */
   onInput(data: string): SessionStatus | null {
-    if (this.isFinal() || !/[\r\n]/.test(data)) return null
+    if (this.isFinal()) return null
+    if (!/[\r\n]/.test(data)) {
+      this.touchedAt = this.now()
+      return null
+    }
+    this.touchedAt = -Infinity
     this.lastSubmitAt = this.now()
     const s = this.status.state
     if (s === 'waiting') {
@@ -132,7 +172,7 @@ export class StatusTracker {
       return this.set('working', 'answered', 'input')
     }
     if (this.agent === 'shell') return null
-    if (s === 'idle' || s === 'quiet' || s === 'starting') return this.set('working', 'prompt sent', 'input')
+    if (s === 'idle' || s === 'quiet' || s === 'starting' || this.echo) return this.set('working', 'prompt sent', 'input')
     return null
   }
 
@@ -211,6 +251,7 @@ export class StatusTracker {
   }
 
   private set(state: SessionState, reason: string, source: SessionStatus['source']): SessionStatus | null {
+    this.echo = false
     if (this.status.state === state && this.status.reason === reason) return null
     const since = this.status.state === state ? this.status.since : this.now()
     this.status = { state, since, reason, source }

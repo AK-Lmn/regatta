@@ -1,9 +1,9 @@
 // The environment agents run in. Apps opened from the Dock do not get the user's shell PATH,
 // so we ask the login shell once for its environment.
 
-import { execFile } from 'node:child_process'
 import { accessSync, constants, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { ask } from './ask'
 
 const DROP = new Set(['ELECTRON_RUN_AS_NODE', 'ELECTRON_NO_ATTACH_CONSOLE', 'ELECTRON_ENABLE_LOGGING', 'ELECTRON_RENDERER_URL'])
 
@@ -97,27 +97,27 @@ export function parseEnv0(text: string): Record<string, string> {
   return out
 }
 
-/** Resolves the user's login shell environment, falling back to our own after 6 seconds. */
-export function loadShellEnv(): Promise<Record<string, string>> {
+/**
+ * Resolves the user's login shell environment. When the shell fails or does not answer in 6 seconds, it calls `failed` and
+ * resolves `known` (our own environment by default).
+ */
+export async function loadShellEnv(known?: Record<string, string>, failed?: () => void): Promise<Record<string, string>> {
   const fallback = cleanEnv(process.env)
-  if (process.platform === 'win32' || process.env['REGATTA_SKIP_LOGIN_ENV']) return Promise.resolve(fallback)
+  if (process.platform === 'win32' || process.env['REGATTA_SKIP_LOGIN_ENV']) return known ?? fallback
   const shell = process.env['SHELL'] || '/bin/zsh'
   const marker = '__REGATTA_ENV_MARK__'
-  return new Promise((resolve) => {
-    execFile(
-      shell,
-      ['-ilc', `printf '%s' '${marker}'; /usr/bin/env -0; printf '%s' '${marker}'`],
-      { timeout: 6000, maxBuffer: 4 * 1024 * 1024, env: { ...fallback, DISABLE_AUTO_UPDATE: 'true', ZSH_TMUX_AUTOSTART: 'false' } },
-      (_err, stdout) => {
-        const parts = typeof stdout === 'string' ? stdout.split(marker) : []
-        if (parts.length >= 3 && parts[1]) {
-          const env = cleanEnv(parseEnv0(parts[1]))
-          if (env['PATH']) return resolve({ ...fallback, ...env })
-        }
-        resolve(fallback)
-      }
-    )
+  const { stdout } = await ask(shell, ['-ilc', `printf '%s' '${marker}'; /usr/bin/env -0; printf '%s' '${marker}'`], {
+    env: { ...fallback, DISABLE_AUTO_UPDATE: 'true', ZSH_TMUX_AUTOSTART: 'false' },
+    timeout: 6000,
+    enough: (text) => text.split(marker).length >= 3
   })
+  const parts = stdout.split(marker)
+  if (parts.length >= 3 && parts[1]) {
+    const env = cleanEnv(parseEnv0(parts[1]))
+    if (env['PATH']) return { ...fallback, ...env }
+  }
+  failed?.()
+  return known ?? fallback
 }
 
 /** The full path of an executable named `name` on the PATH in `env`, or null. */

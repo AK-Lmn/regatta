@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process'
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { EmptyTrashResult, LeftoverWorktree, LicenseNotice, StorageItem, StorageReport } from '../shared/types'
-import { TRASH_DIR_NAME, TRASH_LOCK_REASON, emptyTrash, listTrash, sandboxGitArgs, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
+import { COULD_NOT_CHECK, TRASH_DIR_NAME, TRASH_LOCK_REASON, emptyTrash, inUseInside, listTrash, mapLimit, sandboxGitArgs, stripGitNewline, trashOwnedWorktree, worktreeIdentity } from './heats/git-ops'
 import { withRepoLock } from './heats/repo-lock'
 import { withoutRepoRouting } from './env'
 
@@ -154,19 +154,6 @@ async function isRealFolder(path: string): Promise<boolean> {
   }
 }
 
-/** Runs `task` over `items`, at most `limit` at a time, and keeps the order of the results. */
-async function mapLimit<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array(items.length)
-  let next = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (let i = next++; i < items.length; i = next++) {
-      results[i] = await task(items[i]!)
-    }
-  })
-  await Promise.all(workers)
-  return results
-}
-
 // Git.
 
 interface GitResult {
@@ -278,7 +265,7 @@ interface RepositoryLookup {
  */
 async function findRepository(real: string): Promise<RepositoryLookup> {
   const common = await runGit(['rev-parse', '--git-common-dir'], real)
-  const printed = common.failed ? '' : common.stdout.trim()
+  const printed = common.failed ? '' : stripGitNewline(common.stdout)
   if (!printed) return whyNoRepository(real, firstLine(common.stderr))
   const repo = repositoryOf(isAbsolute(printed) ? printed : resolve(real, printed))
 
@@ -302,8 +289,9 @@ async function findRepository(real: string): Promise<RepositoryLookup> {
 }
 
 async function branchOf(real: string): Promise<string | null> {
-  const out = await runGit(['symbolic-ref', '--short', '-q', 'HEAD'], real)
-  const name = out.failed ? '' : out.stdout.trim()
+  // Not --short: with a tag of the same name it gives heads/<branch>.
+  const out = await runGit(['symbolic-ref', '-q', 'HEAD'], real)
+  const name = out.failed ? '' : out.stdout.trim().replace(/^refs\/heads\//, '')
   return name || null
 }
 
@@ -492,7 +480,7 @@ function keptReason(reason: string | null, real: string): string {
  * Moves one chosen leftover worktree to Regatta's trash through trashOwnedWorktree (removeOwnedWorktree),
  * or keeps it and notes why in `kept`.
  */
-async function removeOne(deps: StorageDeps, requested: string, base: string | null, kept: Map<string, string>): Promise<void> {
+async function removeOne(deps: StorageDeps, requested: string, base: string | null, kept: Map<string, string>, moved: string[]): Promise<void> {
   const real = await safeRealpath(requested)
   if (real === null) return skipped(requested, 'no such folder')
   // Strictly inside: worktreesDir itself is never a candidate.
@@ -515,6 +503,13 @@ async function removeOne(deps: StorageDeps, requested: string, base: string | nu
 
   try {
     await withRepoLock(repo, async () => {
+      // A program Regatta does not know, such as the agent of another copy with app data of its own.
+      const programs = await inUseInside(real)
+      if (programs.length > 0) {
+        const unknown = programs[0] === COULD_NOT_CHECK
+        kept.set(real, unknown ? 'Kept, because Regatta could not check for running programs.' : `In use by ${programs.join(', ')}, so it was kept.`)
+        return
+      }
       const usedNow = await realPathsInUse(deps)
       if (usedNow === null || usedBy(usedNow, real)) return skipped(requested, 'still in use')
       const result = await trashOwnedWorktree({
@@ -524,6 +519,7 @@ async function removeOne(deps: StorageDeps, requested: string, base: string | nu
         identity: worktreeIdentity(real),
         dir: base
       })
+      if (result.status === 'trashed') moved.push(requested)
       if (result.status === 'kept' || result.status === 'foreign') kept.set(real, keptReason(result.reason, real))
     })
   } catch (err) {
@@ -531,7 +527,8 @@ async function removeOne(deps: StorageDeps, requested: string, base: string | nu
   }
 }
 
-export async function removeWorktrees(deps: StorageDeps, paths: string[]): Promise<StorageReport> {
+export async function removeWorktrees(deps: StorageDeps, paths: string[]): Promise<StorageReport & { moved: string[] }> {
+  const moved: string[] = []
   const kept = new Map<string, string>()
   const base = await safeRealpath(deps.worktreesDir)
   const asked = new Set<string>()
@@ -539,12 +536,12 @@ export async function removeWorktrees(deps: StorageDeps, paths: string[]): Promi
     if (typeof requested !== 'string' || requested.length === 0 || asked.has(requested)) continue
     asked.add(requested)
     try {
-      await removeOne(deps, requested, base, kept)
+      await removeOne(deps, requested, base, kept, moved)
     } catch (err) {
       skipped(requested, err instanceof Error ? firstLine(err.message) : String(err))
     }
   }
-  return report(deps, kept)
+  return { ...await report(deps, kept), moved }
 }
 
 export async function emptyStorageTrash(deps: StorageDeps): Promise<EmptyTrashResult> {

@@ -1,7 +1,7 @@
-// Checkpoints for one pane: roll back an agent step, then redo.
+// Checkpoints of one pane or of the whole project: roll back an agent step, then redo.
 
-import { useCallback, useEffect, useState } from 'react'
-import { RotateCcw, Undo2 } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ChevronRight, RotateCcw, Undo2 } from 'lucide-react'
 import { AGENTS } from '@shared/agents'
 import type { CheckpointStep, RollbackFile, RollbackResult } from '@shared/checkpoints'
 import { bridge } from '../lib/bridge'
@@ -11,7 +11,13 @@ import { useUi } from '../store/ui'
 import { SlideOver } from '../components/overlay'
 import { AgentBadge } from '../components/marks'
 import { Button, cx } from '../components/ui'
-import { fileLabel, viewResult, viewStep } from './checkpoints/state'
+import { fileLabel, leftOutNote, planText, stepTime, viewResult, viewStep } from './checkpoints/state'
+
+type Scope = 'pane' | 'project'
+const SCOPES: { id: Scope; label: string }[] = [
+  { id: 'pane', label: 'This pane' },
+  { id: 'project', label: 'Whole project' }
+]
 
 /** "3 files +21 -25" for a step or a result's file list. */
 function totals(files: { added: number; removed: number }[]): string {
@@ -19,10 +25,6 @@ function totals(files: { added: number; removed: number }[]): string {
   const removed = files.reduce((sum, f) => sum + f.removed, 0)
   const count = files.length === 1 ? '1 file' : `${files.length} files`
   return `${count} +${added} -${removed}`
-}
-
-function clockTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
 function ActionBadge({ file }: { file: RollbackFile }): React.JSX.Element {
@@ -42,21 +44,32 @@ function ActionBadge({ file }: { file: RollbackFile }): React.JSX.Element {
 }
 
 function FileRow({ file }: { file: RollbackFile | { path: string; added: number; removed: number } }): React.JSX.Element {
+  const later = 'action' in file ? file.later : undefined
   return (
-    <div className="flex items-center gap-2 py-0.5 text-[12px]">
-      <span className="min-w-0 flex-1 truncate font-mono text-fg" title={file.path}>
-        {file.path}
-      </span>
-      <span className="shrink-0 font-mono text-[11px] text-st-idle">+{file.added}</span>
-      <span className="shrink-0 font-mono text-[11px] text-st-failed">-{file.removed}</span>
-      {'action' in file && <ActionBadge file={file} />}
+    <div className="py-0.5">
+      <div className="flex items-center gap-2 text-[12px]">
+        <span className="min-w-0 flex-1 truncate font-mono text-fg" title={file.path}>
+          {file.path}
+        </span>
+        <span className="shrink-0 font-mono text-[11px] text-st-idle">+{file.added}</span>
+        <span className="shrink-0 font-mono text-[11px] text-st-failed">-{file.removed}</span>
+        {'action' in file && <ActionBadge file={file} />}
+      </div>
+      {later && (
+        <p data-testid="checkpoint-later" className="truncate text-[11px] text-muted" title={later.folder ? `${later.label} (${later.folder})` : later.label}>
+          {stepTime(later.endedAt, Date.now())} · {later.folder && `in ${basename(later.folder)} · `}
+          {later.label}
+        </p>
+      )}
     </div>
   )
 }
 
 function StepRow({
   step,
+  whole,
   confirming,
+  plan,
   busy,
   onRollback,
   onConfirm,
@@ -65,7 +78,11 @@ function StepRow({
   onRetry
 }: {
   step: CheckpointStep
+  /** Among the steps of the whole project: says which agent it was, and shows its files on request. */
+  whole: boolean
   confirming: boolean
+  /** What the roll back would do, once the engine has looked. */
+  plan: RollbackResult | null
   busy: boolean
   onRollback: () => void
   onConfirm: () => void
@@ -74,20 +91,48 @@ function StepRow({
   onRetry: () => void
 }): React.JSX.Element {
   const view = viewStep(step)
+  const leftOut = leftOutNote(step)
+  const [open, setOpen] = useState(false)
+  const ask = useRef<HTMLButtonElement>(null)
+  const planned = plan && !plan.refused ? planText(plan.files) : null
+  // An agent this version does not know can be in the saved list.
+  const agent = AGENTS[step.agent]
+  const name = `checkpoint-label-${step.id}`
   return (
-    <div data-testid="checkpoint-step" className="rounded-lg border border-line px-3 py-2.5">
+    <div role="listitem" data-testid="checkpoint-step" className="rounded-lg border border-line px-3 py-2.5">
       <div className="flex items-start gap-2">
+        {whole && agent && (
+          <span aria-hidden="true" className="mt-px flex">
+            <AgentBadge kind={step.agent} size={18} />
+          </span>
+        )}
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[12.5px] font-medium text-fg" title={step.label}>
+          <p id={name} className="truncate text-[12.5px] font-medium text-fg" title={step.label}>
             {step.label}
           </p>
           <p className="mt-0.5 text-[11px] text-faint">
-            {clockTime(step.endedAt)} · {totals(step.files)}
+            {stepTime(step.endedAt, Date.now())} · {whole && `${agent?.name ?? step.agent} · `}
+            {step.folder && <span title={step.folder}>in {basename(step.folder)} · </span>}
+            {whole && step.files.length > 0 ? (
+              <button
+                type="button"
+                data-testid="checkpoint-files"
+                aria-expanded={open}
+                aria-describedby={name}
+                onClick={() => setOpen(!open)}
+                className="inline-flex items-center gap-0.5 rounded outline-none transition-colors hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/50"
+              >
+                {totals(step.files)}
+                <ChevronRight size={11} className={cx('transition-transform', open && 'rotate-90')} />
+              </button>
+            ) : (
+              totals(step.files)
+            )}
           </p>
         </div>
         {step.rolledBack && (
           <span className="mt-0.5 shrink-0 rounded-full border border-st-waiting/40 px-1.5 py-px text-[10.5px] font-medium text-st-waiting">
-            {step.partial ? 'partly rolled back' : 'rolled back'}
+            {step.partial || step.waiting || step.staying ? 'partly rolled back' : 'rolled back'}
           </span>
         )}
       </div>
@@ -103,8 +148,21 @@ function StepRow({
           {view.partialNote}
         </p>
       )}
+      {leftOut && (
+        <p
+          data-testid="checkpoint-left-out"
+          className={cx('mt-2 text-[11.5px] leading-relaxed [overflow-wrap:anywhere]', leftOut.quiet ? 'text-muted' : 'text-st-waiting')}
+        >
+          {leftOut.text}
+        </p>
+      )}
+      {step.unsaved && (
+        <p data-testid="checkpoint-unsaved" className="mt-2 text-[11.5px] leading-relaxed text-st-waiting">
+          Not saved. Regatta keeps this step only until it closes.
+        </p>
+      )}
 
-      {step.files.length > 0 && (
+      {step.files.length > 0 && (!whole || open) && (
         <div className="mt-2 border-t border-line pt-1.5">
           {step.files.map((f) => (
             <FileRow key={f.path} file={f} />
@@ -115,19 +173,19 @@ function StepRow({
       {(view.canRollback || view.canRedo || view.canRetry) && (
         <div className="mt-1.5 flex items-center gap-2">
           {view.canRollback && (
-            <Button variant="outline" size="sm" data-testid="checkpoint-rollback" disabled={busy} onClick={onRollback}>
+            <Button variant="outline" size="sm" ref={ask} aria-describedby={name} data-testid="checkpoint-rollback" disabled={busy} onClick={onRollback}>
               <RotateCcw size={13} />
               Roll back
             </Button>
           )}
           {view.canRetry && (
-            <Button variant="outline" size="sm" data-testid="checkpoint-retry" disabled={busy} onClick={onRetry}>
+            <Button variant="outline" size="sm" ref={view.canRollback ? undefined : ask} aria-describedby={name} data-testid="checkpoint-retry" disabled={busy} onClick={onRetry}>
               <RotateCcw size={13} />
               Retry
             </Button>
           )}
           {view.canRedo && (
-            <Button variant="subtle" size="sm" data-testid="checkpoint-redo" disabled={busy} onClick={onRedo}>
+            <Button variant="subtle" size="sm" aria-describedby={name} data-testid="checkpoint-redo" disabled={busy} onClick={onRedo}>
               <Undo2 size={13} />
               Redo
             </Button>
@@ -135,22 +193,36 @@ function StepRow({
         </div>
       )}
 
-      {confirming && view.canRollback && (
-        <div className="mt-2 rounded-lg border border-line-strong bg-panel/60 p-2.5">
-          <p className="text-[12px] leading-relaxed text-muted">
-            Roll back this step? The files it changed go back to how they were before it. Files you
-            edited since are kept.
+      {confirming && (view.canRollback || view.canRetry) && (
+        <div role="group" aria-label="Roll back" className="mt-2 rounded-lg border border-line-strong bg-panel/60 p-2.5">
+          <p role="status" data-testid="checkpoint-plan" className={cx('text-[12px] leading-relaxed', plan?.refused ? 'text-st-waiting' : 'text-muted')}>
+            {plan?.refused ?? planned?.text ?? 'Checking the files…'}
           </p>
-          <div className="mt-2 border-t border-line pt-1.5">
-            {step.files.map((f) => (
-              <FileRow key={f.path} file={f} />
-            ))}
-          </div>
+          {plan?.unrecorded && (
+            <p data-testid="checkpoint-unrecorded" className="mt-1 text-[12px] leading-relaxed text-st-waiting [overflow-wrap:anywhere]">
+              {plan.unrecorded}
+            </p>
+          )}
+          {planned && (
+            <div className="mt-2 border-t border-line pt-1.5">
+              {plan!.files.map((f) => (
+                <FileRow key={f.path} file={f} />
+              ))}
+            </div>
+          )}
           <div className="mt-2.5 flex items-center justify-end gap-2">
-            <Button variant="ghost" size="sm" data-testid="checkpoint-cancel" onClick={onCancel}>
+            <Button
+              variant="ghost"
+              size="sm"
+              data-testid="checkpoint-cancel"
+              onClick={() => {
+                onCancel()
+                ask.current?.focus()
+              }}
+            >
               Cancel
             </Button>
-            <Button variant="accent" size="sm" data-testid="checkpoint-confirm" disabled={busy} onClick={onConfirm}>
+            <Button variant="accent" size="sm" data-testid="checkpoint-confirm" disabled={busy || !planned?.changes.length} onClick={onConfirm}>
               Roll back
             </Button>
           </div>
@@ -160,20 +232,47 @@ function StepRow({
   )
 }
 
-function ResultCard({ result, busy, onRedo, onRetry }: { result: RollbackResult; busy: boolean; onRedo: () => void; onRetry: () => void }): React.JSX.Element {
+function ResultCard({
+  result,
+  busy,
+  onRedo,
+  onRetry,
+  onDeleteAll
+}: {
+  result: RollbackResult
+  busy: boolean
+  onRedo: () => void
+  onRetry: () => void
+  onDeleteAll: () => void
+}): React.JSX.Element {
   const view = viewResult(result)
+  // A step further down in the list can have been the one: bring the answer into view, and to a screen reader.
+  const card = useRef<HTMLDivElement>(null)
+  useEffect(() => card.current?.focus(), [result])
   if (view.refusal) {
     return (
-      <div data-testid="checkpoint-refused" className="mb-1 rounded-lg border border-st-waiting/40 bg-st-waiting/[0.06] px-3 py-2.5">
+      <div ref={card} tabIndex={-1} role="group" aria-label={`Nothing was changed. ${view.refusal}`} data-testid="checkpoint-refused" className="mb-1 outline-none rounded-lg border border-st-waiting/40 bg-st-waiting/[0.06] px-3 py-2.5">
         <p className="text-[12.5px] font-medium text-fg">Nothing was changed</p>
         <p className="mt-0.5 text-[11.5px] leading-relaxed text-st-waiting">{view.refusal}</p>
+        {result.deletes !== undefined && (
+          <div className="mt-2.5 flex justify-end">
+            <Button variant="outline" size="sm" data-testid="checkpoint-delete-all" disabled={busy} onClick={onDeleteAll}>
+              Delete {result.deletes === 1 ? '1 file' : `${result.deletes} files`}
+            </Button>
+          </div>
+        )}
       </div>
     )
   }
   return (
-    <div data-testid="checkpoint-result" className="mb-1 rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
+    <div ref={card} tabIndex={-1} role="group" aria-label={[result.summary, result.unrecorded].filter(Boolean).join('. ')} data-testid="checkpoint-result" className="mb-1 outline-none rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
       <p className="text-[12.5px] font-medium text-fg">{result.summary}</p>
       {result.verified && <p className="mt-0.5 text-[11px] text-st-idle">Every rewound file was read back and matched.</p>}
+      {result.unrecorded && (
+        <p data-testid="checkpoint-unrecorded" className="mt-0.5 text-[11.5px] leading-relaxed text-st-waiting [overflow-wrap:anywhere]">
+          {result.unrecorded}
+        </p>
+      )}
       <div className="mt-2 border-t border-line pt-1.5">
         {result.files.map((f) => (
           <FileRow key={f.path} file={f} />
@@ -209,41 +308,63 @@ function failedResult(stepId: string, err: unknown): RollbackResult {
 export function CheckpointsPanel({ onClose }: { onClose: () => void }): React.JSX.Element {
   const sessionId = useUi((s) => s.checkpointsFor)
   const session = useSessions((s) => (sessionId ? s.sessions[sessionId] : undefined))
+  const workspace = useSessions((s) => s.workspace?.root)
+  const cwd = session?.cwd ?? workspace
 
+  // Null until the first answer: a pane without steps of its own begins with those of the project.
+  const [scope, setScope] = useState<Scope | null>(null)
   const [steps, setSteps] = useState<CheckpointStep[]>([])
-  const [confirmingId, setConfirmingId] = useState<string | null>(null)
+  /** The step the user is asked about, with the plan of its roll back. */
+  const [asked, setAsked] = useState<{ id: string; plan: RollbackResult | null } | null>(null)
   const [result, setResult] = useState<RollbackResult | null>(null)
+  const [agreed, setAgreed] = useState<string[]>()
   const [busy, setBusy] = useState(false)
+  const latest = useRef(0)
+  const body = useRef<HTMLDivElement>(null)
 
   const refresh = useCallback(async () => {
-    if (!sessionId) return
+    const turn = ++latest.current
     try {
-      setSteps(await bridge.invoke('checkpoints:list', sessionId))
+      const own = sessionId && scope !== 'project' ? await bridge.invoke('checkpoints:list', sessionId) : []
+      const wanted = scope ?? (own.length > 0 ? 'pane' : 'project')
+      const next = wanted === 'project' && cwd ? await bridge.invoke('checkpoints:project', cwd) : own
+      if (turn !== latest.current) return
+      setSteps(next)
+      setScope(wanted)
     } catch {
       // main is not answering yet; the next change event will retry
     }
-  }, [sessionId])
+  }, [sessionId, cwd, scope])
 
   useEffect(() => {
     void refresh()
-    if (!sessionId) return
-    const off = bridge.on('checkpoints:changed', (payload) => {
-      if (payload.sessionId === sessionId) void refresh()
+    return bridge.on('checkpoints:changed', (payload) => {
+      if (scope !== 'pane' || payload.sessionId === sessionId) void refresh()
     })
-    return off
-  }, [sessionId, refresh])
+  }, [sessionId, scope, refresh])
 
-  const doRollback = async (step: CheckpointStep): Promise<void> => {
+  // The keyboard goes on in here and not in what is behind it.
+  useEffect(() => body.current?.focus(), [])
+
+  const ask = async (stepId: string): Promise<void> => {
+    setAsked({ id: stepId, plan: null })
+    const plan = await bridge.invoke('checkpoints:preview', stepId).catch((err: unknown) => failedResult(stepId, err))
+    setAsked((now) => (now?.id === stepId ? { id: stepId, plan } : now))
+  }
+
+  /** `agreed`: the files the user was shown as going back. Without it this finishes a roll back that was agreed to. */
+  const doRollback = async (stepId: string, agreed?: string[], deleteAll = false): Promise<void> => {
     setBusy(true)
     try {
-      const res = await bridge.invoke('checkpoints:rollback', step.id)
+      const res = await bridge.invoke('checkpoints:rollback', stepId, deleteAll, agreed)
       setResult(res)
-      setConfirmingId(null)
       await refresh()
     } catch (err) {
-      setResult(failedResult(step.id, err))
-      setConfirmingId(null)
+      setResult(failedResult(stepId, err))
     } finally {
+      // Kept for the second question, whether nearly every file may be deleted.
+      setAgreed(agreed)
+      setAsked(null)
       setBusy(false)
     }
   }
@@ -261,55 +382,81 @@ export function CheckpointsPanel({ onClose }: { onClose: () => void }): React.JS
     }
   }
 
-  const subtitle = session ? `${AGENTS[session.agent].name} in ${basename(session.cwd)}` : undefined
+  const subtitle = session ? `${AGENTS[session.agent].name} in ${basename(session.cwd)}` : cwd && basename(cwd)
 
   return (
     <SlideOver title="Checkpoints" subtitle={subtitle} onClose={onClose} testId="checkpoints-panel">
-      {session && (
-        <div className="flex items-center gap-2 px-4 pt-3 text-[11.5px] text-faint">
-          <AgentBadge kind={session.agent} size={18} />
-          <span className="truncate font-mono" title={session.cwd}>
-            {session.cwd}
-          </span>
-        </div>
-      )}
-      <div className="px-3 py-3">
-        {result && <ResultCard
-            result={result}
-            busy={busy}
-            onRedo={() => void doRedo(result.stepId)}
-            onRetry={() => {
-              if (result.direction === 'redo') void doRedo(result.stepId)
-              else {
-                const target = steps.find((x) => x.id === result.stepId)
-                if (target) void doRollback(target)
-              }
-            }}
-          />}
-
-        {steps.length === 0 ? (
-          !result ? (
-            <p className="px-2 py-8 text-center text-[12.5px] text-muted">
-              No steps yet. A step is recorded each time this agent works and changes files.
-            </p>
-          ) : null
-        ) : (
-          <div className="space-y-1.5">
-            {steps.map((step) => (
-              <StepRow
-                key={step.id}
-                step={step}
-                busy={busy}
-                confirming={confirmingId === step.id}
-                onRollback={() => setConfirmingId(step.id)}
-                onCancel={() => setConfirmingId(null)}
-                onConfirm={() => void doRollback(step)}
-                onRedo={() => void doRedo(step.id)}
-                onRetry={() => void (viewStep(step).retryDirection === 'redo' ? doRedo(step.id) : doRollback(step))}
-              />
+      <div ref={body} tabIndex={-1} className="outline-none">
+        {cwd && (
+          <div className="flex items-center gap-2 px-4 pt-3 text-[11.5px] text-faint">
+            {session && <AgentBadge kind={session.agent} size={18} />}
+            <span className="truncate font-mono" title={cwd}>
+              {cwd}
+            </span>
+          </div>
+        )}
+        {session && scope && (
+          <div role="group" aria-label="Steps shown" className="mx-3 mt-3 grid grid-cols-2 rounded-lg border border-line bg-panel p-0.5">
+            {SCOPES.map(({ id, label }) => (
+              <button
+                key={id}
+                type="button"
+                data-testid={`checkpoints-${id}`}
+                aria-pressed={scope === id}
+                onClick={() => {
+                  setAsked(null)
+                  setScope(id)
+                }}
+                className={cx(
+                  'h-7 rounded-md text-[12px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-accent/50',
+                  scope === id ? 'bg-press text-fg' : 'text-muted hover:text-fg'
+                )}
+              >
+                {label}
+              </button>
             ))}
           </div>
         )}
+        <div className="px-3 py-3">
+          {result && (
+            <ResultCard
+              result={result}
+              busy={busy}
+              onRedo={() => void doRedo(result.stepId)}
+              onRetry={() => void (result.direction === 'redo' ? doRedo(result.stepId) : doRollback(result.stepId))}
+              onDeleteAll={() => void doRollback(result.stepId, agreed, true)}
+            />
+          )}
+
+          {scope && steps.length === 0 && !result && (
+            <p className="px-2 py-8 text-center text-[12.5px] text-muted">
+              No steps yet. A step is recorded each time {scope === 'pane' ? 'this agent' : 'an agent'} works and changes files.
+            </p>
+          )}
+          {steps.length > 0 && (
+            <div role="list" aria-label="Steps, newest first" className="space-y-1.5">
+              {steps.map((step) => (
+                <StepRow
+                  key={step.id}
+                  step={step}
+                  whole={scope === 'project'}
+                  busy={busy}
+                  confirming={asked?.id === step.id}
+                  plan={asked?.id === step.id ? asked.plan : null}
+                  onRollback={() => void ask(step.id)}
+                  onCancel={() => setAsked(null)}
+                  onConfirm={() => void doRollback(step.id, asked?.plan ? planText(asked.plan.files).changes : [])}
+                  onRedo={() => void doRedo(step.id)}
+                  onRetry={() => {
+                    // What waited for a later step is a new question. Anything else goes on with what was agreed.
+                    if (step.waiting && viewStep(step).retryDirection === 'rollback') void ask(step.id)
+                    else void (viewStep(step).retryDirection === 'redo' ? doRedo(step.id) : doRollback(step.id))
+                  }}
+                />
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </SlideOver>
   )

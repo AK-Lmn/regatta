@@ -13,6 +13,15 @@ const TABS = ['files', 'find', 'git', 'browser', 'thread', 'flows', 'simulator']
 async function setWidth(t, width) {
   await t.app.evaluate(({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setSize(w, 900), width)
   await t.win.waitForFunction((w) => Math.abs(window.innerWidth - w) <= 4, width, { timeout: 8000 })
+  await t.win.waitForFunction(
+    (w) => {
+      const tabs = [...document.querySelectorAll('[data-testid^=panel-]')]
+      const labels = w >= 1440
+      return tabs.length === 7 && tabs.every((el) => (labels ? !el.hasAttribute('title') : el.hasAttribute('title')))
+    },
+    width,
+    { timeout: 8000 }
+  )
 }
 
 /** The toolbar row and every button in it, as the window lays them out. */

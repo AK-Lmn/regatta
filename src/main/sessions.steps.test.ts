@@ -1,7 +1,7 @@
 // Tests for how SessionManager drives checkpoint steps: the opening snapshot comes before submitted input
 // reaches the agent (finding 8), and Claude Code steps follow hook events, not status changes (finding 16).
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { DetectedAgent } from '../shared/types'
 
 interface FakePty {
@@ -11,6 +11,9 @@ interface FakePty {
   kill: ReturnType<typeof vi.fn>
   onData: (cb: (d: string) => void) => void
   onExit: (cb: (e: { exitCode: number; signal: number }) => void) => void
+  /** Prints something, as the program in the pane would. */
+  data: (text: string) => void
+  exit: () => void
 }
 
 const ptys: FakePty[] = []
@@ -22,8 +25,14 @@ vi.mock('@lydell/node-pty', () => ({
       write: vi.fn(),
       resize: vi.fn(),
       kill: vi.fn(),
-      onData: () => {},
-      onExit: () => {}
+      onData: (cb) => {
+        pty.data = cb
+      },
+      onExit: (cb) => {
+        pty.exit = () => cb({ exitCode: 0, signal: 0 })
+      },
+      data: () => {},
+      exit: () => {}
     }
     ptys.push(pty)
     return pty
@@ -60,9 +69,12 @@ function deferred(): { promise: Promise<void>; resolve: () => void; reject: (e: 
 
 const managers: InstanceType<typeof SessionManager>[] = []
 
-function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | void, stepCeilingMs?: number) {
+function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | void, stepCeilingMs?: number, quietAfterSec = 60) {
   const calls: string[] = []
+  const drafts: boolean[] = []
   const steps = {
+    prepare: vi.fn(),
+    release: vi.fn(),
     start: vi.fn((...args: unknown[]) => {
       calls.push('start')
       return start(...args)
@@ -78,8 +90,10 @@ function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | 
     agents: () => [a],
     hooks: { claudeSettings: () => '{}', codexArgs: () => [] } as never,
     workspaceRoot: () => '/tmp',
-    emit: () => {},
-    quietAfterSec: () => 60,
+    emit: (channel, payload) => {
+      if (channel === 'session:draft') drafts.push((payload as { draft: boolean }).draft)
+    },
+    quietAfterSec: () => quietAfterSec,
     createWorktree: async () => {
       throw new Error('not used')
     },
@@ -87,7 +101,7 @@ function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | 
     ...(stepCeilingMs ? { stepCeilingMs } : {})
   })
   managers.push(manager)
-  return { manager, steps, calls }
+  return { manager, steps, calls, drafts }
 }
 
 afterEach(() => {
@@ -96,6 +110,424 @@ afterEach(() => {
 })
 
 const flush = () => new Promise((r) => setTimeout(r, 10))
+
+describe('something written that the agent did not get yet', () => {
+  /** A pane whose first turn is over, back at this prompt. */
+  async function back(kind: DetectedAgent['kind'] = 'gemini', start: () => Promise<void> | void = () => undefined) {
+    let turn = 0
+    const { manager, drafts } = setup(agent(kind, 'output'), () => (turn++ === 0 ? undefined : start()))
+    const { id } = await manager.create({ agent: kind, cols: 80, rows: 24 })
+    const pty = ptys[0]!
+    manager.write(id, 'one\r')
+    await flush()
+    pty.data('done\r\n> ')
+    await vi.waitUntil(() => manager.get(id)!.status.state === 'idle')
+    drafts.length = 0
+    return { manager, drafts, id, pty }
+  }
+
+  it.each([
+    ['sent', ['\r']],
+    ['deleted', ['\x7f', '\x7f', '\x7f']],
+    ['cancelled', ['\x03']]
+  ])('is known while the pane is idle, once, until it is %s', async (_, after) => {
+    const { manager, drafts, id, pty } = await back()
+    for (const key of 'two') {
+      manager.write(id, key)
+      pty.data(key)
+    }
+    expect([manager.get(id)!.status.state, manager.get(id)!.draft, drafts]).toEqual(['quiet', true, [true]])
+    for (const key of after) manager.write(id, key)
+    await vi.waitUntil(() => manager.get(id)!.draft === false)
+    expect(drafts).toEqual([true, false])
+  })
+
+  it('is so also when it was sent and waits for its snapshot', async () => {
+    const gate = deferred()
+    const { manager, id, pty } = await back('gemini', () => gate.promise)
+    manager.write(id, 'two\r')
+    await flush()
+    expect([pty.write.mock.lastCall, manager.get(id)!.draft]).toEqual([['one\r'], true])
+    gate.resolve()
+    await vi.waitUntil(() => manager.get(id)!.draft === false)
+    expect(pty.write.mock.lastCall).toEqual(['two\r'])
+  })
+
+  it('is no click, no arrow key and no answer to a question', async () => {
+    const { manager, drafts, id, pty } = await back()
+    for (const data of ['\x1b[I', '\x1b[<0;10;10M', '\x1b[A']) manager.write(id, data)
+    pty.data('\r\nDo you want to proceed? (y/n) ')
+    await vi.waitUntil(() => manager.get(id)!.status.state === 'waiting')
+    manager.write(id, 'y')
+    expect([manager.get(id)!.draft ?? false, drafts]).toEqual([false, []])
+  })
+
+  it('is over when the prompt is back with nothing behind it, as after a key that ended a program', async () => {
+    const { manager, drafts, id, pty } = await back('shell')
+    manager.write(id, 'q')
+    expect(manager.get(id)!.draft).toBe(true)
+    pty.data('\r\nuser@host $ ')
+    await vi.waitUntil(() => manager.get(id)!.draft === false)
+    expect(drafts).toEqual([true, false])
+  })
+})
+
+describe('step names from terminal input', () => {
+  it.each([
+    { chunks: ['fix\x1b[D\x1b[A it\r'], name: 'fix it' },
+    { chunks: ['a\x1b[H\x1b[F\x1b[3~\x1bOH\x1bOFb\r'], name: 'ab' },
+    { chunks: ['p\x1b', '[20', '0~asted text\x1b[201', '~\r'], name: 'pasted text' },
+    { chunks: ['\x1b', 'Open it\r'], name: 'Open it' },
+    { chunks: ['\x1bOpen it\r'], name: 'Open it' },
+    { chunks: ['\x1b', 'O', 'p', 'e', 'n\r'], name: 'Open' },
+    { chunks: ['\x1b', '[', 'D', 'a\x1b', 'O', 'A', 'bc\r'], name: 'abc' },
+    { chunks: ['\x1bO', 'a\r'], name: 'Oa' },
+    { chunks: ['\x1b', '[200~pasted\x1b[201~\r'], name: 'pasted' },
+    { chunks: ['test\x1b[', '1;5D\x1bO', 'A!\r'], name: 'test!' },
+    { chunks: ['ab\x7f\x1b[', '\x03', 'new [text]\r'], name: 'new [text]' },
+    { chunks: ['\x1b[M!! abc\r'], name: 'abc' },
+    { chunks: ['\x1b[M!', '! abc\r'], name: 'abc' },
+    { chunks: ['\x1b]4;1;rgb:ff/00/00\x07abc\r'], name: 'abc' },
+    { chunks: ['\x1b]4;1;rgb:', 'ff/00/00\x1b', '\\abc\r'], name: 'abc' },
+    { chunks: ['\x1bP1$r0m\x1b\\abc\r'], name: 'abc' },
+    { chunks: ['\x1bP1$r0m\x1b', '\\abc\r'], name: 'abc' },
+    { chunks: ['\x1bb', 'rest\r'], name: 'rest' },
+    { chunks: ['\x1b', 'b', 'rest\r'], name: 'rest' },
+    { chunks: ['ab\x03new\r'], name: 'new' },
+    { chunks: ['ab', 'cd\x03new\r'], name: 'new' }
+  ])('filters controls only from the label "$name"', async ({ chunks, name }) => {
+    const { manager, steps } = setup(agent('gemini', 'output'), () => {})
+    const info = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    for (const chunk of chunks) manager.write(info.id, chunk)
+    await flush()
+    expect(steps.start.mock.calls[0]?.[3]).toBe(name)
+    expect(manager.lastPrompt(info.id)).toBe(name)
+    expect(ptys[0]!.write.mock.calls.map(([data]) => data).join('')).toBe(chunks.join(''))
+  })
+})
+
+describe('the name of a step that opens while the next prompt is being typed', () => {
+  it('is that prompt, although its echo already looked like work', async () => {
+    const { manager, steps } = setup(agent('gemini', 'output'), () => {})
+    const info = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    const pty = ptys[0]!
+    manager.write(info.id, 'build the header\r')
+    await flush()
+    pty.data('done\r\n> ')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 1)
+
+    for (const key of 'add a cart') {
+      manager.write(info.id, key)
+      pty.data(key)
+    }
+    await flush()
+    expect(steps.start.mock.calls.map((call) => call[3])).toEqual(['build the header', 'Between two prompts'])
+    expect(manager.get(info.id)!.status.state).toBe('quiet')
+    manager.write(info.id, '\r')
+    expect(steps.relabel.mock.calls).toEqual([[info.id, 'add a cart']])
+    // What is typed while the agent works on it belongs to that turn.
+    manager.write(info.id, 'and make it blue\r')
+    expect(steps.relabel).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('an Enter while the step of a prompt being typed still opens', () => {
+  /** A pane whose first turn is over, with the next prompt typed and echoed. Its snapshot runs until `gate`. */
+  async function typed(stepCeilingMs?: number, quietAfterSec?: number) {
+    const gate = deferred()
+    let turn = 0
+    const { manager, steps, calls } = setup(agent('gemini', 'output'), () => (turn++ === 0 ? undefined : gate.promise), stepCeilingMs, quietAfterSec)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    const pty = ptys[0]!
+    manager.write(id, 'one\r')
+    await flush()
+    pty.data('done\r\n> ')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 1)
+    pty.write.mockClear()
+    manager.write(id, 'two')
+    pty.data('two')
+    await flush()
+    expect(steps.start).toHaveBeenCalledTimes(2)
+    const written = (): string[] => pty.write.mock.calls.map(([data]) => data as string)
+    return { manager, steps, calls, id, pty, gate, written }
+  }
+
+  it.each([
+    ['a key', ['\r']],
+    ['a paste that ends with it', [' and more\nlast line\r']],
+    ['behind a Ctrl-C, in one piece', ['\x03three\r']]
+  ])('waits for that snapshot, and what follows stays behind it: %s', async (_, pieces) => {
+    const { manager, steps, id, gate, written } = await typed()
+    for (const piece of [...pieces, 'next', '\r']) manager.write(id, piece)
+    await flush()
+    expect(written().join('')).toBe(pieces[0]!.startsWith('\x03') ? 'two\x03' : 'two')
+    gate.resolve()
+    await vi.waitUntil(() => written().join('').endsWith('next\r'))
+    expect(written().join('')).toBe(['two', ...pieces, 'next', '\r'].join(''))
+    expect(steps.start).toHaveBeenCalledTimes(2)
+  })
+
+  it('goes on after the same time and with the same words as before when the snapshot does not come', async () => {
+    const { manager, steps, id, written } = await typed(60)
+    manager.write(id, '\r')
+    await flush()
+    expect(written()).toEqual(['two'])
+    await vi.waitUntil(() => written().length === 2)
+    expect(steps.unprotected.mock.calls).toEqual([[id, expect.stringContaining('the opening snapshot was still running after')]])
+    // An answer to a question of the agent in this turn does not wait again.
+    manager.write(id, 'y\r')
+    expect(written()).toEqual(['two', '\r', 'y\r'])
+    expect(steps.unprotected).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not wait at all once the snapshot is there', async () => {
+    const { manager, steps, id, gate, written } = await typed()
+    gate.resolve()
+    await flush()
+    manager.write(id, '\r')
+    expect(written()).toEqual(['two', '\r'])
+    expect(steps.relabel.mock.calls).toEqual([[id, 'two']])
+    expect(manager.get(id)!.status.state).toBe('working')
+  })
+
+  it('is dropped by Ctrl-C, and the next prompt has a step with its own name', async () => {
+    const { manager, steps, id, gate, written } = await typed()
+    manager.write(id, '\r')
+    manager.write(id, '\x03')
+    manager.write(id, 'three')
+    manager.write(id, '\r')
+    gate.resolve()
+    await vi.waitUntil(() => written().at(-1) === '\r')
+    expect(written()).toEqual(['two', '\x03', 'three', '\r'])
+    expect(steps.relabel.mock.calls.at(-1)).toEqual([id, 'three'])
+  })
+
+  it('loses nothing that is written while it waits: all of it reaches the agent, in order', async () => {
+    const { manager, id, gate, written } = await typed()
+    const pieces = [' a paste\rof two lines', '\r', '\x1b', 'more', '\x1b[A', '\r']
+    for (const piece of pieces) manager.write(id, piece)
+    expect(manager.broadcast([id], 'to\nall')).toBe(1)
+    await flush()
+    expect(written()).toEqual(['two'])
+    await new Promise((r) => setTimeout(r, 150))
+    gate.resolve()
+    await vi.waitUntil(() => written().length === 9)
+    expect(written()).toEqual(['two', ...pieces, 'to\nall', '\r'])
+  })
+
+  it('says so in the pane after a second, for as long as anything is held back', async () => {
+    const { manager, id, gate, written } = await typed()
+    const saving = (): boolean => manager.get(id)!.saving === true
+    manager.write(id, '\r')
+    await flush()
+    expect(saving()).toBe(false)
+    await vi.waitUntil(saving, { timeout: 3000 })
+    // Ctrl-C drops the Enter. The undo point is still being made, and what comes next waits for it.
+    manager.write(id, '\x03')
+    manager.write(id, 'three')
+    await flush()
+    expect([saving(), written()]).toEqual([true, ['two', '\x03']])
+    gate.resolve()
+    await vi.waitUntil(() => written().at(-1) === 'three')
+    expect(saving()).toBe(false)
+  })
+
+  it('never comes: the step closes when the typing has stopped, and when the program ends', async () => {
+    const { manager, steps, id, gate } = await typed(undefined, 1)
+    gate.resolve()
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
+    expect(steps.relabel).not.toHaveBeenCalled()
+    // More of the same prompt opens it again.
+    manager.write(id, ' more')
+    ptys[0]!.data(' more')
+    await flush()
+    expect(steps.start).toHaveBeenCalledTimes(3)
+    ptys[0]!.exit()
+    await flush()
+    expect(steps.end).toHaveBeenCalledTimes(3)
+  })
+
+  it('after a pause opens a step of its own, and what is typed while the agent works does not rename that', async () => {
+    const { manager, steps, id, gate } = await typed(undefined, 1)
+    gate.resolve()
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
+    manager.write(id, '\r')
+    await flush()
+    expect(steps.start.mock.calls.at(-1)?.[3]).toBe('two')
+    manager.write(id, 'also this\r')
+    expect(steps.relabel).not.toHaveBeenCalled()
+  })
+
+  it('is about the prompt before as long as the agent goes on by itself', async () => {
+    const { manager, steps, id, pty, gate } = await typed()
+    await new Promise((r) => setTimeout(r, 1100))
+    pty.data('Reading files')
+    expect(manager.get(id)!.status.state).toBe('working')
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one']])
+    // That step stays when the Enter is taken back, so it gets the name of the prompt that is sent.
+    manager.write(id, '\r')
+    manager.write(id, '\x03')
+    manager.write(id, 'three\r')
+    gate.resolve()
+    await vi.waitUntil(() => pty.write.mock.calls.at(-1)?.[0] === 'three\r')
+    expect(steps.relabel.mock.calls.map((call) => call[1])).toEqual(['one', 'three'])
+    expect(steps.start).toHaveBeenCalledTimes(2)
+  })
+
+  it('waits for a step of its own when the one it joined ends meanwhile', async () => {
+    const { manager, steps, id, pty, gate, written } = await typed()
+    manager.write(id, '\r')
+    // The agent draws its bare prompt.
+    pty.data('\r\n> ')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
+    const own = deferred()
+    steps.start.mockImplementation(() => own.promise)
+    gate.resolve()
+    await flush()
+    expect(written()).toEqual(['two'])
+    expect(steps.start.mock.calls.slice(2).map((call) => call[3])).toEqual(['two'])
+    own.resolve()
+    await flush()
+    expect(written()).toEqual(['two', '\r'])
+    // The step that ended without the prompt never had its name.
+    expect(steps.relabel).not.toHaveBeenCalled()
+  })
+
+  it('gives the step the name of the prompt it waited for, not of one typed behind it', async () => {
+    const { manager, steps, id, pty, gate, written } = await typed()
+    manager.write(id, '\r')
+    manager.write(id, 'three\r')
+    expect(manager.lastPrompt(id)).toBe('one')
+    pty.data('\r\n> ')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
+    const own = deferred()
+    steps.start.mockImplementation(() => own.promise)
+    gate.resolve()
+    await flush()
+    expect(steps.start.mock.calls.slice(2).map((call) => call[3])).toEqual(['two'])
+    own.resolve()
+    await flush()
+    expect(written()).toEqual(['two', '\r', 'three\r'])
+    expect(manager.lastPrompt(id)).toBe('three')
+  })
+
+  it('names the step after the prompt before when the agent goes on by itself while the Enter waits', async () => {
+    const { manager, steps, id, pty, gate } = await typed()
+    manager.write(id, '\r')
+    await new Promise((r) => setTimeout(r, 1100))
+    pty.data('Reading files')
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one']])
+    gate.resolve()
+    await flush()
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one'], [id, 'two']])
+  })
+
+  it('is dropped by a Ctrl-C that comes in one piece with it', async () => {
+    const { manager, id, gate, written } = await typed()
+    manager.write(id, '\r\x03three')
+    gate.resolve()
+    await flush()
+    expect(written()).toEqual(['two', '\x03', 'three'])
+  })
+
+  // Nobody can tell from outside whether it only did that, or took the key for a yes and works.
+  it('opens as well when a pane only draws itself again, under a name that claims nothing', async () => {
+    const { manager, steps } = setup(agent('gemini', 'output'), () => {}, undefined, 1)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    await vi.waitUntil(() => manager.get(id)!.status.state === 'quiet', { timeout: 4000 })
+    manager.resize(id, 90, 30)
+    ptys[0]!.data('the same screen')
+    expect(manager.get(id)!.status).toMatchObject({ state: 'quiet', reason: 'answers what you type' })
+    await flush()
+    expect(steps.start.mock.calls[0]?.[3]).toBe('Between two prompts')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 1, { timeout: 4000 })
+  })
+
+  it('has the name of the prompt before once the agent goes on after a click', async () => {
+    const now = Date.now
+    let ahead = 0
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead)
+    onTestFinished(() => clock.mockRestore())
+    const { manager, steps, id, pty } = await typed(undefined, 1)
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
+    for (const _ of 'two') manager.write(id, '\x7f')
+    manager.write(id, '\x1b[I')
+    pty.data('the same screen')
+    await flush()
+    expect(steps.start.mock.calls.at(-1)?.[3]).toBe('Between two prompts')
+    // Only the clock moves on. A real wait can also reach the second without output that ends the step.
+    ahead = 1100
+    pty.data('Reading files')
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one']])
+  })
+
+  it('without any text belongs to the prompt before', async () => {
+    const { manager, steps, id, gate } = await typed()
+    gate.resolve()
+    await flush()
+    for (const key of ['\x7f', '\x7f', '\x7f', '\r']) manager.write(id, key)
+    expect(steps.relabel.mock.calls).toEqual([[id, 'one']])
+  })
+})
+
+describe('recording the folder when a pane opens', () => {
+  it('asks for it with the folder of an agent pane, never for a terminal', async () => {
+    const { manager, steps, calls } = setup(agent('gemini', 'output'), () => {})
+    const info = await manager.create({ agent: 'gemini', cols: 80, rows: 24, cwd: '/tmp/project' })
+    expect(steps.prepare.mock.calls).toEqual([[info.id, '/tmp/project']])
+    expect(calls).toEqual([])
+    expect(steps.release).not.toHaveBeenCalled()
+    manager.remove(info.id)
+    expect(steps.release.mock.calls).toEqual([[info.id]])
+
+    const terminal = setup(agent('shell', 'output'), () => {})
+    await terminal.manager.create({ agent: 'shell', cols: 80, rows: 24 })
+    expect(terminal.steps.prepare).not.toHaveBeenCalled()
+  })
+})
+
+describe('a snapshot that takes too long', () => {
+  it('holds only the first prompt; the next ones wait again once it is through', async () => {
+    const gate = deferred()
+    // A wide ceiling: the bound below sits between "sent at once" and "held for the whole ceiling",
+    // so a busy machine cannot fake the wait and a regression cannot hide inside the margin.
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise, 3000)
+    const info = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    const pty = ptys[0]!
+    const enters = (): number => pty.write.mock.calls.filter(([data]) => data === '\r').length
+    const endTurn = (): void => pty.data('\r\n> ')
+
+    manager.write(info.id, 'one')
+    manager.write(info.id, '\r')
+    await flush()
+    expect(enters()).toBe(0)
+    await vi.waitUntil(() => enters() === 1, { timeout: 10000 })
+    expect(steps.unprotected.mock.calls[0]?.[1]).toContain('still running after')
+    endTurn()
+    await vi.waitUntil(() => steps.end.mock.calls.length === 1)
+
+    const pressed = Date.now()
+    manager.write(info.id, 'two')
+    manager.write(info.id, '\r')
+    await vi.waitUntil(() => enters() === 2, { timeout: 10000 })
+    expect(Date.now() - pressed).toBeLessThan(1500)
+    expect(steps.unprotected.mock.calls[1]?.[1]).toContain('earlier prompt')
+    endTurn()
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
+
+    gate.resolve()
+    await flush()
+    const slow = deferred()
+    steps.start.mockImplementation(() => slow.promise)
+    manager.write(info.id, 'three')
+    manager.write(info.id, '\r')
+    await flush()
+    expect(enters()).toBe(2)
+    slow.resolve()
+    await vi.waitUntil(() => enters() === 3)
+    expect(steps.unprotected).toHaveBeenCalledTimes(2)
+  }, 30000)
+})
 
 describe('finding 8: the opening snapshot comes before submitted input', () => {
   it('holds Enter back until the step start has finished', async () => {
@@ -323,6 +755,49 @@ describe('findings 13 and 14: queued input is cancelled by removal and by Ctrl-C
   })
 })
 
+describe('a step that was opened for a prompt the agent never got', () => {
+  type Manager = InstanceType<typeof SessionManager>
+  it.each<[string, (manager: Manager, id: string, cancel: () => void) => void]>([
+    ['Ctrl-C', (manager, id) => manager.write(id, '\x03')],
+    ['a cancelled hand-over', (_, __, cancel) => cancel()],
+    ['the pane being removed', (manager, id) => manager.remove(id)],
+    ['the end of the program', () => ptys[0]!.exit()]
+  ])('does not keep the name of that prompt after %s', async (_, stop) => {
+    const gate = deferred()
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    let cancelled = false
+    manager.write(id, 'two\r', false, { cancelled: () => cancelled })
+    await flush()
+    expect(steps.start.mock.calls.map((call) => call[3])).toEqual(['two'])
+    stop(manager, id, () => { cancelled = true })
+    gate.resolve()
+    await flush()
+    manager.remove(id)
+    await flush()
+    expect(ptys[0]!.write).not.toHaveBeenCalledWith('two\r')
+    expect(steps.relabel.mock.calls).toEqual([[id, 'Between two prompts']])
+    expect(steps.relabel.mock.invocationCallOrder[0]).toBeLessThan(steps.end.mock.invocationCallOrder[0]!)
+  })
+
+  it('keeps the name when the prompt was delivered, and has that of the next one when it was not', async () => {
+    const gate = deferred()
+    const { manager, steps } = setup(agent('gemini', 'output'), () => gate.promise)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    let cancelled = false
+    manager.write(id, 'two\r', false, { cancelled: () => cancelled })
+    manager.write(id, 'three\r')
+    await flush()
+    cancelled = true
+    gate.resolve()
+    await flush()
+    expect(steps.relabel.mock.calls).toEqual([[id, 'three']])
+    manager.remove(id)
+    expect(steps.relabel).toHaveBeenCalledTimes(1)
+    expect(steps.start).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('menu keys after the hooks are known', () => {
   it('does not open a step for an Enter that is not a prompt; the awaited hook does', async () => {
     const { manager, steps } = setup(agent('claude', 'hooks'), () => {})
@@ -341,6 +816,18 @@ describe('menu keys after the hooks are known', () => {
 })
 
 describe('the first hook waits for a baseline that an Enter already started', () => {
+  it('says in the pane that a prompt waits which Claude Code already has', async () => {
+    const gate = deferred()
+    const { manager } = setup(agent('claude', 'hooks'), () => gate.promise)
+    const info = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    manager.onHook(info.id, 'SessionStart', {})
+    const first = manager.onHook(info.id, 'UserPromptSubmit', { prompt: 'build it' })
+    await vi.waitUntil(() => manager.get(info.id)!.saving === true, { timeout: 3000 })
+    gate.resolve()
+    await first
+    expect(manager.get(info.id)!.saving).toBe(false)
+  })
+
   it('holds the UserPromptSubmit answer until the opening snapshot exists', async () => {
     const gate = deferred()
     const { manager, steps } = setup(agent('claude', 'hooks'), () => gate.promise)

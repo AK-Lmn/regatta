@@ -10,6 +10,8 @@ const TIMEOUT_MS = 10_000
 const MAX_COLUMNS = 300
 const MAX_FILE_BYTES = 1024 * 1024
 const DEFAULT_LIMIT = 500
+/** How long a search without a search tool works before everything else gets a turn. */
+const SLICE_MS = 10
 const SKIP_DIRS = new Set(['.git', 'node_modules'])
 
 type RgRecord = {
@@ -27,22 +29,40 @@ interface ToolError extends Error {
   stdout?: string
 }
 
-/** Runs a search tool without a shell. Exit code 1 means "no matches", not an error. */
-function runTool(cmd: string, args: string[], root: string, env: Record<string, string>): Promise<string> {
+/**
+ * Runs a search tool without a shell and reads the matches out of what it prints. The tool is stopped as soon as there
+ * are more than `limit`: a common word in a big project prints far more than anyone gets to see. Exit code 1 means "no
+ * matches", not an error.
+ */
+function runTool(cmd: string, args: string[], root: string, env: Record<string, string>, limit: number, read: (out: string) => SearchMatch[]): Promise<SearchMatch[]> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       cmd,
       args,
       { cwd: root, env, timeout: TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024 },
       (err, stdout) => {
-        if (err) {
-          const toolErr = err as ToolError
-          if (toolErr.code === 1) return resolve(typeof toolErr.stdout === 'string' ? toolErr.stdout : '')
-          return reject(err)
-        }
-        resolve(stdout)
+        if (enough) return resolve(enough)
+        if (err && (err as ToolError).code !== 1) return reject(err)
+        resolve(read(stdout))
       }
     )
+    let enough: SearchMatch[] | null = null
+    let out = ''
+    let lines = 0
+    let lookAt = limit
+    child.stdout?.on('data', (chunk: string) => {
+      if (enough) return
+      out += chunk
+      lines += chunk.split('\n').length - 1
+      if (lines <= lookAt) return
+      // Not every line is a match, so what is there is read again each time as many lines more have come.
+      const matches = read(out)
+      if (matches.length > limit) {
+        enough = matches
+        child.kill()
+      }
+      lookAt = lines * 2
+    })
   })
 }
 
@@ -71,13 +91,30 @@ function posix(path: string): string {
   return path.split(sep).join('/').replace(/^\.\//, '')
 }
 
+/** Converts a tool's zero-based UTF-8 byte offset to a one-based JavaScript string column. */
+function characterColumn(line: string, byteOffset: number): number {
+  if (!Number.isFinite(byteOffset) || byteOffset <= 0) return 1
+  return Buffer.from(line, 'utf8').subarray(0, byteOffset).toString('utf8').length + 1
+}
+
+/** Keeps the match in the displayed window instead of always keeping the line prefix. */
+function clipLine(line: string, column: number): string {
+  if (line.length <= MAX_COLUMNS) return line
+  const start = Math.max(0, Math.min(column - 1 - Math.floor(MAX_COLUMNS / 2), line.length - MAX_COLUMNS))
+  return line.slice(start, start + MAX_COLUMNS)
+}
+
 async function searchRg(rg: string, root: string, query: SearchQuery, env: Record<string, string>): Promise<SearchResult> {
   const limit = query.limit ?? DEFAULT_LIMIT
   const args = ['--json', '--max-columns', String(MAX_COLUMNS), '--glob', '!node_modules', '--glob', '!.git']
   if (!query.regex) args.push('--fixed-strings')
   if (!query.caseSensitive) args.push('--ignore-case')
   args.push('--', query.text, '.')
-  const out = await runTool(rg, args, root, env)
+  const matches = await runTool(rg, args, root, env, limit, parseRgOutput)
+  return { matches: matches.slice(0, limit), truncated: matches.length > limit, engine: 'rg' }
+}
+
+function parseRgOutput(out: string): SearchMatch[] {
   const matches: SearchMatch[] = []
   for (const line of out.split('\n')) {
     if (!line.trim()) continue
@@ -90,47 +127,57 @@ async function searchRg(rg: string, root: string, query: SearchQuery, env: Recor
     if (record.type !== 'match' || !record.data) continue
     const data = record.data
     const sub = data.submatches?.[0]
-    const subText = sub?.match?.text ?? ''
     const lineText = (data.lines?.text ?? '').replace(/[\r\n]+$/, '')
-    const text = lineText.slice(0, MAX_COLUMNS)
-    const found = subText ? text.indexOf(subText) : -1
-    const column = (found >= 0 ? found : Number(sub?.start ?? 0)) + 1
+    const column = characterColumn(lineText, Number(sub?.start ?? 0))
+    const text = clipLine(lineText, column)
     matches.push({ path: posix(data.path?.text ?? ''), line: Number(data.line_number ?? 0), column, text })
   }
-  return { matches: matches.slice(0, limit), truncated: matches.length > limit, engine: 'rg' }
+  return matches
 }
 
 async function searchGitGrep(root: string, query: SearchQuery, env: Record<string, string>): Promise<SearchResult> {
   const limit = query.limit ?? DEFAULT_LIMIT
-  const args = ['grep', '-n', '--column', '-I', '--untracked', '--exclude-standard']
-  if (!query.regex) args.push('-F')
+  // NUL after the path, line and column: names come as they are, and text that looks like a position stays text.
+  const args = ['grep', '-z', '-n', '--column', '--no-color', '-I', '--untracked', '--exclude-standard']
+  args.push(query.regex ? '-P' : '-F')
   if (!query.caseSensitive) args.push('-i')
   args.push('-e', query.text, '--', ':(exclude,glob)**/node_modules/**')
-  const out = await runTool('git', args, root, withoutRepoRouting(env))
-  const matches: SearchMatch[] = []
-  for (const line of out.split('\n')) {
-    if (!line) continue
-    const m = /^(.+):(\d+):(\d+):([\s\S]*)$/.exec(line)
-    if (!m) continue
-    matches.push({
-      path: posix(m[1] ?? ''),
-      line: Number(m[2]),
-      column: Number(m[3]),
-      text: (m[4] ?? '').slice(0, MAX_COLUMNS)
-    })
-  }
+  const matches = await runTool('git', args, root, withoutRepoRouting(env), limit, parseGitGrepOutput)
   return { matches: matches.slice(0, limit), truncated: matches.length > limit, engine: 'git-grep' }
 }
 
+/**
+ * Reads git grep's fields in order. The path ends at NUL, so even a newline inside it is only text.
+ * A match is one line of the file, so the newline after its text is the end of the record.
+ */
+function parseGitGrepOutput(out: string): SearchMatch[] {
+  const matches: SearchMatch[] = []
+  let at = 0
+  while (at < out.length) {
+    const pathEnd = out.indexOf('\0', at)
+    if (pathEnd < 0) break
+    const lineEnd = out.indexOf('\0', pathEnd + 1)
+    if (lineEnd < 0) break
+    const columnEnd = out.indexOf('\0', lineEnd + 1)
+    if (columnEnd < 0) break
+    const textEnd = out.indexOf('\n', columnEnd + 1)
+    const end = textEnd < 0 ? out.length : textEnd
+    const lineText = out.slice(columnEnd + 1, end)
+    const column = characterColumn(lineText, Number(out.slice(lineEnd + 1, columnEnd)) - 1)
+    matches.push({
+      path: posix(out.slice(at, pathEnd)),
+      line: Number(out.slice(pathEnd + 1, lineEnd)),
+      column,
+      text: clipLine(lineText, column)
+    })
+    at = end + 1
+  }
+  return matches
+}
+
 /** Column of the first match of query in line, or null when the line does not match. */
-function firstMatchColumn(line: string, query: SearchQuery): number | null {
-  if (query.regex) {
-    let re: RegExp
-    try {
-      re = new RegExp(query.text, query.caseSensitive ? '' : 'i')
-    } catch {
-      return null
-    }
+function firstMatchColumn(line: string, query: SearchQuery, re: RegExp | null): number | null {
+  if (re) {
     const m = re.exec(line)
     return m ? m.index + 1 : null
   }
@@ -157,7 +204,8 @@ function isTextFile(full: string): boolean {
   return !head.includes(0)
 }
 
-function walk(root: string, visit: (path: string) => void): void {
+/** The files under `root`, folder by folder in the order of their names. */
+function* walk(root: string): Generator<string> {
   let entries
   try {
     entries = readdirSync(root, { withFileTypes: true })
@@ -168,37 +216,43 @@ function walk(root: string, visit: (path: string) => void): void {
   for (const entry of entries) {
     if (SKIP_DIRS.has(entry.name) || entry.isSymbolicLink()) continue
     const full = join(root, entry.name)
-    if (entry.isDirectory()) walk(full, visit)
-    else if (entry.isFile()) visit(full)
+    if (entry.isDirectory()) yield* walk(full)
+    else if (entry.isFile()) yield full
   }
 }
 
-function searchNode(root: string, query: SearchQuery): SearchResult {
+async function searchNode(root: string, query: SearchQuery): Promise<SearchResult> {
   const limit = query.limit ?? DEFAULT_LIMIT
   const matches: SearchMatch[] = []
-  let truncated = false
-  walk(root, (full) => {
-    if (truncated) return
-    if (!isTextFile(full)) return
+  // Compile before walking so a bad pattern reaches Find even in an empty folder.
+  const re = query.regex ? new RegExp(query.text, query.caseSensitive ? '' : 'i') : null
+  let pauseAt = performance.now() + SLICE_MS
+  for (const full of walk(root)) {
+    // The panes and the window share this process, so they get their turn in between.
+    if (performance.now() >= pauseAt) {
+      await new Promise((resolve) => setImmediate(resolve))
+      pauseAt = performance.now() + SLICE_MS
+    }
+    if (!isTextFile(full)) continue
     let text: string
     try {
       text = readFileSync(full, 'utf8')
     } catch {
-      return
+      continue
     }
     const path = posix(relative(root, full))
     const lines = text.split(/\r?\n/)
+    // A final newline ends the last line; what follows it is not another one.
+    if (lines[lines.length - 1] === '') lines.pop()
     for (let i = 0; i < lines.length; i++) {
-      const column = firstMatchColumn(lines[i] ?? '', query)
+      const lineText = lines[i] ?? ''
+      const column = firstMatchColumn(lineText, query, re)
       if (column == null) continue
-      matches.push({ path, line: i + 1, column, text: (lines[i] ?? '').slice(0, MAX_COLUMNS) })
-      if (matches.length >= limit) {
-        truncated = true
-        return
-      }
+      matches.push({ path, line: i + 1, column, text: clipLine(lineText, column) })
+      if (matches.length > limit) return { matches: matches.slice(0, limit), truncated: true, engine: 'node' }
     }
-  })
-  return { matches: matches.slice(0, limit), truncated, engine: 'node' }
+  }
+  return { matches, truncated: false, engine: 'node' }
 }
 
 /** Searches every text file under `root`. */
@@ -212,7 +266,8 @@ export async function runSearch(root: string, query: SearchQuery, env: Record<st
     try {
       return await searchGitGrep(root, query, env)
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return searchNode(root, query)
+      // No git, or a git built without Perl patterns.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT' || /Perl-compatible/.test(String(err))) return searchNode(root, query)
       throw err
     }
   }

@@ -6,7 +6,7 @@ import { Plus, Sparkles } from 'lucide-react'
 import type { Skill } from '@shared/chat'
 import { useChat } from '../../store/chat'
 import { useSkills } from '../../store/skills'
-import { Button, cx } from '../../components/ui'
+import { Button } from '../../components/ui'
 import { SkillEditor } from './skills/SkillEditor'
 import { ImportSkills } from './skills/ImportSkills'
 
@@ -72,7 +72,15 @@ export function SkillsSection(): React.JSX.Element {
           <Sparkles size={13} />
           Copy from Claude Code
         </Button>
-        <Button variant="accent" size="sm" data-testid="skills-new" onClick={() => setEditing('new')} className="shrink-0">
+        {/* An open editor can hold text that is not saved, so it is closed first. */}
+        <Button
+          variant="accent"
+          size="sm"
+          data-testid="skills-new"
+          disabled={editing !== null}
+          onClick={() => setEditing('new')}
+          className="shrink-0"
+        >
           <Plus size={13} />
           New skill
         </Button>

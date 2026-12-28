@@ -6,7 +6,7 @@ Regatta is a macOS desktop app I built with Electron, React, TypeScript, and `no
 
 ## Download and Try It
 
-* **Download macOS Release (v0.1.1 DMG & ZIP):** [https://github.com/draarivpatel-ui/regatta/releases/tag/v0.1.1](https://github.com/draarivpatel-ui/regatta/releases/tag/v0.1.1)
+* **Download macOS Release (v0.1.7 DMG & ZIP):** [https://github.com/draarivpatel-ui/regatta/releases/tag/v0.1.7](https://github.com/draarivpatel-ui/regatta/releases/tag/v0.1.7)
 * **Video Walkthrough:** [https://aariv.xyz/regatta/docs/demo-720p.mp4](https://aariv.xyz/regatta/docs/demo-720p.mp4)
 
 ### Opening the Downloaded App on macOS
@@ -40,7 +40,7 @@ So I built Regatta around two main ideas: a live multi-pane terminal grid that t
 ## What Is Inside
 
 * **Multi-pane terminal grid (`1` to `16` panes):** Real PTY terminals (`@lydell/node-pty` + `@xterm/xterm`) with a layout picker, a Fleet sidebar that groups panes by what they need (`Waiting on you`, `Working`, `Quiet`, `Ready for a prompt`, `Finished`), and a cross-project Inbox.
-* **Worktree Heats and Checkpoints:** Spin up 2 to 4 isolated git worktrees to test different approaches on the same task, run your project's test/lint commands against each lane, and only fast-forward merge when your branch hasn't moved and checks pass.
+* **Worktree Heats and Checkpoints:** Spin up 2 to 4 isolated git worktrees to test different approaches on the same task, run your project's test/lint commands against each lane, and merge the winning lane. If your branch has advanced, Regatta builds the merge in a temporary worktree first. It stops if the branch changes after you ask to merge. Checkpoints roll back a single agent step, also one from a closed pane or from before a restart: files you or a later step changed since are kept.
 * **Non-destructive Worktree Trash (`.regatta-trash`):** Instead of running `rm -rf` on finished worktrees, Regatta saves unmerged commits under `refs/regatta/discarded/*`, checks `lsof` so it never moves or empties a directory with an open process, and keeps trashed worktrees in `Settings > Storage` until you explicitly empty them.
 * **Built-in Git, Files, Find, and Preview panels:** Inspect diffs, search files, and preview a local dev server beside your terminal panes. The Git panel runs git with an empty hooks folder (`-c core.hooksPath=...`) and every remote protocol switched off (`GIT_ALLOW_PROTOCOL`), so background status checks never trigger unexpected hooks or contact remotes.
 
@@ -48,7 +48,7 @@ So I built Regatta around two main ideas: a live multi-pane terminal grid that t
 
 ## Building and Running from Source
 
-You need macOS on Apple Silicon (Intel is untested), Node.js 22.12 or newer, and `git`.
+You need macOS on Apple Silicon (Intel is untested), Node.js 22 (22.22.2 or newer) or 24.15 or newer, and `git`.
 
 ```sh
 git clone https://github.com/draarivpatel-ui/regatta.git
@@ -57,13 +57,15 @@ npm ci
 npm run dev
 ```
 
+Quit an installed Regatta first: both use the same app data, so only one of them can be open. [CONTRIBUTING.md](CONTRIBUTING.md) says how to have both open.
+
 Other scripts in `package.json`:
 
 ```sh
 npm test        # run unit tests with Vitest
 npm run check   # run TypeScript typecheck + unit tests
 npm run e2e     # build and run the Playwright Electron end-to-end test suite
-npm run dist    # package dist/Regatta-0.1.1-arm64.dmg and .zip via electron-builder
+npm run dist    # package dist/Regatta-0.1.7-arm64.dmg and .zip via electron-builder
 ```
 
 ## Repository Layout

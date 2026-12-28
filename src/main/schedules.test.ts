@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { nextRunAfter } from '../shared/schedules'
 import type { NewSchedule } from '../shared/schedules'
 import { ScheduleEngine } from './schedules'
@@ -178,6 +178,66 @@ describe('next run on save', () => {
 })
 
 describe('running', () => {
+  it('keeps a new daily time saved while an older flow is starting', async () => {
+    vi.useFakeTimers()
+    let now = new Date(2026, 5, 15, 8, 0).getTime()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const engine = track(new ScheduleEngine({
+      dataDir: tempDir(),
+      now: () => now,
+      runCrew: async () => ({ conversationId: 'unused' }),
+      runFlow: async () => {
+        await gate
+        return { flowRunId: 'slow' }
+      },
+      emit: () => undefined
+    }))
+    const first = engine.save(crewSchedule({ target: { kind: 'flow', flowId: 'build' } }))[0]!
+    now = first.nextRunAt!
+    engine.start()
+    const edited = engine.save({ ...first, every: { kind: 'daily', time: '09:31' } })[0]!
+    now += 65_000
+    release()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(engine.list()[0]?.runs[0]?.flowRunId).toBe('slow')
+    expect(engine.list()[0]?.nextRunAt).toBe(edited.nextRunAt)
+  })
+
+  it.each(['disabled', 'rescheduled', 'clock moved back', 'already started', 'engine stopped'])(
+    'rechecks a queued schedule after a slow start when %s',
+    async (change) => {
+      vi.useFakeTimers()
+      let now = 1_700_000_000_000
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const runFlow = vi.fn(async () => ({ flowRunId: 'run' }))
+      const engine = track(new ScheduleEngine({
+        dataDir: tempDir(),
+        now: () => now,
+        runCrew: async () => {
+          await gate
+          return { conversationId: 'slow' }
+        },
+        runFlow,
+        emit: () => undefined
+      }))
+      const hourly = crewSchedule({ every: { kind: 'hours', hours: 1 } })
+      engine.save(hourly)
+      const queued = engine.save({ ...hourly, target: { kind: 'flow', flowId: 'next' } })[1]!
+      now += 3_600_000
+      engine.start()
+      if (change === 'disabled') engine.save({ ...queued, enabled: false })
+      if (change === 'rescheduled') engine.save({ ...queued, every: { kind: 'hours', hours: 2 } })
+      if (change === 'clock moved back') now -= 60_000
+      if (change === 'already started') await vi.advanceTimersByTimeAsync(30_000)
+      if (change === 'engine stopped') engine.stop()
+      release()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(runFlow).toHaveBeenCalledTimes(change === 'already started' ? 1 : 0)
+    }
+  )
+
   it('runs due schedules and moves nextRunAt forward', async () => {
     const start = 1_700_000_000_000
     const h = harness(tempDir(), start)
@@ -261,12 +321,24 @@ describe('running', () => {
 
   it('runNow leaves nextRunAt alone', async () => {
     const h = harness(tempDir())
-    const created = h.engine.save(crewSchedule())
+    const created = h.engine.save(crewSchedule({ every: { kind: 'hours', hours: 1 } }))
+    h.setNow(h.now() + 30 * 60_000)
     const before = created[0]!.nextRunAt
     const after = await h.engine.runNow(created[0]!.id)
     expect(h.crewCalls).toHaveLength(1)
     expect(after[0]!.nextRunAt).toBe(before)
     expect(after[0]!.runs[0]!.note).toBe('Started a conversation')
+  })
+
+  it('runNow on an overdue schedule counts as the missed run', async () => {
+    const h = harness(tempDir())
+    const created = h.engine.save(crewSchedule({ every: { kind: 'hours', hours: 1 } }))
+    h.setNow(h.now() + 90 * 60_000)
+    const after = await h.engine.runNow(created[0]!.id)
+    expect(after[0]!.nextRunAt).toBeGreaterThan(h.now())
+    h.engine.start()
+    await flush(20)
+    expect(h.crewCalls).toHaveLength(1)
   })
 
   it('runNow on an unknown id throws', async () => {
@@ -325,6 +397,20 @@ describe('running', () => {
 })
 
 describe('persistence', () => {
+  it('reports a failed disable or deletion and keeps showing what will run after restart', () => {
+    const dir = tempDir()
+    const { engine } = harness(dir)
+    const saved = engine.save(crewSchedule())
+    const id = saved[0]!.id
+    mkdirSync(join(dir, `schedules.json.tmp-${process.pid}`))
+
+    expect(() => engine.save(crewSchedule({ id, enabled: false }))).toThrow()
+    expect(engine.list()).toEqual(saved)
+    expect(() => engine.remove(id)).toThrow()
+    expect(engine.list()).toEqual(saved)
+    expect(harness(dir).engine.list()).toEqual(saved)
+  })
+
   it('reloads from disk and writes atomically', async () => {
     const dataDir = tempDir()
     const first = harness(dataDir)

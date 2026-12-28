@@ -2,6 +2,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { AgentKind } from '../../shared/types'
+import { promptArg } from '../chat/args'
 import { supervise } from './procgroup'
 import type { GroupSupervisor } from './procgroup'
 
@@ -14,7 +15,8 @@ export interface RunOptions {
   env: Record<string, string>
   allowCommands: boolean
   onActivity: (line: string) => void
-  onTokens: (total: number) => void
+  /** The tokens used so far. `final` is true for the count an agent gives with its finished work. */
+  onTokens: (total: number, final?: boolean) => void
   /** Told about each command the agent ran. */
   onCommand?: (c: { command: string; failed: boolean; output: string }) => void
 }
@@ -43,6 +45,8 @@ export interface ParsedCommand {
 
 const ANSI_REGEX = /[\u001b\u009b][[\]()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g
 const TOKENS_LINE_REGEX = /tokens:\s*(\d+)/i
+/** A line that is only a count, unlike a diagnostic such as `max_tokens: 8192`. */
+const TOKENS_ONLY_REGEX = /^\s*tokens:\s*(\d+)\s*$/i
 const FAKE_COMMAND_REGEX = /^ran:\s*(.+?)\s*\(exit\s+(-?\d+)\)(?:\s(.*))?$/
 const MAX_COMMAND_OUTPUT = 4096
 
@@ -113,10 +117,21 @@ function parseClaudeBlock(
   return undefined
 }
 
+/** Input, output and cache writes. Cache reads do not count, here or in Usage. */
+function claudeTokens(usage: Record<string, unknown>): number {
+  const count = (key: string): number => (typeof usage[key] === 'number' ? usage[key] : 0)
+  return count('input_tokens') + count('output_tokens') + count('cache_creation_input_tokens')
+}
+
+/**
+ * `replies` collects the tokens of each reply by its message id, for a count while the run goes on: a reply
+ * comes as several lines with the same id. The result line at the end has the total.
+ */
 function parseClaudeStreamJson(
   line: string,
-  pendingBash?: Map<string, string>
-): { activity?: string; tokens?: number; commands?: ParsedCommand[] } {
+  pendingBash?: Map<string, string>,
+  replies?: Map<string, number>
+): { activity?: string; tokens?: number; final?: boolean; commands?: ParsedCommand[] } {
   try {
     const data = JSON.parse(line)
     const commands: ParsedCommand[] = []
@@ -135,17 +150,18 @@ function parseClaudeStreamJson(
     }
 
     let tokens: number | undefined
-    if (data.type === 'result' && data.usage) {
-      const input = data.usage.input_tokens ?? 0
-      const output = data.usage.output_tokens ?? 0
-      const cacheRead = data.usage.cache_read_input_tokens ?? 0
-      const cacheWrite = data.usage.cache_creation_input_tokens ?? 0
-      tokens = input + output + cacheRead + cacheWrite
+    const final = data.type === 'result'
+    if (final && data.usage) tokens = claudeTokens(data.usage)
+    else if (replies && data.type === 'assistant' && data.message?.usage && typeof data.message.id === 'string') {
+      const id: string = data.message.id
+      replies.set(id, Math.max(replies.get(id) ?? 0, claudeTokens(data.message.usage)))
+      tokens = [...replies.values()].reduce((sum, count) => sum + count, 0)
     }
 
-    const out: { activity?: string; tokens?: number; commands?: ParsedCommand[] } = {}
+    const out: { activity?: string; tokens?: number; final?: boolean; commands?: ParsedCommand[] } = {}
     if (activity) out.activity = activity
     if (tokens !== undefined) out.tokens = tokens
+    if (tokens !== undefined && final) out.final = true
     if (commands.length > 0) out.commands = commands
     return out
   } catch {
@@ -153,7 +169,7 @@ function parseClaudeStreamJson(
   return {}
 }
 
-function parseCodexJson(line: string): { activity?: string; tokens?: number; command?: ParsedCommand } {
+function parseCodexJson(line: string): { activity?: string; tokens?: number; final?: boolean; command?: ParsedCommand } {
   try {
     const data = JSON.parse(line)
     if (data.type === 'item.completed' && data.item && typeof data.item === 'object') {
@@ -181,7 +197,7 @@ function parseCodexJson(line: string): { activity?: string; tokens?: number; com
       const usage = data.usage as Record<string, unknown>
       const input = typeof usage['input_tokens'] === 'number' && Number.isFinite(usage['input_tokens']) ? usage['input_tokens'] : 0
       const output = typeof usage['output_tokens'] === 'number' && Number.isFinite(usage['output_tokens']) ? usage['output_tokens'] : 0
-      return { tokens: input + output }
+      return { tokens: input + output, final: true }
     }
     if (data.message) {
       return { activity: String(data.message).trim() }
@@ -219,29 +235,29 @@ export function headlessArgs(agent: AgentKind, prompt: string, cwd: string, allo
   switch (agent) {
     case 'claude': {
       const permMode = allowCommands ? 'bypassPermissions' : 'acceptEdits'
-      return ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', permMode]
+      return ['-p', promptArg(prompt), '--output-format', 'stream-json', '--verbose', '--permission-mode', permMode]
     }
     case 'codex': {
       const args = ['exec', '--json', '-s', 'workspace-write']
       if (allowCommands) args.push('--approve-for-me')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'grok': {
       const args = ['--cwd', cwd]
       if (allowCommands) args.push('--always-approve')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'opencode': {
       const args = ['run', '--dir', cwd]
       if (allowCommands) args.push('--auto')
-      args.push(prompt)
+      args.push(promptArg(prompt))
       return args
     }
     case 'gemini': {
       const approvalMode = allowCommands ? 'yolo' : 'auto_edit'
-      return ['-p', prompt, '--approval-mode', approvalMode]
+      return ['-p', promptArg(prompt), '--approval-mode', approvalMode]
     }
     case 'fake': {
       return ['--headless', prompt]
@@ -271,10 +287,14 @@ export function runAgent(opts: RunOptions): RunHandle {
 
   let stopped = false
   let tokens: number | null = null
+  /** A plain count among the diagnostics, used at the end when the JSON stream gave none. */
+  let diagnosticTokens: number | null = null
   let child: ChildProcess | null = null
   let group: GroupSupervisor | null = null
   const pendingBash = new Map<string, string>()
-  const startTime = Date.now()
+  const replies = new Map<string, number>()
+  const startTime = performance.now()
+  const elapsed = (): number => Math.round(performance.now() - startTime)
 
   const donePromise = new Promise<RunResult>((resolve) => {
     child = spawn(command, args, {
@@ -288,7 +308,7 @@ export function runAgent(opts: RunOptions): RunHandle {
 
     const handleLine = (line: string, stream: 'stdout' | 'stderr') => {
       if (agent === 'claude' && stream === 'stdout') {
-        const parsed = parseClaudeStreamJson(line, pendingBash)
+        const parsed = parseClaudeStreamJson(line, pendingBash, replies)
         if (parsed.activity) {
           const cleaned = cleanLine(parsed.activity)
           if (cleaned) onActivity(cleaned)
@@ -296,9 +316,9 @@ export function runAgent(opts: RunOptions): RunHandle {
         if (parsed.commands && onCommand) {
           for (const cmd of parsed.commands) onCommand(cmd)
         }
-        if (parsed.tokens != null && parsed.tokens !== tokens) {
+        if (parsed.tokens != null && (parsed.final || parsed.tokens !== tokens)) {
           tokens = parsed.tokens
-          onTokens(tokens)
+          onTokens(tokens, parsed.final ?? false)
         }
         return
       }
@@ -314,8 +334,18 @@ export function runAgent(opts: RunOptions): RunHandle {
         }
         if (parsed.tokens != null && parsed.tokens !== tokens) {
           tokens = parsed.tokens
-          onTokens(tokens)
+          // `codex exec` runs one turn and counts it once, when the turn is over.
+          onTokens(tokens, parsed.final ?? false)
         }
+        return
+      }
+
+      // These agents report commands only on their JSON stream, and usage too unless it gave none.
+      if (agent === 'claude' || agent === 'codex') {
+        const only = line.match(TOKENS_ONLY_REGEX)
+        if (only) diagnosticTokens = Number(only[1])
+        const cleaned = cleanLine(line)
+        if (cleaned) onActivity(cleaned)
         return
       }
 
@@ -337,9 +367,12 @@ export function runAgent(opts: RunOptions): RunHandle {
       if (cleaned) onActivity(cleaned)
     }
 
+    // Decoded by the stream, which keeps a letter whole when its bytes arrive in two chunks.
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
     let stdoutBuffer = ''
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuffer += chunk.toString('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      stdoutBuffer += chunk
       let newlineIndex
       while ((newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
         const line = stdoutBuffer.slice(0, newlineIndex)
@@ -349,8 +382,8 @@ export function runAgent(opts: RunOptions): RunHandle {
     })
 
     let stderrBuffer = ''
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuffer += chunk.toString('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+      stderrBuffer += chunk
       let newlineIndex
       while ((newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
         const line = stderrBuffer.slice(0, newlineIndex)
@@ -361,14 +394,19 @@ export function runAgent(opts: RunOptions): RunHandle {
 
     child.on('error', (err) => {
       onActivity(`Spawn error: ${err.message}`)
-      resolve({ exitCode: null, durationMs: Date.now() - startTime, tokens, stopped })
+      resolve({ exitCode: null, durationMs: elapsed(), tokens, stopped })
     })
 
     // Done only once the agent and every process of its group are gone.
     void group.done.then((code) => {
       if (stdoutBuffer) handleLine(stdoutBuffer, 'stdout')
       if (stderrBuffer) handleLine(stderrBuffer, 'stderr')
-      resolve({ exitCode: code, durationMs: Date.now() - startTime, tokens, stopped, ...(group?.stuck ? { stuck: true } : {}) })
+      // Not earlier: a budget cannot take back a count that turns out to be too high.
+      if (tokens === null && diagnosticTokens !== null) {
+        tokens = diagnosticTokens
+        onTokens(tokens, true)
+      }
+      resolve({ exitCode: code, durationMs: elapsed(), tokens, stopped, ...(group?.stuck ? { stuck: true } : {}) })
     })
   })
 

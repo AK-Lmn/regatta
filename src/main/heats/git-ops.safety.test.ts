@@ -8,6 +8,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
+import { supportsRelativeWorktrees } from '../../../test/git-features'
 import {
   addDetachedWorktree,
   addWorktree,
@@ -27,7 +28,6 @@ import {
   safeRefName,
   provideModules,
   readModulesClone,
-  readSetupLink,
   removeOwnedWorktree,
   sameWorktree,
   setGitOpsHooksSandbox,
@@ -685,13 +685,6 @@ describe('a node_modules the project tracks itself', () => {
   }, 30000)
 })
 
-async function kept(record: OwnedWorktree, reasonPart: string): Promise<void> {
-  const result = await removeOwnedWorktree(record)
-  expect(result.status).toBe('kept')
-  expect(result.reason).toContain(reasonPart)
-  expect(existsSync(record.path)).toBe(true)
-}
-
 /** A fingerprint of a whole folder: names, file contents and link targets. */
 function treeHash(root: string): string {
   const hash = createHash('sha1')
@@ -980,6 +973,50 @@ describe('provideModules (round 9)', () => {
       expect(readdirSync(join(path, 'node_modules'))).toEqual(['mine.txt'])
       expect(readdirSync(join(path, '..')).filter((name) => name.startsWith('.regatta-tmp'))).toEqual([])
     }, 60000)
+  }
+})
+
+describe('checking the ref format before cleanup', () => {
+  for (const [answer, command, readable] of [
+    ['Git before 2.44', 'echo --show-ref-format', true],
+    ['reftable', 'echo reftable', false],
+    ['no output', 'exit 0', false],
+    ['a failed probe', 'echo files; exit 1', false]
+  ] as const) {
+    it(`protects both worktree and branch history with ${answer}`, async () => {
+      const { repo, path, record } = await lanePair()
+      const branch = 'regatta/finished'
+      const tip = lane(repo, { 'finished.txt': 'done\n' }, branch)
+      sh(['checkout', '-q', '--detach'], path)
+      const detached = commit(path, { 'detached.txt': 'mine\n' })
+      sh(['checkout', '-q', 'regatta/heat-x-claude'], path)
+
+      const bin = temp('regatta-ref-format-')
+      const real = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
+      writeFileSync(join(bin, 'git'), `#!/bin/sh
+case "$*" in
+  *" rev-parse --show-ref-format") ${command}; exit 0 ;;
+esac
+exec "${real}" "$@"
+`, { mode: 0o755 })
+      const saved = process.env['PATH']
+      process.env['PATH'] = `${bin}:${saved}`
+      try {
+        const retired = await removeOwnedWorktree(record)
+        const removed = await deleteOwnedBranch(repo, branch, tip)
+        expect(retired.status).toBe(readable ? 'trashed' : 'kept')
+        expect(removed.deleted).toBe(readable)
+        if (readable) {
+          expect(sh(['rev-list', retired.keepRef!], repo)).toContain(detached)
+          expect(sh(['rev-list', removed.parked!], repo)).toContain(tip)
+        } else {
+          expect(existsSync(path)).toBe(true)
+          expect(sh(['rev-parse', branch], repo).trim()).toBe(tip)
+        }
+      } finally {
+        process.env['PATH'] = saved
+      }
+    }, 30000)
   }
 })
 
@@ -1275,8 +1312,9 @@ describe('worktree identity across a reboot', () => {
 })
 
 describe('worktree identity with relative paths', () => {
-  it('reads a gitdir written relative to the worktree', async () => {
+  it('reads a gitdir written relative to the worktree', async (ctx) => {
     const repo = makeRepo()
+    if (!supportsRelativeWorktrees(repo)) ctx.skip()
     sh(['config', 'worktree.useRelativePaths', 'true'], repo)
     const dir = temp('regatta-safety-wt-')
     const path = join(dir, 'lane')
@@ -1978,3 +2016,39 @@ describe('preservation and removal never run user hooks, while merge and worktre
 
 
 
+
+describe('merging a repository inside the change', () => {
+  function innerRepo(cwd: string, name: string): void {
+    mkdirSync(join(cwd, name))
+    sh(['init', '-q', '-b', 'main'], join(cwd, name))
+    writeFileSync(join(cwd, name, 'work.js'), 'the work\n')
+    sh(['add', '.'], join(cwd, name))
+    sh([...IDENTITY, 'commit', '-q', '-m', 'inner'], join(cwd, name))
+  }
+
+  it('is refused when only a pointer to it would arrive', async () => {
+    const repo = makeRepo()
+    const worktree = join(temp('regatta-inner-'), 'tree')
+    sh(['worktree', 'add', '-q', '-b', 'work', worktree], repo)
+    innerRepo(worktree, 'lib')
+    sh(['add', '.'], worktree)
+    sh([...IDENTITY, 'commit', '-q', '-m', 'with lib'], worktree)
+    const before = await headSha(repo)
+    await expect(mergeIntoCurrentBranch(repo, await headSha(worktree), 'merge', await captureTarget(repo))).rejects.toThrow(
+      /lib is a git repository of its own/
+    )
+    expect(await headSha(repo)).toBe(before)
+  })
+
+  it('goes through when it is a submodule', async () => {
+    const repo = makeRepo()
+    const worktree = join(temp('regatta-inner-'), 'tree')
+    sh(['worktree', 'add', '-q', '-b', 'work', worktree], repo)
+    innerRepo(worktree, 'lib')
+    writeFileSync(join(worktree, '.gitmodules'), '[submodule "lib"]\n\tpath = lib\n\turl = https://example.invalid/lib.git\n')
+    sh(['add', '.'], worktree)
+    sh([...IDENTITY, 'commit', '-q', '-m', 'with lib'], worktree)
+    const outcome = await mergeIntoCurrentBranch(repo, await headSha(worktree), 'merge', await captureTarget(repo))
+    expect(outcome.fastForward).toBe(true)
+  })
+})

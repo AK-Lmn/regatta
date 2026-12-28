@@ -7,9 +7,10 @@
 // leave the folder locked in Checkpoints.
 
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { CheckpointStep, RollbackResult, StepFile } from '../shared/checkpoints'
+import { leftOutFiles } from '../shared/checkpoints'
+import type { CheckpointStep, LeftOutFiles, RollbackResult, StepFile } from '../shared/checkpoints'
 import type { CheckResult, CheckSpec } from '../shared/heats'
 import { isLocalUrl, SPOTFIX_AGENTS } from '../shared/spotfix'
 import type { SpotFix, SpotFixCheck, SpotFixRequest, SpotFixRound, SpotFixStatus } from '../shared/spotfix'
@@ -97,7 +98,8 @@ export interface SpotFixDeps {
     start(sessionId: string, agent: AgentKind, cwd: string, label: string): Promise<void>
     end(sessionId: string): Promise<void>
     list(sessionId: string): CheckpointStep[]
-    rollback(stepId: string): Promise<RollbackResult>
+    /** `deleteAll`: also when this deletes nearly every file of the folder. `retry`: also when it was rolled back already. */
+    rollback(stepId: string, deleteAll: boolean, retry: boolean): Promise<RollbackResult>
   }
   detectChecks: (cwd: string) => CheckSpec[]
   runChecks: (specs: CheckSpec[], cwd: string, env: Record<string, string>, opts?: { signal?: AbortSignal }) => Promise<CheckResult[]>
@@ -418,6 +420,7 @@ export class SpotFixEngine {
     runtime.stopping = false
     this.touch(fix)
 
+    const earlier = this.stepIds(sessionId)
     let result: RunResult | null = null
     try {
       // A start that throws (a refusal, a snapshot error) still runs the finally below, so the folder
@@ -461,6 +464,8 @@ export class SpotFixEngine {
         const step = this.newestStep(sessionId, fix.rounds.map((r) => r.stepId))
         round.stepId = step?.id ?? null
         round.files = step ? step.files.map((f) => ({ ...f })) : []
+        const leftOut = this.leftOutSince(sessionId, earlier)
+        if (leftOut) round.leftOut = leftOut
       }
     }
 
@@ -468,10 +473,15 @@ export class SpotFixEngine {
       this.finish(fix, 'stopped')
       return
     }
-    if (result && result.exitCode !== 0 && result.exitCode !== null) {
+    if (result?.refused) {
+      round.error = result.refused
+    } else if (result && result.exitCode === null) {
+      // No exit code: it was killed from outside, or never started.
+      round.error = `${nameOf(fix.agent)} ended before it was finished.`
+    } else if (result && result.exitCode !== 0) {
       round.error = `${nameOf(fix.agent)} exited with code ${result.exitCode}.`
     }
-    if (round.files.length === 0 && !round.error) {
+    if (round.files.length === 0 && !round.leftOut && !round.error) {
       round.error = 'The agent changed nothing.'
     }
 
@@ -486,6 +496,16 @@ export class SpotFixEngine {
       .filter((s) => !s.unprotected && !s.failed && !s.id.startsWith('notice-'))
       .sort((a, b) => b.endedAt - a.endedAt)
     return steps.find((s) => !taken.has(s.id)) ?? null
+  }
+
+  private stepIds(sessionId: string): Set<string> {
+    return new Set(this.deps.checkpoints.list(sessionId).map((s) => s.id))
+  }
+
+  /** What the round changed that is not in its step, or in no step at all when it changed nothing else. */
+  private leftOutSince(sessionId: string, earlier: Set<string>): LeftOutFiles | null {
+    const step = this.deps.checkpoints.list(sessionId).find((s) => !earlier.has(s.id))
+    return step ? leftOutFiles(step) : null
   }
 
   private finish(fix: SpotFix, status: SpotFixStatus): void {
@@ -608,7 +628,6 @@ export class SpotFixEngine {
             checkRound.checks = mapped
             if (lastAgentRound) lastAgentRound.checks = mapped
           }
-          fix.status = back
         } finally {
           if (runtime.checks === controller) runtime.checks = undefined
           checkRound.endedAt = Date.now()
@@ -618,6 +637,8 @@ export class SpotFixEngine {
             const step = this.newestStep(sessionId, fix.rounds.map((r) => r.stepId))
             checkRound.stepId = step?.id ?? null
             checkRound.files = step ? step.files.map((f) => ({ ...f })) : []
+            const leftOut = this.leftOutSince(sessionId, new Set())
+            if (leftOut) checkRound.leftOut = leftOut
           }
         }
       } catch (err: unknown) {
@@ -630,7 +651,8 @@ export class SpotFixEngine {
     this.active.add(task)
     void task.finally(() => this.active.delete(task)).catch(() => undefined)
     await task
-    if (controller.signal.aborted) fix.status = back
+    // Keep the folder busy until the checkpoint includes any edits made by the checks.
+    fix.status = back
     this.flush(fix)
     return clone(fix)
   }
@@ -642,8 +664,11 @@ export class SpotFixEngine {
    * launched (launched: false), so it changed nothing and is skipped without blocking older rounds.
    * A launched round that never got through checkpoints.end (a crash or a failed end) has unknown files,
    * so the walk stops there and older rounds are left as they are instead of being rewound underneath it.
+   * Every try looks at all rounds again, since the user may have changed something: a round that was rolled back
+   * already is only touched where its own version is back on disk.
    * A file a newer round kept (the user edited it since) is pinned: the walk also stops before the first
-   * older round that touches a pinned file.
+   * older round that touches a pinned file. It goes on once the user has changed or moved that file; an
+   * older round keeps every file that is not as that round left it.
    */
   async undo(id: string): Promise<SpotFix> {
     this.ensureLoaded()
@@ -656,11 +681,24 @@ export class SpotFixEngine {
     // Another agent changing the folder while a roll back runs would be rewritten by it (finding 4, round 2).
     this.refuseWhenOthersWork(fix.cwd)
 
-    const done = new Map<string, RollbackResult>()
-    for (const r of fix.undo ?? []) done.set(r.stepId, r)
+    // What was on disk when Undo first kept a file. A result of an older version does not have it.
+    const asked = new Map<string, string>()
+    for (const f of (fix.undo ?? []).flatMap((r) => r.files)) if (f.state) asked.set(f.path, f.state)
     // A retry rebuilds the list: an old refused entry or a duplicated attempt never carries over.
     const results: RollbackResult[] = []
-    const pinned = new Set<string>()
+    const pinned = new Map<string, string>()
+    // A kept file holds back the older rounds that changed it too, until the user has done something about it. One that
+    // is gone or changed after its part was done holds nothing back.
+    const pin = (res: RollbackResult): void => {
+      for (const f of res.files) {
+        const now = f.action === 'kept' && !f.since ? stateAt(join(fix.cwd, f.path)) : null
+        if (!now) continue
+        f.state = asked.get(f.path) ?? now
+        if (f.state === now) pinned.set(f.path, f.note)
+      }
+    }
+    /** What stays although Undo went on. */
+    const notes: string[] = []
     let stopped = ''
     let clean = true
 
@@ -678,37 +716,48 @@ export class SpotFixEngine {
         break
       }
       for (const f of pinnedTouch(round.files, pinned)) {
-        stopped = `Stopped at round ${n}: you edited ${f.path} since; older rounds were left as they are.`
+        const why = pinned.get(f.path) === 'you edited it since' ? `you edited ${f.path} since` : `it also changed ${f.path}, which was kept`
+        stopped = `Stopped at round ${n}: ${why}; older rounds were left as they are.`
         clean = false
         break
       }
       if (stopped) break
-      // A finished round whose step dropped (it changed no tracked file) has nothing to roll back.
-      if (!round.stepId) continue
-      const prior = done.get(round.stepId)
-      if (prior && !prior.refused && prior.verified) {
-        // Already rolled back by an earlier attempt; its kept files still pin older rounds.
-        for (const f of prior.files) if (f.action === 'kept') pinned.add(f.path)
-        results.push(prior)
+      // Without a step there is nothing to roll back. Going on is safe also when the round changed something
+      // that could not be recorded: a roll back keeps every file that is not as its own round left it.
+      if (!round.stepId) {
+        if (round.leftOut) {
+          const stays = round.leftOut.count === 1 ? 'It stays as it is' : 'They stay as they are'
+          notes.push(`Round ${n} changed only what Regatta could not record: ${round.leftOut.text}. ${stays}.`)
+        }
         continue
       }
-      const res = await this.deps.checkpoints.rollback(round.stepId)
+      // The card has asked before Undo, and it has no second question for a round that made nearly every file.
+      const res = await this.deps.checkpoints.rollback(round.stepId, true, true).catch((err: unknown): RollbackResult => {
+        const error = err instanceof Error ? err.message : String(err)
+        // The list of checkpoints is limited, so an old step can be gone.
+        const why = error === `Checkpoint step ${round.stepId} not found` ? 'its checkpoint is not in the list any more' : error
+        return { stepId: round.stepId!, files: [], verified: false, summary: why, refused: why, direction: 'rollback' }
+      })
       results.push(res)
       if (res.refused) {
-        stopped = `Stopped at round ${n}: ${res.refused}. Older rounds were left as they are.`
+        stopped = `Stopped at round ${n}: ${res.refused.replace(/\.$/, '')}. Older rounds were left as they are.`
         clean = false
         break
       }
-      if (!res.verified) {
+      if (res.heldBack) {
+        // Its files are pinned below, so older rounds are safe. The card stays in review: Undo again finishes it.
+        notes.push(`Round ${n}: ${res.heldBack}, then undo again.`)
+        clean = false
+      } else if (!res.verified) {
         stopped = `Stopped at round ${n}: the roll back was not verified. Older rounds were left as they are.`
         clean = false
         break
       }
-      for (const f of res.files) if (f.action === 'kept') pinned.add(f.path)
+      pin(res)
     }
 
     fix.undo = results
-    fix.undoNote = stopped || null
+    fix.undoNote = [...notes, stopped].filter(Boolean).join(' ') || null
     if (clean) fix.status = 'undone'
     this.refreshDetectedChecks(fix)
     this.flush(fix)
@@ -833,8 +882,18 @@ export class SpotFixEngine {
   }
 }
 
+/** Tells whether a file or folder was changed or replaced, without reading it. Null when it is gone. */
+function stateAt(path: string): string | null {
+  try {
+    const st = lstatSync(path)
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`
+  } catch {
+    return null
+  }
+}
+
 /** The files of a round that sit in the pinned set (a newer round kept them). */
-function pinnedTouch(files: StepFile[], pinned: Set<string>): StepFile[] {
+function pinnedTouch(files: StepFile[], pinned: Map<string, string>): StepFile[] {
   return files.filter((f) => pinned.has(f.path))
 }
 
@@ -904,6 +963,7 @@ function sanitizeRound(raw: unknown): SpotFixRound | null {
   const files = Array.isArray(r['files']) ? r['files'].map(readFile).filter((x): x is StepFile => Boolean(x)) : []
   const checks = Array.isArray(r['checks']) ? r['checks'].map(readCheck).filter((x): x is SpotFixCheck => Boolean(x)) : []
   const kind = r['kind'] === 'checks' ? 'checks' : 'round'
+  const leftOut = r['leftOut'] as Partial<LeftOutFiles> | null | undefined
   return {
     kind,
     note: typeof r['note'] === 'string' ? r['note'] : '',
@@ -914,6 +974,7 @@ function sanitizeRound(raw: unknown): SpotFixRound | null {
     startedAt: numberOr(r['startedAt'], 0),
     endedAt: typeof r['endedAt'] === 'number' ? r['endedAt'] : null,
     files,
+    ...(typeof leftOut?.text === 'string' && typeof leftOut.count === 'number' ? { leftOut: { text: leftOut.text, count: leftOut.count } } : {}),
     checks,
     ...(typeof r['error'] === 'string' ? { error: r['error'] } : {})
   }

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import type { Skill, Teammate } from '../../shared/chat'
-import { REASONING_LEVELS } from '../../shared/chat'
 import { chatArgs, teammateInstructions } from './args'
 
 describe('chatArgs', () => {
@@ -84,7 +83,13 @@ describe('chatArgs', () => {
 
     it('resumes its own session with the same sandbox flag', () => {
       expect(chatArgs('codex', { text: 'more', access: 'write', sessionId: '0199abc' })).toEqual([
-        'exec', 'resume', '0199abc', '--json', '-s', 'workspace-write', 'more'
+        'exec', '--json', '-s', 'workspace-write', 'resume', '0199abc', 'more'
+      ])
+    })
+
+    it('keeps exec options before resume on a read only turn with a model', () => {
+      expect(chatArgs('codex', { text: '- explain', access: 'read', model: 'example', sessionId: '0199abc' })).toEqual([
+        'exec', '--json', '-s', 'read-only', '--model', 'example', 'resume', '0199abc', ' - explain'
       ])
     })
 
@@ -108,7 +113,7 @@ describe('chatArgs', () => {
 
     it('adds reasoning effort before resume on a resumed turn', () => {
       expect(chatArgs('codex', { text: 'more', access: 'write', sessionId: '0199abc', reasoning: 'max' })).toEqual([
-        'exec', '-c', 'model_reasoning_effort=max', 'resume', '0199abc', '--json', '-s', 'workspace-write', 'more'
+        'exec', '-c', 'model_reasoning_effort=max', '--json', '-s', 'workspace-write', 'resume', '0199abc', 'more'
       ])
     })
   })
@@ -173,5 +178,15 @@ describe('teammateInstructions', () => {
     expect(teammateInstructions({ ...teammate, skills: ['s1', 's3', 'missing'] }, skills)).toBe(
       'You are Ada, Implementation and release review.\n\nCheck the tests before you say yes.\n\nSkills you have:\n\n## Release checklist\nRun the tests.\n\nNotes you keep:\nThe build runs on port 5173.'
     )
+  })
+})
+
+describe('a request that starts with a dash', () => {
+  it('is never a word the CLI could read as an option', () => {
+    for (const agent of ['claude', 'codex'] as const) {
+      const args = chatArgs(agent, { text: '- fix the login', access: 'read' })
+      expect(args).not.toContain('- fix the login')
+      expect(args).toContain(' - fix the login')
+    }
   })
 })

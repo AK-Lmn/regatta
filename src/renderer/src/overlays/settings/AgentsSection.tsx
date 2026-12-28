@@ -1,29 +1,20 @@
 // Settings > Agents: the CLIs found on this computer, and sign-ins per CLI.
 
 import { useState } from 'react'
-import { bridge } from '../../lib/bridge'
+import { useAgentSearch } from '../../store/agentSearch'
 import { useSessions } from '../../store/sessions'
 import { useAccounts } from '../../store/accounts'
 import { AgentBadge } from '../../components/marks'
 import { Button } from '../../components/ui'
+import { AgentSearchNews } from '../AgentSearchNews'
 import { SectionTitle } from './common'
 import { CliCard } from './agents/CliCard'
 
 export function AgentsSection(): React.JSX.Element {
   const agents = useSessions((s) => s.agents)
-  const { accounts, load } = useAccounts()
-  const [scanning, setScanning] = useState(false)
+  const { accounts, load, error } = useAccounts()
+  const { running, search } = useAgentSearch()
   const [loaded, setLoaded] = useState(false)
-
-  const rescan = (): void => {
-    setScanning(true)
-    void bridge
-      .invoke('agents:rescan')
-      .then((next) => {
-        useSessions.setState({ agents: next })
-      })
-      .finally(() => setScanning(false))
-  }
 
   if (!loaded) {
     load()
@@ -38,10 +29,11 @@ export function AgentsSection(): React.JSX.Element {
             <SectionTitle>Agents</SectionTitle>
             <p className="mt-1 text-[12.5px] text-muted">CLIs found on this computer.</p>
           </div>
-          <Button variant="subtle" size="sm" data-testid="settings-rescan" onClick={rescan} disabled={scanning}>
-            {scanning ? 'Scanning' : 'Scan again'}
+          <Button variant="subtle" size="sm" data-testid="settings-rescan" onClick={() => void search()} disabled={running}>
+            {running ? 'Scanning' : 'Scan again'}
           </Button>
         </div>
+        <AgentSearchNews className="mt-2" />
         <div className="mt-3 space-y-1.5">
           {agents.map((a) => (
             <div
@@ -65,6 +57,7 @@ export function AgentsSection(): React.JSX.Element {
       <div>
         <SectionTitle>Your sign-ins</SectionTitle>
         <p className="mt-1 text-[12.5px] text-muted">Saved sign-ins for Claude Code and Codex. Each gets its own config folder.</p>
+        {error && <p role="alert" className="mt-2 text-[12px] text-st-failed">{error}</p>}
         <CliCard cli="claude" accounts={accounts} />
         <CliCard cli="codex" accounts={accounts} />
       </div>

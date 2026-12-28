@@ -4,11 +4,10 @@ import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { AGENTS } from '../../shared/agents'
-import type { CheckSpec, CheckResult, GateResult, TestCounts } from '../../shared/heats'
+import type { CheckSpec, GateResult } from '../../shared/heats'
 import type { NightState, NightTaskRun } from '../../shared/nightwatch'
-import type { MergeResult } from '../../shared/ipc'
 import type { AgentKind, DetectedAgent } from '../../shared/types'
 import { NightWatch as RealNightWatch } from './engine'
 import { emptyTrash, listTrash } from '../heats/git-ops'
@@ -69,6 +68,8 @@ interface Scenario {
   delayMs: number
   exitCode?: number
   write?: (cwd: string) => void
+  /** What a guard says that stopped the agent. */
+  refused?: string
 }
 
 function finished(cwd: string): void {
@@ -140,7 +141,7 @@ function makeHarness(kinds: AgentKind[], plan: Partial<Record<AgentKind, Scenari
     opts.onTokens(4321)
     const clock = setTimeout(() => {
       scenario.write?.(opts.cwd)
-      finish({ exitCode: scenario.exitCode ?? 0, durationMs: Date.now() - started, tokens: 4321, stopped: false })
+      finish({ exitCode: scenario.exitCode ?? 0, durationMs: Date.now() - started, tokens: 4321, stopped: false, ...(scenario.refused ? { refused: scenario.refused } : {}) })
     }, scenario.delayMs)
     clock.unref()
     return {
@@ -161,8 +162,7 @@ function makeHarness(kinds: AgentKind[], plan: Partial<Record<AgentKind, Scenari
     run,
     emit: (state) => seen.emitted.push(state),
     worktreesDir: () => worktrees,
-    keepAwake: () => undefined,
-    now: () => seen.fakeNow
+    keepAwake: () => undefined
   })
   return { ...seen, engine }
 }
@@ -192,14 +192,6 @@ function night(harness: Harness, id: string) {
   const found = harness.engine.state().nights.find((n) => n.id === id)
   if (!found) throw new Error(`Night ${id} is not in the list`)
   return found
-}
-
-function runOf(state: NightState, runId: string): NightTaskRun {
-  for (const n of state.nights) {
-    const found = n.runs.find((r) => r.id === runId)
-    if (found) return found
-  }
-  throw new Error(`No run ${runId}`)
 }
 
 function gate(run: NightTaskRun, id: GateResult['id']): GateResult {
@@ -266,6 +258,39 @@ describe('adding and removing tasks', () => {
     expect(newEngine.state().queue).toHaveLength(1)
     expect(newEngine.state().queue[0]?.id).toBe(id)
     expect(newEngine.state().queue[0]?.prompt).toBe('second task')
+  })
+})
+
+describe('when saving the night queue fails', () => {
+  it('does not duplicate a task when the user retries adding it', () => {
+    const { engine, dataDir } = makeHarness(['claude'], {})
+    const tempFile = join(dataDir, 'nightwatch.json.tmp')
+    mkdirSync(tempFile)
+    expect(() => engine.addTask(task('first'))).toThrow()
+    rmSync(tempFile, { recursive: true })
+    expect(engine.addTask(task('first')).queue.map((t) => t.prompt)).toEqual(['first'])
+  })
+
+  it('keeps a task in its place when removal fails', () => {
+    const { engine, dataDir } = makeHarness(['claude'], {})
+    engine.addTask(task('first'))
+    const before = engine.addTask(task('second'))
+    mkdirSync(join(dataDir, 'nightwatch.json.tmp'))
+    expect(() => engine.removeTask(before.queue[0]!.id)).toThrow()
+    expect(engine.state()).toEqual(before)
+  })
+
+  it('lets the user schedule the same queue again after a failed save', async () => {
+    const { engine, dataDir, fakeNow } = makeHarness(['claude'], {})
+    const before = engine.addTask(task('first'))
+    const tempFile = join(dataDir, 'nightwatch.json.tmp')
+    mkdirSync(tempFile)
+    await expect(engine.schedule(fakeNow + 60000)).rejects.toThrow()
+    rmSync(tempFile, { recursive: true })
+    expect(engine.state()).toEqual(before)
+    const retry = await engine.schedule(fakeNow + 60000)
+    expect(retry.nights).toHaveLength(1)
+    expect(retry.nights[0]!.runs[0]!.taskId).toBe(before.queue[0]!.id)
   })
 })
 
@@ -590,7 +615,45 @@ describe('state reloads in a new engine', () => {
   }, 60000)
 })
 
+describe('a run whose agent the daily budget stopped', () => {
+  it('fails with that reason on its note', async () => {
+    const refused = 'Stopped: Claude Code passed its daily budget (1100 of 1000 tokens).'
+    const harness = makeHarness(['claude'], { claude: { delayMs: 10, exitCode: 143, write: finished, refused } })
+    harness.engine.addTask(task('too much'))
+    const { nights } = await harness.engine.schedule('now')
+    await waitFor('the night to end', () => night(harness, nights[0]!.id).status === 'finished')
+    const run = night(harness, nights[0]!.id).runs[0]!
+    expect(run.status).toBe('failed')
+    expect(run.note).toBe('Stopped: Claude Code passed its daily budget (1100 of 1000 tokens)')
+  }, 60000)
+})
+
 describe('live diff sampler', () => {
+  it('leaves no error on a run that was then measured, checked and passed', async () => {
+    let restore = (): void => undefined
+    const harness = makeHarness(['claude'], {
+      claude: {
+        delayMs: 6500,
+        write: (cwd) => {
+          restore()
+          finished(cwd)
+        }
+      }
+    })
+    harness.engine.addTask(task('measured badly'))
+    const { nights } = await harness.engine.schedule('now')
+    const run = (): NightTaskRun => night(harness, nights[0]!.id).runs[0]!
+    await waitFor('the agent to start', () => harness.runs.length === 1)
+    const index = join(sh(['rev-parse', '--absolute-git-dir'], harness.runs[0]!.cwd).trim(), 'index')
+    const good = readFileSync(index)
+    restore = () => writeFileSync(index, good)
+    writeFileSync(index, 'not an index')
+    await waitFor('the failed measurement', () => Boolean(run().error))
+    await waitFor('the night to end', () => night(harness, nights[0]!.id).status === 'finished')
+    expect(run().status).toBe('ready')
+    expect(run().error).toBeNull()
+  }, 60000)
+
   it('keeps the last good DiffStat of 7 changed files and sets run.error when the index is corrupted, then clears the error when repaired', async () => {
     const harness = makeHarness(['claude', 'codex'], {
       claude: {

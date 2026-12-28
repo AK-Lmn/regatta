@@ -8,6 +8,7 @@ import {
   FolderTree,
   GitBranch,
   Globe,
+  History,
   LayoutGrid,
   MessagesSquare,
   Moon,
@@ -51,7 +52,8 @@ export function QuickActions({ onClose }: { onClose: () => void }): React.JSX.El
     setSidebarOpen,
     sidebarOpen,
     sidebarTab,
-    setSidebarTab
+    setSidebarTab,
+    openCheckpoints
   } = useUi()
   const agents = useSessions((s) => s.agents)
   const createSession = useSessions((s) => s.createSession)
@@ -198,7 +200,7 @@ export function QuickActions({ onClose }: { onClose: () => void }): React.JSX.El
       })
     }
 
-    // Do: Open the inbox (Cmd+I), Broadcast (Cmd+B), Skipper, Night watch, Settings (Cmd+,), Change project folder, Show or hide the right sidebar
+    // Do: Open the inbox (Cmd+I), Broadcast (Cmd+B), Skipper, Night watch, Checkpoints, Settings (Cmd+,), Change project folder, Show or hide the right sidebar
     list.push({
       id: 'do-inbox',
       group: 'Do',
@@ -230,6 +232,13 @@ export function QuickActions({ onClose }: { onClose: () => void }): React.JSX.El
       run: () => openOverlay('night')
     })
     list.push({
+      id: 'do-checkpoints',
+      group: 'Do',
+      label: 'Checkpoints: roll back a step',
+      icon: <History size={15} />,
+      run: () => openCheckpoints(null)
+    })
+    list.push({
       id: 'do-settings',
       group: 'Do',
       label: 'Settings',
@@ -257,6 +266,7 @@ export function QuickActions({ onClose }: { onClose: () => void }): React.JSX.El
     agents,
     createSession,
     modKey,
+    openCheckpoints,
     openOverlay,
     pickWorkspace,
     setLayout,
