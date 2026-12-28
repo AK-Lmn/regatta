@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { DictationStatus } from '../shared/dictation'
 import { Dictation, cleanTranscript } from './dictation'
 
@@ -363,6 +363,48 @@ describe('download', () => {
     expect(status.download).toBeNull()
     expect(existsSync(join(dataDir, 'models', 'ggml-base.en.bin.part'))).toBe(false)
     expect(existsSync(join(dataDir, 'models', 'ggml-base.en.bin'))).toBe(false)
+  })
+
+  it('waits for the aborted fetch to clean up before returning', async () => {
+    let rejectRead: ((reason: Error) => void) | null = null
+    let notifyReadStarted: () => void = () => {}
+    const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
+    const fetchMock = (): Promise<Response> => Promise.resolve({
+      ok: true,
+      headers: new Headers({ 'Content-Length': String(11 * 1024 * 1024) }),
+      body: {
+        getReader: () => ({
+          read: () => new Promise<Uint8Array>((_, reject) => {
+            rejectRead = reject
+            notifyReadStarted()
+          })
+        })
+      }
+    } as unknown as Response)
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const dataDir = tempDir('regatta-dict-data-')
+      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' })
+      const pending = dictation.download('base.en')
+      let settled = false
+      void pending.then(() => { settled = true })
+      let settledBeforeRelease = false
+      try {
+        await readStarted
+        dictation.cancelDownload()
+        // Let every already queued promise continuation run before checking for an early return.
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        settledBeforeRelease = settled
+      } finally {
+        rejectRead?.(new Error('The test released the aborted read'))
+      }
+      const status = await pending
+      expect(settledBeforeRelease).toBe(false)
+      expect(status.error).toMatch(/cancelled/)
+      expect(status.download).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('allows only one download at a time', async () => {
