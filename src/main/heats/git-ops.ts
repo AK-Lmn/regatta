@@ -634,6 +634,13 @@ export interface BranchDeletion {
 export interface DeleteBranchOptions {
   /** The name to keep under, below `refs/regatta/discarded/`. Defaults to the branch name without a leading `regatta/`. */
   parkAs?: string
+  /**
+   * True when the branch may be deleted only while another branch or tag (a remote-tracking branch
+   * counts) contains its latest commit, even when a commit was recorded for it. Empty trash sets
+   * this: a recorded commit can be one no other ref holds, and then the branch is that commit's only
+   * branch, so it is kept with the reason instead of deleted.
+   */
+  requireOtherRef?: boolean
 }
 
 /** Where kept commits are parked. */
@@ -831,7 +838,8 @@ async function otherRefContaining(root: string, ref: string, tip: string): Promi
  * Deletes a branch the engine made, and only that: it must not be a symbolic ref, must not be
  * checked out in any worktree, and must point exactly at `expectedSha` (the tested commit, or the
  * commit a lane that never committed was started at). With null, another branch or tag must
- * contain the current tip at deletion time. A branch that moved, was made symbolic or is
+ * contain the current tip at deletion time; `opts.requireOtherRef` asks for that even with a
+ * recorded `expectedSha`. A branch that moved, was made symbolic or is
  * in use is kept, with the reason. A branch that is already gone is not an error.
  *
  * Deleting also drops the branch's reflog, so before it goes everything it could be the last
@@ -871,20 +879,27 @@ export async function deleteOwnedBranch(
   if (await branchCheckedOut(root, name)) return keep(`Branch ${name} was kept: it is checked out in a worktree.`)
 
   let other = null
-  if (expectedSha === null) {
+  if (expectedSha === null || opts.requireOtherRef === true) {
     try {
       other = await otherRefContaining(root, ref, tip)
     } catch (err) {
       return keep(`Branch ${name} was kept: Git could not check other branches and tags (${errorText(err)}).`)
     }
-    if (!other) return keep(`Branch ${name} was kept: Regatta could not confirm that another branch or tag contains its latest commit.`)
+    if (!other) {
+      return keep(
+        expectedSha === null
+          ? `Branch ${name} was kept: Regatta could not confirm that another branch or tag contains its latest commit.`
+          : `Branch ${name} was kept: no other branch or tag contains its latest commit, so the branch stays.`
+      )
+    }
   }
 
   let parked: string
+  let common = ''
   let logPath = ''
   let snapshot = ''
   try {
-    const common = await commonGitDir(root)
+    common = await commonGitDir(root)
     logPath = `refs/heads/${name}`
     // The whole reflog as it is now: what is kept is exactly this, and it is looked at again right before the delete.
     snapshot = await reflogSnapshot(common, logPath)
@@ -902,9 +917,12 @@ export async function deleteOwnedBranch(
   } catch (err) {
     return keep(`Branch ${name} was kept: a copy of its commits could not be made (${err instanceof Error ? err.message : String(err)}).`)
   }
-  // The last look before the delete: someone may have checked it out while we were looking.
+  // The last looks before the delete: someone may have checked it out or added reflog entries while we were looking.
   if (await branchCheckedOut(root, name)) return { deleted: false, reason: `Branch ${name} was kept: it is checked out in a worktree.`, parked }
   try {
+    if ((await reflogSnapshot(common, logPath)) !== snapshot) {
+      return { deleted: false, reason: `Branch ${name} was kept: its history changed after the final worktree check, so it will be looked at again.`, parked }
+    }
     if (other) {
       // Verify both values in one transaction. A concurrent fetch or tag deletion must cancel the delete.
       await gitFull(['update-ref', '--no-deref', '--stdin', '-z'], root,
@@ -1791,9 +1809,10 @@ export async function keepWorktreeHistory(
 }
 
 /**
- * Byte snapshot of the worktree-local git state (the names at its top level, `HEAD`, pseudo refs, `logs/**`
- * and `refs/**`) inside `<common dir>/worktrees/<id>`. Re-read as the very last step before each deletion of
- * Empty trash (the worktree folder, the entry folder, the git folder) so any commit written after
+ * Byte snapshot of the worktree-local git state (the names at its top level, `HEAD`, pseudo refs, `logs/**`,
+ * `refs/**`, and the exact bytes of `gitdir`, `commondir` and `config.worktree`) inside
+ * `<common dir>/worktrees/<id>`. Re-read as the very last step before each deletion of Empty trash (the
+ * worktree folder, the entry folder, the git folder) so any commit or reattachment written after
  * `keepWorktreeHistory` stops it.
  */
 function worktreeGitStateSnapshot(gitDir: string): string | null {
@@ -1812,6 +1831,17 @@ function worktreeGitStateSnapshot(gitDir: string): string | null {
       parts.push(`HEAD:${readFileSync(headPath, 'utf8')}`)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null
+    }
+    for (const name of ['gitdir', 'commondir', 'config.worktree']) {
+      const path = join(gitDir, name)
+      try {
+        const st = lstatSync(path)
+        if (st.isSymbolicLink() || !st.isFile()) return null
+        parts.push(`${name}:${readFileSync(path).toString('base64')}`)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null
+        parts.push(`${name}:<absent>`)
+      }
     }
     for (const ref of pseudoRefs(gitDir).sort((a, b) => a.name.localeCompare(b.name))) {
       parts.push(`PSEUDO:${ref.name}:${ref.text}`)
@@ -2049,8 +2079,11 @@ export async function repairTrashedWorktree(entryDir: string, loadedMeta?: Trash
  * Retires a worktree an engine or Storage owns.
  *
  * A temporary (`disposable: true`) worktree is removed with `git worktree remove --force` once its
- * identity is confirmed. A lane worktree is never deleted here: after `keepWorktreeHistory` parks
- * every commit it could be the last holder of under `refs/regatta/discarded/`, the worktree is
+ * identity is confirmed. A lane worktree is never deleted here and never moved while a program is
+ * running inside it (`inUseInside`, asked once after the ownership checks and again directly before
+ * the move, because a program can start in between; when that cannot be told, it stays too): after
+ * `keepWorktreeHistory` parks every commit it could be the last holder of under
+ * `refs/regatta/discarded/`, the worktree is
  * locked in git with reason `"In Regatta's trash"`, the whole folder is moved into
  * `<worktreesDir>/.regatta-trash/<entry>/<name>` with a single `renameSync`, and `git worktree repair`
  * keeps git pointing at the new path so its branch stays checked out there until the user empties
@@ -2095,6 +2128,21 @@ export async function trashOwnedWorktree(record: OwnedWorktree): Promise<Worktre
     }
     return { status: 'removed', reason: null }
   }
+
+  // A lane is never moved out from under a program that is using it: an agent's detached background
+  // job or a server the user left would keep writing into the trashed folder, which Empty trash
+  // deletes once the program exits. When something inside is in use, or that cannot be told, the
+  // lane stays where it is and the reason says so; the caller can try again once it is gone.
+  // (Temporary worktrees above are the documented exception: they are never shown and are
+  // force-removed once their identity is confirmed.)
+  const keptByUsers = (users: string[]): WorktreeRetirement =>
+    keep(
+      users[0] === COULD_NOT_CHECK
+        ? `${path} was kept: Regatta could not check for running programs.`
+        : `${path} was kept: it is in use by ${users.join(', ')}.`
+    )
+  const users = await inUseInside(target)
+  if (users.length > 0) return keptByUsers(users)
 
   const parsedIdentity = parseWorktreeIdentity(record.identity)
   const idGit = resolveIdentityGitFolder(record.identity)
@@ -2214,6 +2262,19 @@ export async function trashOwnedWorktree(record: OwnedWorktree): Promise<Worktre
       cleanupFailedEntry()
       return { ...keep(`${path} was kept: ${errorText(err)}`), keepRef }
     }
+  }
+
+  // Ask who is inside once more, directly before the move: a program may have started in the lane
+  // while the steps above ran (each git step can take seconds), and the first check is then stale.
+  // What is found now keeps the lane with the same sentence, and undoes what the steps before did
+  // exactly as the other kept exits do: the lock is released, the entry folder removed, and the
+  // parked commits stay (keepRef), which loses nothing.
+  const usersNow = await inUseInside(target)
+  if (usersNow.length > 0) {
+    await tryGit(['worktree', 'unlock', target], effectiveRoot).catch(() => null)
+    cleanupFailedEntry()
+    if (!pathStillThere(target)) return { status: 'gone', reason: null, keepRef }
+    return { ...keptByUsers(usersNow), keepRef }
   }
 
   try {
@@ -2463,6 +2524,21 @@ function isMovedOutEntry(meta: TrashEntryMeta | null): boolean {
   return existingWorktreeLockReason(meta.identity) === TRASH_LOCK_REASON && !sameWorktree(meta.originalPath, meta.identity)
 }
 
+const METADATA_ONLY_GRACE_MS = 60_000
+
+/** A move writes entry.json before the rename. Until that record is a minute old, a concurrent scan must leave it alone. */
+function metadataOnlyEntryYoung(entryPath: string, meta: TrashEntryMeta | null): boolean {
+  let stamp = Date.parse(meta?.movedAt ?? '')
+  if (!Number.isFinite(stamp)) {
+    try {
+      stamp = lstatSync(entryPath).mtimeMs
+    } catch {
+      return true
+    }
+  }
+  return Date.now() - stamp < METADATA_ONLY_GRACE_MS
+}
+
 function cleanupOrphanEntryDir(entryPath: string): void {
   for (const file of ['entry.json', '.DS_Store']) {
     try {
@@ -2599,6 +2675,7 @@ export async function listTrash(worktreesDir: string, emptyErrors?: ReadonlyMap<
         })
         continue
       }
+      if (nonMeta.length === 0 && metadataOnlyEntryYoung(entryPath, meta)) continue
       cleanupOrphanEntryDir(entryPath)
       continue
     }
@@ -3177,6 +3254,7 @@ export async function emptyTrash(
           })
           continue
         }
+        if (nonMeta.length === 0 && metadataOnlyEntryYoung(entryPath, rawMeta)) continue
         cleanupOrphanEntryDir(entryPath)
         continue
       }
@@ -3576,12 +3654,14 @@ export async function emptyTrash(
         }
       }
 
-      // 7. Without an engine tip, check for another ref separately for each entry.
+      // 7. The branch is deleted only while another branch or tag holds its latest commit, recorded
+      //    commit or not (requireOtherRef): a recorded commit can be one no other ref holds, and
+      //    then this branch is its only branch, so it stays with the reason.
       let branchDeleted = false
       let branchParked: string | undefined
       let branchReason: string | null = gitFolderKept
       if (!gitFolderKept && deletableBranch) {
-        const deleted = await deleteOwnedBranch(entryRoot, deletableBranch, meta.expectedBranchTip ?? null, { parkAs: baseName })
+        const deleted = await deleteOwnedBranch(entryRoot, deletableBranch, meta.expectedBranchTip ?? null, { parkAs: baseName, requireOtherRef: true })
         branchDeleted = deleted.deleted
         branchParked = deleted.parked
         branchReason = deleted.reason

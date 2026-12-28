@@ -125,6 +125,8 @@ interface Runtime {
   held: Map<string, string>
   /** What was kept instead of removed, and why. Shown on the heat. */
   notes: string[]
+  /** The keep-reasons the last cleanup pass noted, so the next pass can drop them before adding its own. */
+  keptNotes: string[]
   lastEmit: number
   timer: NodeJS.Timeout | null
   activity: Map<string, string[]>
@@ -193,11 +195,19 @@ export class HeatEngine {
    * folders kept because a program may still use them, and a merge's scratch worktree. For Settings >
    * Storage, so it does not offer them for removal. Worktrees being created right now count too:
    * git lists them from inside `git worktree add`, before the engine can record their ownership.
+   * One exception: lane worktrees a finished heat kept (its `leftovers` flag) are not claimed through
+   * `owned` any more, because the engine runs nothing in them (only an explicit retry touches them,
+   * under the repository lock), so Storage may list them and its own checks decide; the heat's card
+   * offers to try removing them again. Folders held for a program that would not stop, and the
+   * baseline, stay claimed either way.
    */
   busyPaths(): string[] {
     const paths = new Set<string>()
     for (const runtime of this.runtimes.values()) {
-      for (const own of runtime.owned.values()) paths.add(own.worktree)
+      // A heat whose cleanup kept something runs nothing in its owned lanes any more (see above).
+      if (runtime.heat.leftovers !== true) {
+        for (const own of runtime.owned.values()) paths.add(own.worktree)
+      }
       for (const path of runtime.pending) paths.add(path)
       if (runtime.baselineOwn) paths.add(runtime.baselineOwn.worktree)
       for (const path of runtime.checkTrees) paths.add(path)
@@ -287,6 +297,7 @@ export class HeatEngine {
       checkTrees: new Set(),
       held: new Map(),
       notes: [],
+      keptNotes: [],
       lastEmit: 0,
       timer: null,
       activity: new Map(),
@@ -1145,13 +1156,28 @@ export class HeatEngine {
    * again: a released lane is forgotten, so a worktree or branch someone recreated under the
    * same name is never touched. A worktree is removed only while it is still the one we made and
    * nothing is using or holding unsaved work in it (removeOwnedWorktree), a branch only while it
-   * still points where we left it (deleteOwnedBranch). What is kept is noted on the heat. Returns
-   * how many of each went.
+   * still points where we left it (deleteOwnedBranch). What is kept is noted on the heat; a later
+   * call drops the keep-reasons of the previous look before adding its own, so a reason that stopped
+   * being true is gone, and sets the heat's `leftovers` flag while anything is still owned, so the
+   * card can offer to try again. Returns how many of each went, and the notes the merge summary may
+   * repeat: what moved where, without the reasons for keeping, which the notes carry and a retry replaces.
    */
   private async cleanup(runtime: Runtime): Promise<{ worktrees: number; branches: number; kept: string[] }> {
     const root = runtime.heat.root
     await runtime.releasing
+    // A retry replaces the reasons the previous look gave: what was kept then may be gone now.
+    // The copies of what moved stay; only the keep-reasons are dropped.
+    if (runtime.keptNotes.length > 0) {
+      runtime.notes = runtime.notes.filter((text) => !runtime.keptNotes.includes(text))
+      runtime.keptNotes = []
+      runtime.heat.notes = [...runtime.notes]
+    }
     const kept: string[] = []
+    const reasons: string[] = []
+    const reason = (text: string): void => {
+      kept.push(text)
+      reasons.push(text)
+    }
     let worktrees = 0
     let branches = 0
     for (const lane of runtime.heat.lanes) {
@@ -1160,7 +1186,7 @@ export class HeatEngine {
       let released = true
       const held = runtime.held.get(own.worktree)
       if (held) {
-        kept.push(held)
+        reason(held)
         released = false
       } else {
         const result = await trashOwnedWorktree(this.record(runtime, own, false, `${runtime.heat.id}/${lane.id}`))
@@ -1182,9 +1208,9 @@ export class HeatEngine {
         }
         if (result.status === 'removed') worktrees++
         else if (result.status === 'kept') {
-          kept.push(result.reason ?? `${own.worktree} was kept.`)
+          reason(result.reason ?? `${own.worktree} was kept.`)
           released = false
-        } else if (result.status === 'foreign' && result.reason) kept.push(result.reason)
+        } else if (result.status === 'foreign' && result.reason) reason(result.reason)
       }
       if (!released) continue
       // The tested commit for a lane that was scored (or updated with user changes), the start commit for one that never was.
@@ -1204,15 +1230,22 @@ export class HeatEngine {
       }
       if (outcome.reason) {
         // Still ours to deal with: the next discard tries the branch again.
-        kept.push(outcome.reason)
+        reason(outcome.reason)
         continue
       }
       runtime.owned.delete(lane.id)
     }
     if (runtime.baselineOwn) await this.releaseBaseline(runtime)
-    for (const reason of kept) this.note(runtime, reason)
+    // What is still ours after this pass: the card offers to try removing it again, and Storage may
+    // list it (busyPaths stops claiming it). Set before the notes are emitted.
+    runtime.heat.leftovers = runtime.owned.size > 0 || runtime.baselineOwn !== null
+    runtime.keptNotes = reasons
+    for (const text of kept) this.note(runtime, text)
     runtime.discarded = true
-    return { worktrees, branches, kept }
+    this.touch(runtime)
+    // The merge summary is stored once and never rebuilt, so it may repeat what moved where but not
+    // why something was kept: the notes carry the reasons, and a retry replaces them.
+    return { worktrees, branches, kept: kept.filter((text) => !reasons.includes(text)) }
   }
 
   /** The proof of ownership trashOwnedWorktree / removeOwnedWorktree wants for one of this heat's worktrees. */

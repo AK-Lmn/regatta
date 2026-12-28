@@ -587,7 +587,9 @@ describe('removing a run worktree', () => {
       expect(runOf(harness).note).not.toContain('Kept:')
       expect(readdirSync(harness.worktrees)).toEqual(['.regatta-trash'])
       expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-      expect(branches(harness.repo)).toEqual([])
+      // Merged, the tested commit is on the user's branch now, so Empty trash deletes the run
+      // branch. Discarded, it is on no other branch or tag, so Empty trash keeps the branch.
+      expect(branches(harness.repo)).toEqual(how === 'merge' ? [] : [run.branch!])
       expect(readdirSync(join(harness.worktrees, '.regatta-trash'))).toEqual([])
       expect(readFileSync(join(harness.repo, 'node_modules', 'pkg', 'index.js'), 'utf8')).toBe('module.exports = 1\n')
     }
@@ -684,7 +686,9 @@ describe('removing a run worktree', () => {
     await harness.engine.discard(run.id)
     expect(existsSync(wt)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // The run's own commit is on no other branch or tag (the run was discarded, not merged), so Empty
+    // trash keeps its branch; the detached commit stays reachable from the keep ref either way.
+    expect(branches(harness.repo)).toEqual([run.branch])
     // Nothing but a keep commit holds it now, through expiry and collection.
     sh(['reflog', 'expire', '--expire=now', '--all'], harness.repo)
     sh(['gc', '--prune=now', '-q'], harness.repo)
@@ -692,32 +696,34 @@ describe('removing a run worktree', () => {
     expect(sh(['show', `${lonely}:ONLY.txt`], harness.repo)).toBe('only here\n')
   }, 90000)
 
-  it('moves a worktree to the trash while a program runs in it, and emptyTrash skips it until the program is gone', async () => {
+  it('keeps a worktree a program runs in when discarding, says so, and retires it once the program is gone', async () => {
     const { harness, run } = await readyRun()
     const pid = leaveSleeper(run.worktree!)
     await new Promise((resolve) => setTimeout(resolve, 300))
 
     await harness.engine.discard(run.id)
-    expect(existsSync(run.worktree!)).toBe(false)
+    // The program inside keeps the worktree where it is; the note says so.
+    expect(existsSync(run.worktree!)).toBe(true)
     expect(branches(harness.repo)).toEqual([run.branch])
     expect(runOf(harness).status).toBe('discarded')
-    expect(runOf(harness).note).not.toContain('Kept:')
-    expect(runOf(harness).note).toContain(copyNote(run))
-    await expect(harness.engine.discard(run.id)).rejects.toThrow('That run has already been merged or discarded.')
+    expect(runOf(harness).note).toContain('is in use by')
+    expect(runOf(harness).note).toContain(String(pid))
+    expect(await listTrash(harness.worktrees)).toHaveLength(0)
 
-    const firstEmpty = await emptyTrash(harness.worktrees)
-    expect(firstEmpty.outcomes.filter((o) => o.status === 'skipped')).toHaveLength(1)
-    expect(firstEmpty.outcomes[0]?.reason).toContain('in use')
-    expect(firstEmpty.outcomes[0]?.reason).toContain(String(pid))
-    expect(branches(harness.repo)).toEqual([run.branch])
-
+    // Once the program is gone, another discard retires the worktree into the trash, with a copy kept.
     killSleepers()
     await new Promise((resolve) => setTimeout(resolve, 300))
+    await harness.engine.discard(run.id)
+    expect(existsSync(run.worktree!)).toBe(false)
+    expect(runOf(harness).note).toContain(copyNote(run))
+
+    // Emptying the trash deletes the folder. The branch stays: the run was discarded, not merged, so
+    // its recorded commit is on no other branch or tag.
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    expect(branches(harness.repo)).toEqual([run.branch])
   }, 90000)
 
-  it('moves the worktree of a run whose agent left a program in a session of its own to the trash, and emptyTrash skips it while in use', async () => {
+  it('keeps the worktree of a run whose agent left a program in a session of its own, and retires it once the program is gone', async () => {
     let pid = 0
     const leaves = (cwd: string): void => {
       finished(cwd)
@@ -726,19 +732,21 @@ describe('removing a run worktree', () => {
     const { harness, run } = await readyRun({ claude: { delayMs: 60, write: leaves } })
     expect(pid).toBeGreaterThan(0)
 
+    // The merge itself goes through; retiring the worktree does not: the program still runs inside it.
     const result = await harness.engine.merge(run.id)
     expect(readFileSync(join(harness.repo, 'DONE.txt'), 'utf8')).toBe('done\n')
-    expect(result.summary).toContain('Removed 1 worktree and 0 branches.')
-    expect(result.summary).toContain("Moved its worktree to Regatta's trash")
-    expect(existsSync(run.worktree!)).toBe(false)
+    expect(result.summary).toContain('Removed 0 worktrees and 0 branches.')
+    expect(result.summary).toContain('is in use by')
+    expect(existsSync(run.worktree!)).toBe(true)
     expect(branches(harness.repo)).toEqual([run.branch])
+    expect(runOf(harness).status).toBe('merged')
 
-    const firstEmpty = await emptyTrash(harness.worktrees)
-    expect(firstEmpty.outcomes.filter((o) => o.status === 'skipped')).toHaveLength(1)
-    expect(firstEmpty.outcomes[0]?.reason).toContain('in use')
-
+    // Once the program is gone, a discard retires the worktree, and emptying the trash finishes the
+    // job, branch included: the run's commit is on main now.
     killSleepers()
     await new Promise((resolve) => setTimeout(resolve, 300))
+    await harness.engine.discard(run.id)
+    expect(existsSync(run.worktree!)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
     expect(branches(harness.repo)).toEqual([])
     expect(runOf(harness).status).toBe('merged')
@@ -928,19 +936,25 @@ describe('branches the night made', () => {
     await harness.engine.discard(run.id)
     expect(existsSync(run.worktree!)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
-    // The branch is gone, and with it its reflog; a copy of the tested commit was parked first, and the run and the night say where.
+    // The branch stays: the run was discarded, not merged, so its tested commit (the user's commit
+    // inside it included) is on no other branch or tag. A copy was parked first either way.
+    expect(branches(harness.repo)).toEqual([run.branch])
     const parked = branchKeepRef(harness, run)
     expect(sh(['rev-parse', `${parked}^1`], harness.repo).trim()).toBe(run.tip)
     const sentence = `Kept a copy of the run's work at ${parked} (restore the work with git branch night-${run.id}-restored ${parked}^1; git log ${parked} shows everything kept).`
     expect(runOf(harness).note).toContain(sentence)
     expect(harness.engine.state().nights[0]?.notes).toContain(sentence)
 
-    // Everything git forgets by itself is forgotten now. The user's commit is still there, reachable from the parked ref.
+    // Everything git forgets by itself is forgotten now. The branch alone would save the user's
+    // commit too, so it is deleted here, as the note offers: what follows proves the parked ref
+    // alone keeps it.
+    sh(['branch', '-D', run.branch!], harness.repo)
     sh(['reflog', 'expire', '--expire=now', '--all'], harness.repo)
     sh(['gc', '--prune=now', '-q'], harness.repo)
     expect(sh(['cat-file', '-t', mine], harness.repo).trim()).toBe('commit')
-    expect(sh(['for-each-ref', '--contains', mine, '--format=%(refname)'], harness.repo).trim().split('\n')).toContain(parked)
+    const holders = sh(['for-each-ref', '--contains', mine, '--format=%(refname)'], harness.repo).trim().split('\n')
+    expect(holders).toContain(parked)
+    expect(holders).not.toContain(`refs/heads/${run.branch}`)
     // The command in the note, run as it stands, brings the work back: the tip is the first parent of the keep commit.
     sh(restoreCommand(runOf(harness).note), harness.repo)
     expect(sh(['show', `night-${run.id}-restored:USERS.txt`], harness.repo)).toBe("the user's own work\n")
@@ -981,7 +995,8 @@ describe('branches the night made', () => {
     await harness.engine.discard(run.id)
     expect(existsSync(run.worktree!)).toBe(false)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // The branch stays: the run was discarded, not merged, so its tested commit is on no other ref.
+    expect(branches(harness.repo)).toEqual([run.branch])
     expect(sh(['rev-parse', `${branchKeepRef(harness, run)}^1`], harness.repo).trim()).toBe(run.tip)
     expect(runOf(harness).note).not.toContain('could not be made')
     await expect(harness.engine.discard(run.id)).rejects.toThrow('That run has already been merged or discarded.')
@@ -997,7 +1012,8 @@ describe('branches the night made', () => {
     const next = new NightWatch(harness.deps)
     await next.discard(run.id)
     expect((await emptyTrash(harness.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // The branch stays: the run was discarded, not merged, so its tested commit is on no other ref.
+    expect(branches(harness.repo)).toEqual([run.branch])
     expect(next.state().nights[0]?.notes).toEqual([expect.stringContaining("Moved its worktree to Regatta's trash"), copyNote(run)])
   }, 90000)
 

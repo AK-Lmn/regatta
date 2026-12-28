@@ -136,7 +136,9 @@ describe('a clear winner', () => {
     expect(await listTrash(harness.worktrees)).toHaveLength(2)
     await emptyTrash(harness.worktrees)
     expect(sh(['worktree', 'list'], harness.repo).trim().split('\n')).toHaveLength(1)
-    expect(sh(['branch', '--list', 'regatta/heat-*'], harness.repo).trim()).toBe('')
+    // The winner's branch went (main holds its commit); the loser's stays: its commit is on no other
+    // branch or tag, so Empty trash keeps the branch and says so.
+    expect(sh(['branch', '--list', 'regatta/heat-*'], harness.repo).trim()).toBe(`regatta/heat-${id}-codex`)
     expect(heat(harness, id).status).toBe('merged')
   }, 60000)
 
@@ -414,7 +416,9 @@ describe('discarding while work is still running', () => {
     expect(readdirSync(harness.worktrees)).toEqual(['.regatta-trash'])
     await emptyTrash(harness.worktrees)
     expect(sh(['worktree', 'list'], harness.repo).trim().split('\n')).toHaveLength(1)
-    expect(branches(harness.repo)).toEqual([])
+    // Both lanes committed work of their own that no other branch or tag holds, so Empty trash keeps
+    // both branches and says so instead of deleting them.
+    expect(branches(harness.repo).sort()).toEqual([`regatta/heat-${id}-claude`, `regatta/heat-${id}-codex`].sort())
     expect(heat(harness, id).status).toBe('cancelled')
   }, 60000)
 
@@ -590,7 +594,9 @@ describe('work the user did in a lane is never lost (round 5)', () => {
     expect(result.summary).toContain(`Kept a copy of ${loser.id}'s work at ${parked}`)
     expect(sh(['rev-parse', `${parked}^1`], harness.repo).trim()).toBe(loser.tip)
     await emptyTrash(harness.worktrees)
-    expect(branches(harness.repo)).toEqual([])
+    // The winner's branch went with the merge; the loser's stays: its tip (the commit the agent made
+    // itself) is on no other branch or tag, so Empty trash keeps the branch and says so.
+    expect(branches(harness.repo)).toEqual([loser.branch])
   }, 60000)
 
   it('does not commit the node_modules link when an ignore line with a slash fails to match it, so the winner merges and the lane goes', async () => {
@@ -769,7 +775,12 @@ describe('a worktree add that fails after it made something', () => {
       expect(existsSync(harness.worktrees) ? readdirSync(harness.worktrees).filter((n) => n !== '.regatta-trash') : [], pattern).toEqual([])
       expect(await listTrash(harness.worktrees), pattern).toEqual([])
       expect(sh(['worktree', 'list'], harness.repo).trim().split('\n'), pattern).toHaveLength(1)
-      expect(branches(harness.repo), pattern).toEqual([])
+      // With the baseline's add failing no lane ever runs, so no branch exists; with a check's add
+      // failing both lanes ran and committed, and Empty trash keeps both branches (their commits are
+      // on no other ref, the heat was discarded, not merged).
+      expect(branches(harness.repo), pattern).toEqual(
+        pattern === '*-base' ? [] : [`regatta/heat-${id}-claude`, `regatta/heat-${id}-codex`]
+      )
       expect(harness.engine.busyPaths(), pattern).toEqual([])
     }
   }, 120000)

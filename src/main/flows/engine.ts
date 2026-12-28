@@ -179,7 +179,10 @@ interface Made {
 interface Released {
   worktrees: number
   branches: number
+  /** Every note of the look, what moved where and why something was kept; the run's notes carry all of them. */
   kept: string[]
+  /** The notes that say why something was kept. The merge summary leaves them out: it is stored once, and a retry replaces them in the notes. */
+  reasons: string[]
 }
 
 export class FlowEngine {
@@ -491,7 +494,7 @@ export class FlowEngine {
     } catch (err) {
       // The change is home; cleanup stopping early must not hide that. What was not released stays on the run.
       const text = `Cleanup stopped early: ${messageOf(err)}`
-      released = { worktrees: 0, branches: 0, kept: [text] }
+      released = { worktrees: 0, branches: 0, kept: [text], reasons: [text] }
       this.kept.set(run.id, [text])
       this.refreshNotes(run)
     }
@@ -1043,6 +1046,13 @@ export class FlowEngine {
    */
   private async release(run: FlowRun, owned: Owned): Promise<Released> {
     const kept: string[] = []
+    const reasons: string[] = []
+    // A reason why something was kept: noted like every other line, and tracked apart so the merge
+    // summary can leave it out (the notes carry it, and the next look replaces it).
+    const reason = (text: string): void => {
+      kept.push(text)
+      reasons.push(text)
+    }
     let worktrees = 0
     let branches = 0
     let released = true
@@ -1053,7 +1063,7 @@ export class FlowEngine {
       const path = resolve(owned.worktree)
       const held = this.held.get(path)
       if (held && existsSync(path)) {
-        kept.push(held.reason)
+        reason(held.reason)
         released = false
       } else {
         // A held folder that is gone has nothing left to hold.
@@ -1089,9 +1099,9 @@ export class FlowEngine {
         } else if (result.status === 'foreign') {
           // Another folder sits there now. It stays on the run with the reason, so the next discard
           // looks at it again; our branch is judged on its own.
-          kept.push(result.reason ?? `${owned.worktree} is not the worktree Regatta made any more, so it was left alone.`)
+          reason(result.reason ?? `${owned.worktree} is not the worktree Regatta made any more, so it was left alone.`)
         } else {
-          kept.push(result.reason ?? `${owned.worktree} was kept.`)
+          reason(result.reason ?? `${owned.worktree} was kept.`)
           released = false
         }
       }
@@ -1108,7 +1118,7 @@ export class FlowEngine {
       }
       if (outcome.reason) {
         // Still ours to deal with: the next discard tries the branch again.
-        kept.push(outcome.reason)
+        reason(outcome.reason)
       } else {
         // Gone, or deleted now: a branch someone recreates under the same name later is never touched.
         run.branch = null
@@ -1117,7 +1127,7 @@ export class FlowEngine {
     if (!run.worktree && !run.branch) this.owned.delete(run.id)
     this.kept.set(run.id, kept)
     this.refreshNotes(run)
-    return { worktrees, branches, kept: copy ? [...kept, parkedSentence(copy)] : kept }
+    return { worktrees, branches, kept: copy ? [...kept, parkedSentence(copy)] : kept, reasons }
   }
 
   /**
@@ -1573,10 +1583,12 @@ function mergeSummary(
     : outcome.fastForward
       ? `Fast-forwarded ${target} by ${plural(ahead, 'commit', 'commits')} (${size}).`
       : `Merged into ${target} with ${plural(ahead, 'commit', 'commits')} (${size}).`
-  const notes = removed.kept.join(' ')
+  // The reasons for keeping stay out: the run's notes list them and a retry replaces them, while this
+  // summary is stored with the run and never rebuilt. What moved where may stay.
+  const notes = removed.kept.filter((text) => !removed.reasons.includes(text)).join(' ')
   // A parked note already starts with "Kept", so the label would read "Kept: Kept a copy..."; every
   // other note keeps the label. The note text itself is never changed, because the UI reads git commands from it.
-  const kept = removed.kept.length > 0 ? (notes.startsWith('Kept') ? ` ${notes}` : ` Kept: ${notes}`) : ''
+  const kept = notes.length > 0 ? (notes.startsWith('Kept') ? ` ${notes}` : ` Kept: ${notes}`) : ''
   return `${lead} Removed ${plural(removed.worktrees, 'worktree', 'worktrees')} and ${plural(removed.branches, 'branch', 'branches')}.${kept}`
 }
 

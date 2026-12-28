@@ -531,7 +531,7 @@ describe('discarding a run', () => {
     runId = harness.engine.state().nights[0]!.runs[0]!.id
   }, 120000)
 
-  it('removes the worktree and branch, marks run discarded', async () => {
+  it('removes the worktree, keeps the branch, marks run discarded', async () => {
     const run = harness.engine.state().nights[0]!.runs[0]!
     const worktree = run.worktree!
     const branch = run.branch!
@@ -543,7 +543,8 @@ describe('discarding a run', () => {
     expect(existsSync(worktree)).toBe(false)
     expect(await listTrash(harness.worktrees)).toHaveLength(1)
     await emptyTrash(harness.worktrees)
-    expect(sh(['branch', '--list', branch], harness.repo).trim()).toBe('')
+    // The run was discarded, not merged, so its tested commit is on no other branch or tag: the branch stays.
+    expect(sh(['branch', '--list', branch], harness.repo).trim()).toBe(branch)
   }, 60000)
 
   it('refuses to discard a merged run', async () => {
