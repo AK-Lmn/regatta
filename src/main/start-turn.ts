@@ -10,13 +10,14 @@ const O_EXLOCK = 0x20
 
 /** Opens the file with its lock, or returns null when no lock can be had, for example in a folder that is read only. */
 function openLocked(dataDir: string, waitMs: number): number | null {
-  const until = Date.now() + waitMs
+  // Not Date.now(): the clock of the computer can be set back while this waits.
+  const until = performance.now() + waitMs
   for (;;) {
     try {
       mkdirSync(dataDir, { recursive: true, mode: 0o700 })
       return openSync(join(dataDir, 'regatta-start.lock'), constants.O_RDONLY | constants.O_CREAT | constants.O_NONBLOCK | O_EXLOCK, 0o600)
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EAGAIN' || Date.now() >= until) return null
+      if ((err as NodeJS.ErrnoException).code !== 'EAGAIN' || performance.now() >= until) return null
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
     }
   }
