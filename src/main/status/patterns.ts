@@ -108,10 +108,12 @@ const BELOW_HINT =
 /**
  * True when nothing but the dialog's own hint footers, its sibling rows (pattern.below) and the
  * agent's input prompt stand below row `j`. A real dialog is the last thing on the screen; a
- * dialog pasted into a finished answer has more answer text below it.
+ * dialog pasted into a finished answer has more answer text below it. Rows the terminal wrapped
+ * onto the row above (continuation rows) are part of that row, not text below it.
  */
-function nothingBelow(rows: string[], j: number, p: Pattern, agent: AgentKind): boolean {
+function nothingBelow(rows: string[], j: number, p: Pattern, agent: AgentKind, wrapped: boolean[]): boolean {
   for (let i = j + 1; i < rows.length; i++) {
+    if (wrapped[i] === true) continue
     const row = rows[i]!
     if (row.trim() === '') continue
     if (BELOW_HINT.test(row)) continue
@@ -229,12 +231,18 @@ const SHELL_PROMPT = /(?:[%$#❯➜>]\s*)$/u
  * bullet, a quote or a code line do not count. A paired pattern also needs its choice on that row
  * or below it, as a whole row too. Patterns with `below` additionally require the dialog to be
  * the last thing on the screen, so a dialog pasted into an answer with text below it stays quiet.
+ * `wrapped` marks the rows the terminal continues onto the row above; they are not text below.
  */
-export function matchWaitingAt(rows: string[], k: number, agent: AgentKind = 'shell'): Pattern | null {
+export function matchWaitingAt(
+  rows: string[],
+  k: number,
+  agent: AgentKind = 'shell',
+  wrapped: boolean[] = []
+): Pattern | null {
   const row = rows[k]!
   for (const p of WAITING) {
     if (p.actionRow) {
-      if (isActionRow(row) && (!p.below || nothingBelow(rows, k, p, agent))) return p
+      if (isActionRow(row) && (!p.below || nothingBelow(rows, k, p, agent, wrapped))) return p
       continue
     }
     if (!p.with && !p.withActionRow && !p.rowStart) {
@@ -243,12 +251,12 @@ export function matchWaitingAt(rows: string[], k: number, agent: AgentKind = 'sh
     }
     if (wholeRowAt(row, p.re, p.tail) < 0) continue
     if (!p.with && !p.withActionRow) {
-      if (!p.below || nothingBelow(rows, k, p, agent)) return p
+      if (!p.below || nothingBelow(rows, k, p, agent, wrapped)) return p
       continue
     }
     for (let j = k; j < rows.length; j++) {
       if (p.withActionRow ? isActionRow(rows[j]!) : wholeRowAt(rows[j]!, p.with!, p.withTail) >= 0) {
-        if (!p.below || nothingBelow(rows, j, p, agent)) return p
+        if (!p.below || nothingBelow(rows, j, p, agent, wrapped)) return p
         break
       }
     }

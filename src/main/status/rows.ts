@@ -12,9 +12,10 @@ export interface RowBuffer {
   getLine(y: number): { isWrapped: boolean; translateToString(trimRight: boolean): string } | undefined
 }
 
-/** The visible rows as one string, and the cursor's row in it (-1 when the cursor is off screen). */
-export function readRows(buf: RowBuffer, rowCount: number, joinWrapped = false): { text: string; cursorRow: number } {
+/** The visible rows as one string, the cursor's row in it (-1 when off screen), and per row whether the terminal wrapped it onto the row above. */
+export function readRows(buf: RowBuffer, rowCount: number, joinWrapped = false): { text: string; cursorRow: number; wrapped: boolean[] } {
   const lines: string[] = []
+  const wrapped: boolean[] = []
   let cursorRow = -1
   const cursorY = buf.baseY + buf.cursorY
   for (let y = buf.viewportY; y < buf.viewportY + rowCount; y++) {
@@ -24,8 +25,13 @@ export function readRows(buf: RowBuffer, rowCount: number, joinWrapped = false):
     const text = line?.translateToString(!goesOn) ?? ''
     // A wrapped row continues the row above it; the first visible row cannot be joined.
     if (joinWrapped && line?.isWrapped && lines.length > 0) lines[lines.length - 1] = lines[lines.length - 1]! + text
-    else lines.push(text)
+    else {
+      lines.push(text)
+      // A joined logical row is complete; a physical row keeps the terminal's wrap bit, which
+      // says this row continues the row above it.
+      wrapped.push(joinWrapped ? false : line?.isWrapped === true)
+    }
     if (y === cursorY) cursorRow = lines.length - 1
   }
-  return { text: lines.join('\n'), cursorRow }
+  return { text: lines.join('\n'), cursorRow, wrapped }
 }

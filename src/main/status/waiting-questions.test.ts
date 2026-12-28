@@ -194,6 +194,8 @@ interface Case {
   question?: string
   cursorRow?: number
   questionCursorRow?: number
+  /** Per row of the screen, whether the terminal wrapped it onto the row above. */
+  wrapped?: boolean[]
 }
 
 /** Runs one screen through the real tracker after a submit, an idle prompt or an answer. */
@@ -208,7 +210,7 @@ function run(agent: AgentKind, signals: SignalSource, c: Case) {
     s.onScreen(c.question ?? '', c.questionCursorRow ?? -1)
     s.onInput('\r')
   }
-  s.onScreen(c.screen, c.cursorRow ?? -1)
+  s.onScreen(c.screen, c.cursorRow ?? -1, c.wrapped ?? [])
   return s.get()
 }
 
@@ -1197,6 +1199,31 @@ describe('review repairs, third round', () => {
     const status = run('gemini', 'output', {
       flow: 'idle',
       screen: 'As documented:\nApply this change?\n❯ Allow once\n  Allow for this session\n  No, suggest changes (esc)\n> '
+    })
+    expect(status.state).toBe('waiting')
+  })
+
+  it('a dialog row the terminal wrapped keeps counting: the continuation below is not answer text', () => {
+    // The Codex form footer is longer than a 60-column pane, so the terminal wraps it onto a
+    // continuation row. That continuation is part of the footer, not text below the dialog.
+    const screen =
+      '  Question 1/2 (2 unanswered)\n  Choose an option.\n\n  › 1. Option 1  First choice.\n    2. Option 2  Second choice.\n\n  tab to add notes | enter to submit answer | esc to interr\nupt'
+    const status = run('codex', 'notify', {
+      flow: 'submit',
+      screen,
+      wrapped: [false, false, false, false, false, false, false, true]
+    })
+    expect(status.state).toBe('waiting')
+    // Without the wrap bit the continuation looks like answer text below the dialog.
+    const blind = run('codex', 'notify', { flow: 'submit', screen })
+    expect(blind.state).not.toBe('waiting')
+  })
+
+  it('the OpenCode wide action row wrapped by a narrow pane keeps counting', () => {
+    const status = run('opencode', 'output', {
+      flow: 'submit',
+      screen: '  Allow once  Always allow  Reject             ⇆ sele\nct  enter confirm',
+      wrapped: [false, true]
     })
     expect(status.state).toBe('waiting')
   })

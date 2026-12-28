@@ -314,12 +314,12 @@ export class SessionManager {
   }
 
   private analyzeScreen(session: Session): void {
-    const { text: screen, cursorRow } = readRows(
+    const { text: screen, cursorRow, wrapped } = readRows(
       session.screen.buffer.active,
       session.screen.rows,
       session.info.agent === 'aider'
     )
-    this.applyStatus(session, session.tracker.onScreen(screen, cursorRow))
+    this.applyStatus(session, session.tracker.onScreen(screen, cursorRow, wrapped))
     // Whatever was typed is gone, for example a key that ended a program.
     this.noteDraft(session, session.tracker.atBarePrompt())
     this.checkLimit(session, screen)

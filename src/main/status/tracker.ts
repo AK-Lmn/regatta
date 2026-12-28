@@ -119,17 +119,19 @@ export class StatusTracker {
   }
 
   /**
-   * The text now visible on screen, one entry per row, and the row the cursor is on (-1 if unknown).
+   * The text now visible on screen, one entry per row, the row the cursor is on (-1 if unknown),
+   * and per row whether the terminal wrapped it onto the row above (a continuation row).
    * Called after output settles.
    */
-  onScreen(screen: string, cursorRow = -1): SessionStatus | null {
+  onScreen(screen: string, cursorRow = -1, wrapped: boolean[] = []): SessionStatus | null {
     if (this.isFinal()) return null
     const filled = screen
       .split('\n')
-      .map((text, row) => ({ text, row }))
+      .map((text, row) => ({ text, row, wrapped: wrapped[row] === true }))
       .filter((r) => r.text.trim().length > 0)
     const recent = filled.slice(-8)
     const texts = recent.map((r) => r.text)
+    const recentWrapped = recent.map((r) => r.wrapped)
     const bottom = texts.join('\n')
     const lastLine = filled[filled.length - 1]?.text ?? ''
     this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
@@ -158,7 +160,7 @@ export class StatusTracker {
     let sawQuestion = false
     for (let k = recent.length - 1; k >= 0; k--) {
       const line = recent[k]!
-      const pattern = matchWaitingAt(texts, k, this.agent)
+      const pattern = matchWaitingAt(texts, k, this.agent, recentWrapped)
       if (!pattern) continue
       const below = texts.slice(k + 1).join('\n')
       // A key hint footer such as "press enter to confirm or esc to cancel" belongs to the
