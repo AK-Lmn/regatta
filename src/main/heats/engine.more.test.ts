@@ -263,7 +263,13 @@ describe('owning only what it made', () => {
     expect(sh(['rev-parse', 'regatta/heat-clash0001-claude'], harness.repo).trim()).toBe(theirBranch)
     expect(readFileSync(join(harness.worktrees, 'heat-clash0002-codex', 'mine.txt'), 'utf8')).toBe('mine\n')
     expect(existsSync(join(harness.worktrees, 'heat-clash0003-base'))).toBe(true)
-    expect(branches(harness.repo)).toEqual(['regatta/heat-clash0001-claude'])
+    // Someone else's branch is untouched; both lanes of the discarded heat committed work no other
+    // ref holds, so Empty trash kept their branches.
+    expect(branches(harness.repo)).toEqual([
+      'regatta/heat-clash0001-claude',
+      'regatta/heat-fresh0004-claude',
+      'regatta/heat-fresh0004-codex'
+    ])
   }, 60000)
 
   it('gives up with a clear message when no free id can be found', async () => {
@@ -311,9 +317,13 @@ describe('cleanup that can run twice', () => {
     await harness.engine.discard(id)
     expect(existsSync(lane.worktree!)).toBe(false)
     await emptyTrash(harness.worktrees)
-    expect(branches(harness.repo)).toEqual([])
+    // The winner's commit is on no other branch or tag, so Empty trash kept its branch; the other
+    // lane never committed, and its branch went with the base commit main holds.
+    expect(branches(harness.repo)).toEqual([lane.branch])
 
-    // The user makes a new worktree on a new branch with the very same names.
+    // The user deletes the kept branch (the note says where its commits are kept) and makes a new
+    // worktree on a new branch with the very same names.
+    sh(['branch', '-D', lane.branch!], harness.repo)
     sh(['worktree', 'add', '-b', lane.branch!, lane.worktree!, 'main'], harness.repo)
     writeFileSync(join(lane.worktree!, 'MINE.txt'), 'mine\n')
     const theirs = sh(['rev-parse', lane.branch!], harness.repo).trim()
@@ -365,7 +375,9 @@ describe('cleanup that can run twice', () => {
     await harness.engine.discard(id)
     await emptyTrash(harness.worktrees)
     expect(sh(['rev-parse', other.branch!], harness.repo).trim()).toBe(extra)
-    expect(branches(harness.repo)).toEqual([other.branch])
+    // The moved-on branch stays as before; the winner's branch stays too now: the heat was
+    // discarded, not merged, so its recorded commit is on no other branch or tag.
+    expect(branches(harness.repo).sort()).toEqual([lane.branch!, other.branch!].sort())
     expect(existsSync(lane.worktree!)).toBe(false)
   }, 60000)
 })
@@ -644,23 +656,65 @@ describe('what a heat keeps instead of removing (round 3)', () => {
     const other = laneOf(heat(harness, id), 'codex')
     expect(pid).toBeGreaterThan(0)
 
+    // The merge itself goes through, but retiring the lane's worktree does not: the descendant still
+    // runs inside it, so the worktree stays where it is. The reason is on the heat's notes; the
+    // summary the card keeps says only what the merge did.
     const result = await harness.engine.merge(id, lane.id)
-    expect(result.summary).toContain('Removed 2 worktrees and 0 branches.')
-    expect(existsSync(lane.worktree!)).toBe(false)
+    expect(result.merged).toBe(true)
+    expect(result.summary).toContain('Removed 1 worktree and 0 branches.')
+    expect(result.summary).not.toContain('is in use by')
+    expect(heat(harness, id).notes?.join(' ')).toContain('is in use by')
+    expect(existsSync(lane.worktree!)).toBe(true)
     expect(existsSync(other.worktree!)).toBe(false)
     expect(readFileSync(join(harness.repo, 'DONE.txt'), 'utf8')).toBe('done\n')
     expect(alive(pid)).toBe(true)
+    expect(branches(harness.repo).sort()).toEqual([lane.branch!, other.branch!].sort())
 
-    // Empty trash skips the trashed worktree that still has a running program inside it.
-    const firstEmpty = await emptyTrash(harness.worktrees)
-    expect(firstEmpty.outcomes.filter((o) => o.status === 'skipped').map((o) => o.reason).join(' ')).toContain('in use by')
-    expect(branches(harness.repo)).toEqual([lane.branch])
-
-    // Once the program is gone, emptying the trash finishes the job, branch included.
+    // Once the program is gone, a discard retires the worktree, and emptying the trash finishes the
+    // job, branches included: the winner's commit is on main now, and the other lane never committed.
     killSleepers()
     await new Promise((resolve) => setTimeout(resolve, 300))
+    await harness.engine.discard(id)
+    expect(existsSync(lane.worktree!)).toBe(false)
     await emptyTrash(harness.worktrees)
     expect(branches(harness.repo)).toEqual([])
+  }, 60000)
+
+  it('offers to try again on a merged heat that kept a lane, clears the old reason when it worked, and stops claiming the lane for Storage', async () => {
+    let pid = 0
+    const leaves = (cwd: string): void => {
+      finished(cwd)
+      pid = leaveSleeper(cwd)
+    }
+    const harness = makeHarness(['claude', 'codex'], { claude: { delayMs: 60, write: leaves }, codex: SCENARIOS['noChange']! })
+    const id = await decideHeat(harness, ['claude', 'codex'])
+    const lane = laneOf(heat(harness, id), 'claude')
+
+    // The merge goes through, but the lane is kept: the sleeper still runs inside it. The reason is
+    // on the heat's notes, not in the summary the card keeps.
+    const result = await harness.engine.merge(id, lane.id)
+    expect(result.summary).not.toContain('is in use by')
+    const merged = heat(harness, id)
+    expect(merged.status).toBe('merged')
+    // The heat says it still owns something, so the card can offer to try removing it again.
+    expect(merged.leftovers).toBe(true)
+    expect(harness.emitted.at(-1)?.leftovers).toBe(true)
+    const keptReason = merged.notes?.find((note) => note.includes('is in use by'))
+    expect(keptReason).toBeTruthy()
+    // The engine runs nothing in the kept lane any more, so Storage is not told it is busy: it may
+    // list the lane, and its own checks decide there.
+    expect(harness.engine.busyPaths()).not.toContain(lane.worktree!)
+
+    // The retry moves the lane once the program is gone, and the old reason is cleared from the heat.
+    killSleepers()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await harness.engine.discard(id)
+    const after = heat(harness, id)
+    expect(existsSync(lane.worktree!)).toBe(false)
+    expect(after.leftovers).toBe(false)
+    expect(after.notes ?? []).not.toContain(keptReason)
+    expect(after.notes?.some((note) => note.includes("Moved its worktree to Regatta's trash"))).toBe(true)
+    expect(alive(pid)).toBe(false)
   }, 60000)
 
   it('refuses to merge or discard when the repository identity cannot be read, and recovers when it can', async () => {

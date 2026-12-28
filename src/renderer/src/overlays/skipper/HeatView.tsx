@@ -10,6 +10,16 @@ import { AgentBadge } from '../../components/marks'
 import { Button, cx } from '../../components/ui'
 import { baselineLine, formatDiff, formatTokens, heatStatusText, laneElapsed, laneName } from './helpers'
 
+/**
+ * The question the discard button asks. Another try on a heat that kept something discards nothing:
+ * what was kept moves to the trash, so the question says that instead.
+ */
+export function discardQuestion(heat: HeatState): string {
+  return heat.leftovers
+    ? "Try to move what was kept to Regatta's trash? A copy of each lane's commits stays in the repository."
+    : "Discard this heat? Lanes with nothing new are removed; a copy of each lane's commits stays in the repository."
+}
+
 function CheckDot({ passed, name }: { passed: boolean | null; name: string }): React.JSX.Element {
   const cls =
     passed === null ? 'bg-st-quiet' : passed ? 'bg-st-idle' : 'bg-st-failed'
@@ -165,7 +175,7 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
   }
 
   const discard = async (): Promise<void> => {
-    if (!window.confirm("Discard this heat? Lanes with nothing new are removed; a copy of each lane's commits stays in the repository.")) return
+    if (!window.confirm(discardQuestion(heat))) return
     setBusy(true)
     setError(null)
     try {
@@ -281,7 +291,7 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
                   ))}
               {(
                 <Button variant="subtle" size="sm" data-testid="heat-discard" disabled={busy} onClick={() => void discard()}>
-                  Discard
+                  {heat.leftovers ? 'Try removing again' : 'Discard'}
                 </Button>
               )}
             </div>}
@@ -290,8 +300,18 @@ export function HeatView({ heat }: { heat: HeatState }): React.JSX.Element {
       )}
 
       {['cancelled', 'error'].includes(heat.status) && <div className="px-6 py-4">
-        <Button variant="subtle" size="sm" data-testid="heat-discard" disabled={busy} onClick={() => void discard()}>Discard</Button>
+        <Button variant="subtle" size="sm" data-testid="heat-discard" disabled={busy} onClick={() => void discard()}>
+          {heat.leftovers ? 'Try removing again' : 'Discard'}
+        </Button>
       </div>}
+
+      {heat.status === 'merged' && heat.leftovers && (
+        <div className="px-6 pb-4">
+          <Button variant="subtle" size="sm" data-testid="heat-discard" disabled={busy} onClick={() => void discard()}>
+            Try removing again
+          </Button>
+        </div>
+      )}
 
       {merged && (
         <div className="px-6 pb-4">

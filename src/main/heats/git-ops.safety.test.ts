@@ -1183,6 +1183,62 @@ describe('keeping takes time, and the user can act meanwhile (round 11)', () => 
     sh(['gc', '--prune=now', '-q'], repo)
     expect(sh(['rev-list', again.parked!], repo).split('\n')).toContain(unique)
   }, 60000)
+
+  it('keeps the branch when its reflog grows after the final worktree check but its tip stays unchanged', async () => {
+    const repo = makeRepo()
+    const tip = lane(repo, { 'a.txt': 'a\n' }, 'regatta/heat-x-claude')
+    const bin = temp('regatta-safety-final-reflog-')
+    const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+    const count = join(bin, 'count')
+    const uniqueFile = join(bin, 'unique')
+    const theirs = join(temp('regatta-safety-final-reflog-wt-'), 'wt')
+    const q = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`
+    writeFileSync(
+      join(bin, 'git'),
+      [
+        '#!/bin/sh',
+        'case " $* " in',
+        '  *" worktree list "*)',
+        '    n=0',
+        `    if [ -f ${q(count)} ]; then n=$(cat ${q(count)}); fi`,
+        '    n=$((n + 1))',
+        `    printf '%s\\n' "$n" > ${q(count)}`,
+        '    if [ "$n" -eq 2 ]; then',
+        `      ${q(real)} -C ${q(repo)} worktree add ${q(theirs)} regatta/heat-x-claude >/dev/null 2>&1`,
+        `      printf 'unique\\n' > ${q(join(theirs, 'unique.txt'))}`,
+        `      ${q(real)} -C ${q(theirs)} add unique.txt`,
+        `      ${q(real)} -C ${q(theirs)} -c user.name='Regatta Test' -c user.email=test@regatta.local -c commit.gpgsign=false commit -q -m unique`,
+        `      ${q(real)} -C ${q(theirs)} rev-parse HEAD > ${q(uniqueFile)}`,
+        `      ${q(real)} -C ${q(theirs)} reset -q --hard ${q(tip)}`,
+        `      ${q(real)} -C ${q(theirs)} checkout -q --detach`,
+        `      ${q(real)} -C ${q(repo)} worktree remove ${q(theirs)}`,
+        '    fi',
+        '    ;;',
+        'esac',
+        `exec ${q(real)} "$@"`,
+        ''
+      ].join('\n'),
+      { mode: 0o755 }
+    )
+    const saved = process.env['PATH']
+    process.env['PATH'] = `${bin}:${saved}`
+    let result
+    try {
+      result = await deleteOwnedBranch(repo, 'regatta/heat-x-claude', tip)
+    } finally {
+      process.env['PATH'] = saved
+    }
+    expect(result.deleted).toBe(false)
+    expect(result.reason).toContain('history changed after the final worktree check')
+    expect(sh(['rev-parse', 'regatta/heat-x-claude'], repo).trim()).toBe(tip)
+    const unique = readFileSync(uniqueFile, 'utf8').trim()
+    expect(unique).toMatch(/^[0-9a-f]{40,64}$/)
+    const again = await deleteOwnedBranch(repo, 'regatta/heat-x-claude', tip)
+    expect(again.deleted).toBe(true)
+    sh(['reflog', 'expire', '--expire=now', '--all'], repo)
+    sh(['gc', '--prune=now', '-q'], repo)
+    expect(sh(['rev-list', again.parked!], repo).split('\n')).toContain(unique)
+  }, 60000)
 })
 
 describe('commitAll', () => {
@@ -1443,6 +1499,19 @@ describe('removeOwnedWorktree', () => {
       }
     }, 30000)
   }
+
+  it.skipIf(process.platform !== 'darwin')('rejects processesInside when the ps command listing fails', async () => {
+    const { path } = await lanePair()
+    const bin = temp('regatta-safety-ps-')
+    writeFileSync(join(bin, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    const saved = process.env['PATH']
+    process.env['PATH'] = `${bin}:${saved}`
+    try {
+      await expect(processesInside(path)).rejects.toThrow(/ps did not finish cleanly/)
+    } finally {
+      process.env['PATH'] = saved
+    }
+  }, 30000)
 
   it.skipIf(process.platform !== 'darwin')('treats an lsof that times out or fills its buffer as unknown', async () => {
     const { path } = await lanePair()

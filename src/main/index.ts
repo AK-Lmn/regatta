@@ -594,7 +594,9 @@ else if (!isFirst) {
         // A pane's folder, not only the worktree it was made with: one opened from the Git panel, or
         // restarted, runs in a worktree without that field.
         ...s.list().flatMap((x) => [x.worktree, x.cwd]),
-        ...heats.list().flatMap((h) => h.lanes.map((l) => l.worktree)),
+        // A heat that finished and kept something (its leftovers flag) runs nothing in its lanes any
+        // more, so they are not claimed: Storage may list what was kept, and its own checks decide.
+        ...heats.list().filter((h) => !h.leftovers).flatMap((h) => h.lanes.map((l) => l.worktree)),
         ...night.state().nights.flatMap((n) => n.runs.map((r) => r.worktree)),
         ...flows.runs().map((r) => r.worktree),
         // Every folder an engine owns or holds right now, temporary ones included (baselines, checks).
