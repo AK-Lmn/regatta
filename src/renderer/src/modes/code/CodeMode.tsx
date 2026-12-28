@@ -4,8 +4,9 @@ import { getLayout, gridFor, layoutForCount } from '@shared/layouts'
 import type { SessionState } from '@shared/types'
 import { useSessions } from '../../store/sessions'
 import { DENSITY_FONT, useUi } from '../../store/ui'
-import { STATE_COLOR, STATE_LABEL } from '../../lib/format'
+import { STATE_COLOR, STATE_LABEL, nonGitWarning } from '../../lib/format'
 import { setTerminalFontSize } from '../../terminal/registry'
+import { bridge } from '../../lib/bridge'
 import { AgentBadge, Logo, StatusDot } from '../../components/marks'
 import { Button } from '../../components/ui'
 import { SidePanel } from '../../panels/SidePanel'
@@ -21,8 +22,26 @@ function StatusStrip(): React.JSX.Element {
     for (const x of Object.values(s.sessions)) c[x.status.state] = (c[x.status.state] ?? 0) + 1
     return JSON.stringify(c)
   })
+  const workspace = useSessions((s) => s.workspace)
   const parsed = JSON.parse(counts) as Partial<Record<SessionState, number>>
   const items = STRIP_ORDER.filter((st) => parsed[st])
+  // null while the first read is on its way, so the note does not flash for a git folder.
+  const [isGit, setIsGit] = useState<boolean | null>(null)
+  useEffect(() => {
+    let alive = true
+    setIsGit(null)
+    void bridge
+      .invoke('git:status')
+      .then((status) => {
+        if (alive) setIsGit(status !== null)
+      })
+      .catch(() => {
+        if (alive) setIsGit(true)
+      })
+    return () => {
+      alive = false
+    }
+  }, [workspace?.root])
   return (
     <div className="flex h-[26px] shrink-0 items-center gap-3 border-b border-line px-4 text-[11.5px] text-muted" data-testid="status-strip">
       {items.length === 0 && <span className="text-faint">No agents running</span>}
@@ -33,6 +52,11 @@ function StatusStrip(): React.JSX.Element {
           <span style={{ color: STATE_COLOR[st] }}>{parsed[st]}</span> {STATE_LABEL[st]}
         </span>
       ))}
+      {nonGitWarning(isGit) && (
+        <span className="text-st-waiting" data-testid="non-git-warning">
+          {nonGitWarning(isGit)}
+        </span>
+      )}
       <span className="ml-auto">
         <MemoryReadout />
       </span>
