@@ -1,7 +1,7 @@
 // Tests for how SessionManager drives checkpoint steps: the opening snapshot comes before submitted input
 // reaches the agent (finding 8), and Claude Code steps follow hook events, not status changes (finding 16).
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { DetectedAgent } from '../shared/types'
 
 interface FakePty {
@@ -444,6 +444,10 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
   })
 
   it('has the name of the prompt before once the agent goes on after a click', async () => {
+    const now = Date.now
+    let ahead = 0
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead)
+    onTestFinished(() => clock.mockRestore())
     const { manager, steps, id, pty } = await typed(undefined, 1)
     await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
     for (const _ of 'two') manager.write(id, '\x7f')
@@ -451,7 +455,8 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     pty.data('the same screen')
     await flush()
     expect(steps.start.mock.calls.at(-1)?.[3]).toBe('Between two prompts')
-    await new Promise((r) => setTimeout(r, 1100))
+    // Only the clock moves on. A real wait can also reach the second without output that ends the step.
+    ahead = 1100
     pty.data('Reading files')
     expect(steps.relabel.mock.calls).toEqual([[id, 'one']])
   })
