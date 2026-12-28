@@ -275,6 +275,11 @@ describe('processesInside', () => {
     writeFileSync(script, 'setInterval(() => {}, 1000)\n')
     // Started from the parent folder with a relative path into the lane: the script file is not held open.
     const relative = spawn(process.execPath, ['lane/server.js'], { cwd: parent, stdio: 'ignore' })
+    const sibling = spawn(process.execPath, ['./../lane/server.js'], { cwd: outside, stdio: 'ignore' })
+    const option = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', '--config=lane/server.js'], { cwd: parent, stdio: 'ignore' })
+    // Programs that only talk about the lane, or use a neighbour with the same first letters.
+    const prose = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', 'look at lane and at my-lane/x and lane2/x'], { cwd: parent, stdio: 'ignore' })
+    const named = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', 'lane'], { cwd: parent, stdio: 'ignore' })
     // Control: the same script by absolute path from a sibling folder.
     const absolute = spawn(process.execPath, [script], { cwd: outside, stdio: 'ignore' })
     try {
@@ -282,9 +287,12 @@ describe('processesInside', () => {
       const pids = (await processesInside(lane)).map((p) => p.pid)
       expect(pids).toContain(absolute.pid)
       expect(pids).toContain(relative.pid)
+      expect(pids).toContain(sibling.pid)
+      expect(pids).toContain(option.pid)
+      expect(pids).not.toContain(prose.pid)
+      expect(pids).not.toContain(named.pid)
     } finally {
-      relative.kill('SIGKILL')
-      absolute.kill('SIGKILL')
+      for (const child of [relative, sibling, option, prose, named, absolute]) child.kill('SIGKILL')
     }
   }, 30000)
 

@@ -332,8 +332,8 @@ function decodeProcMapPath(raw: string): string {
 /**
  * Processes that use something inside `folder`: a working folder or open/mapped file at or below it,
  * or a command-line argument that names the folder or something below it. This includes a Python,
- * Node or shell script started by absolute path, or by relative path resolved against the process's
- * own working folder, while its working folder is elsewhere. On Linux the
+ * Node or shell script started by absolute path, or by a relative path from
+ * the working folder it has now, while that folder is elsewhere. On Linux the
  * executable and memory maps are read as well as cwd, arguments and descriptors. On macOS complete
  * lsof and ps listings are combined; ps supplies the raw command line because it has no NUL-separated
  * argument format, so that comparison is deliberately conservative at whitespace and quote boundaries.
@@ -399,13 +399,25 @@ export async function processesInside(
     }
     return null
   }
-  // A relative argument in the ps command text resolves against the process's working folder,
-  // split at the same boundaries commandArgumentInside matches at.
+  // The lane as a program with this working folder would write it, with the slash of something below it:
+  // "lane/server.js" counts, a prompt that only names the lane does not.
+  const relativePrefixes = (cwd: string): string[] =>
+    aliases
+      .map((alias) => relative(cwd, alias))
+      .filter((path) => path !== '' && !isAbsolute(path) && !/^\.\.(\/\.\.)*$/.test(path))
+      .map((path) => fold(`${path}/`))
+  const relativeArgumentInside = (arg: string, cwd: string): string | null => {
+    const value = fold(arg.startsWith('-') ? arg.slice(arg.indexOf('=') + 1) : arg).replace(/^(\.\/)+/, '')
+    return relativePrefixes(cwd).some((prefix) => value.startsWith(prefix)) ? resolve(cwd, value) : null
+  }
   const commandRelativeArgumentInside = (command: string, cwd: string): string | null => {
-    for (const token of command.split(/[\s="'`]+/)) {
-      if (!token || isAbsolute(token) || token.startsWith('-')) continue
-      const path = absoluteInside(resolve(cwd, token))
-      if (path !== null) return path
+    const foldedCommand = fold(command)
+    for (const prefix of relativePrefixes(cwd)) {
+      for (let at = foldedCommand.indexOf(prefix); at >= 0; at = foldedCommand.indexOf(prefix, at + 1)) {
+        let start = at
+        while (foldedCommand.startsWith('./', start - 2) && start >= 2) start -= 2
+        if (start === 0 || /[\s="'`]/.test(foldedCommand[start - 1]!)) return resolve(cwd, prefix)
+      }
     }
     return null
   }
@@ -437,11 +449,7 @@ export async function processesInside(
       try {
         // Bytes that are not UTF-8 cannot belong to the lane's path. One program with such a name must not keep every lane.
         for (const arg of readFileSync(`/proc/${name}/cmdline`, 'utf8').split('\0')) {
-          let path = argumentInside(arg)
-          if (path === null && cwd !== null && !isAbsolute(arg) && !arg.startsWith('-')) {
-            // A relative argument names the process's working folder plus the argument.
-            path = absoluteInside(resolve(cwd, arg))
-          }
+          const path = argumentInside(arg) ?? (cwd === null ? null : relativeArgumentInside(arg, cwd))
           if (path !== null) {
             found.push({ pid, path, kind: 'argument' })
             break
