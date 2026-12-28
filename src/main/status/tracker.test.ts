@@ -64,6 +64,30 @@ describe('StatusTracker: Claude Code with hooks', () => {
     expect(s.get().state).toBe('waiting')
     expect(s.get().reason).toContain('permission')
   })
+
+  it('keeps the current state for informational notifications', () => {
+    const s = new StatusTracker('claude', 'hooks')
+    s.onHook('PreToolUse', {})
+    expect(s.onHook('Notification', { message: 'Signed in', notification_type: 'auth_success' })).toBeNull()
+    expect(s.get().state).toBe('working')
+    expect(s.onHook('Notification', { message: 'Update available', notification_type: 'plugin_notification' })).toBeNull()
+    expect(s.get().state).toBe('working')
+  })
+
+  it.each(['permission_prompt', 'elicitation_dialog', 'elicitation_url_dialog', 'agent_needs_input'])(
+    'marks %s notifications as waiting',
+    (notification_type) => {
+      const s = new StatusTracker('claude', 'hooks')
+      s.onHook('Notification', { message: 'Please respond', notification_type })
+      expect(s.get().state).toBe('waiting')
+    }
+  )
+
+  it('uses the typed idle signal without relying on message wording', () => {
+    const s = new StatusTracker('claude', 'hooks')
+    s.onHook('Notification', { message: 'Ready', notification_type: 'idle_prompt' })
+    expect(s.get().state).toBe('idle')
+  })
 })
 
 describe('StatusTracker: Codex with notify', () => {

@@ -195,9 +195,25 @@ export class StatusTracker {
       case 'SubagentStop':
       case 'PreCompact':
         return this.set('working', 'working', 'hook')
-      case 'Notification':
-        if (/waiting for your input/i.test(message)) return this.set('idle', 'ready for a prompt', 'hook')
-        return this.set('waiting', message || 'needs you', 'hook')
+      case 'Notification': {
+        // Older hooks omit the type and still use the message to signal an idle pane.
+        switch (p['notification_type']) {
+          case 'idle_prompt':
+            return this.set('idle', 'ready for a prompt', 'hook')
+          case 'permission_prompt':
+          case 'elicitation_dialog':
+          case 'elicitation_url_dialog':
+          case 'agent_needs_input':
+            return this.set('waiting', message || 'needs you', 'hook')
+          case undefined:
+          case null:
+          case '':
+            if (/waiting for your input/i.test(message)) return this.set('idle', 'ready for a prompt', 'hook')
+            return this.set('waiting', message || 'needs you', 'hook')
+          default:
+            return null
+        }
+      }
       case 'Stop':
         return this.set('idle', 'turn finished', 'hook')
       case 'SessionEnd':
