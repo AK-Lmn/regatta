@@ -221,15 +221,9 @@ export class StatusTracker {
         return this.set('working', 'working', 'hook')
       case 'Notification': {
         const kind = String(p['notification_type'] ?? '')
-        // The type says what the notification is about. Only some types ask the user something.
-        if (kind) {
-          if (/^(?:permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input)$/.test(kind)) {
-            return this.set('waiting', message || 'needs you', 'hook')
-          }
-          if (kind === 'idle_prompt') return this.set('idle', 'ready for a prompt', 'hook')
-          // auth_success and the other informational types ask for nothing.
-          return null
-        }
+        if (kind === 'idle_prompt') return this.set('idle', 'ready for a prompt', 'hook')
+        // These tell something and ask for nothing. A type that is not known here still counts as a question.
+        if (/^(?:auth_success|agent_completed|elicitation_complete|elicitation_response)$/.test(kind)) return null
         if (/waiting for your input/i.test(message)) return this.set('idle', 'ready for a prompt', 'hook')
         return this.set('waiting', message || 'needs you', 'hook')
       }

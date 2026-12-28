@@ -280,6 +280,12 @@ describe('questions the agents ask', () => {
     expect(s.get().state).toBe('idle')
   })
 
+  it('claude: waits for a notification of a type that is not known yet', () => {
+    const s = new StatusTracker('claude', 'hooks', { now: () => 1_000_000 })
+    s.onHook('Notification', { message: 'Claude has a question', notification_type: 'something_new' })
+    expect(s.get().state).toBe('waiting')
+  })
+
   it('claude: keeps the old message reading when the type is missing', () => {
     const s = new StatusTracker('claude', 'hooks', { now: () => 1_000_000 })
     s.onHook('Notification', { message: 'Claude needs your permission to use Bash' })
