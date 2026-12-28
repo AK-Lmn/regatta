@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { spawn, type IPty } from '@lydell/node-pty'
 import { Terminal as HeadlessTerminal } from '@xterm/headless'
 import type { EventChannels } from '../shared/ipc'
-import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, LimitInfo, SessionInfo, SessionState, SessionStatus, WorktreeInfo } from '../shared/types'
+import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, LimitInfo, PaneNotice, SessionInfo, SessionState, SessionStatus, WorktreeInfo } from '../shared/types'
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { StatusTracker } from './status/tracker'
@@ -690,7 +690,7 @@ export class SessionManager {
   }
 
   /** Shows a notice in the pane (the same place the saving note appears), or clears it with null. */
-  notify(id: string, notice: string | null): void {
+  notify(id: string, notice: PaneNotice | null): void {
     const s = this.sessions.get(id)
     if (!s) return
     if (notice === null) delete s.info.notice

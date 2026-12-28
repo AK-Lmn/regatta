@@ -60,6 +60,10 @@ export class RelayService {
     // Typing in the pane cancels a resume the user was waiting for, and a brief still on its way.
     this.deps.sessions.onUserInput = (id) => {
       this.cancelPlan(id)
+      // Keys typed while the agent waits for an answer (a trust question, a sign-in) answer that
+      // question; they must not cancel the brief, which goes out once the question is answered.
+      // onUserInput runs before the input reaches the agent, so the status still says "waiting" here.
+      if (this.deps.sessions.get(id)?.status.state === 'waiting') return
       this.cancelHandover(id)
     }
     this.deps.sessions.onSessionRemoved = (id) => {
@@ -204,10 +208,12 @@ export class RelayService {
   }
 
   /**
-   * Sends the carry-over brief as ONE paste, once the new agent has switched bracketed paste on.
-   * That switch is the agent's own sign that its input is ready, not a guess. An agent that never
-   * switches it on gets nothing typed: a raw multi-line brief would reach it as loose lines, each
-   * with its own Enter, and work would start on half a brief. Instead the user is told in the pane
+   * Sends the carry-over brief as ONE paste, once the new agent has switched bracketed paste on
+   * and is not waiting for an answer. That switch is the agent's own sign that its input is ready,
+   * not a guess; a pane whose status is "waiting" shows a question (a trust question, a sign-in),
+   * and pasting the brief there would answer it. An agent that never switches it on gets nothing
+   * typed: a raw multi-line brief would reach it as loose lines, each with its own Enter, and work
+   * would start on half a brief. Instead the user is told in the pane
    * and keeps the brief there. Enter is pressed only after the text has gone out, also when the
    * text waited in the input queue. The old pane's card is dropped only once the brief arrived.
    */
@@ -219,12 +225,15 @@ export class RelayService {
       this.handovers.delete(id)
       const seconds = Math.round((this.deps.readyCeilingMs ?? READY_TIMEOUT_MS) / 1000)
       if (status === 'timeout') {
-        this.deps.sessions.notify(
-          id,
-          `${agentName} did not get ready for input within ${seconds} seconds, so the handover brief was not sent. Nothing was typed into this pane. The brief is kept here for you to copy:\n\n${brief}`
-        )
+        this.deps.sessions.notify(id, {
+          text: `${agentName} did not get ready for input within ${seconds} seconds, so the handover brief was not sent. Nothing was typed into this pane.`,
+          brief
+        })
       } else if (status === 'cancelled') {
-        this.deps.sessions.notify(id, `You typed in this pane before the handover brief was sent, so the brief was not typed. It is kept here for you to copy:\n\n${brief}`)
+        this.deps.sessions.notify(id, {
+          text: 'You typed in this pane before the handover brief was sent, so the brief was not typed.',
+          brief
+        })
       }
       // 'closed': the pane is gone, so there is no one to tell. The old pane keeps its card.
       return
@@ -245,17 +254,32 @@ export class RelayService {
     })
   }
 
-  /** Waits for the agent's own switch to bracketed paste, or for the pane to close, the user to type, or the ceiling. */
+  /**
+   * Waits for the agent's own switch to bracketed paste on a screen that is not a question, or for
+   * the pane to close, the user to type, or the ceiling. Ready means three things: the agent has
+   * shown its first screen (no longer "starting", where nobody knows what is on it yet), that
+   * screen is not a question ("waiting": pasting the brief there would answer it), and bracketed
+   * paste is on. Time the pane spends "waiting" does not count towards the ceiling: the brief goes
+   * out after the question is answered, whenever that is.
+   */
   private waitForInput(id: string, plan: HandoverPlan): Promise<'ready' | 'closed' | 'cancelled' | 'timeout'> {
-    const startedAt = Date.now()
     const ceiling = this.deps.readyCeilingMs ?? READY_TIMEOUT_MS
     return new Promise((done) => {
+      // Only time the pane is not waiting counts towards the ceiling.
+      let counted = 0
+      let last = Date.now()
       const check = (): void => {
+        const now = Date.now()
+        const info = this.deps.sessions.get(id)
+        const state = info?.status.state
+        const waiting = state === 'waiting'
+        if (!waiting) counted += now - last
+        last = now
         if (plan.closed) { done('closed'); return }
         if (plan.cancelled) { done('cancelled'); return }
-        if (!this.deps.sessions.get(id)) { done('closed'); return }
-        if (this.deps.sessions.pasteReady(id)) { done('ready'); return }
-        if (Date.now() - startedAt >= ceiling) { done('timeout'); return }
+        if (!info || !state) { done('closed'); return }
+        if (this.deps.sessions.pasteReady(id) && state !== 'waiting' && state !== 'starting') { done('ready'); return }
+        if (counted >= ceiling) { done('timeout'); return }
         setTimeout(check, 100)
       }
       check()

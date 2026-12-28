@@ -14,6 +14,7 @@ import { attachTerminal, clearTerminal, detachTerminal, fitTerminal, focusTermin
 import { NewPaneMenu } from './Toolbar'
 import { RelayCard } from './RelayCard'
 import { AccountPicker } from './AccountPicker'
+import { CopyButton } from '../../overlays/night/CopyButton'
 
 export function Pane({ session, focused }: { session: SessionInfo; focused: boolean }): React.JSX.Element {
   const body = useRef<HTMLDivElement>(null)
@@ -199,9 +200,25 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
         <div
           data-testid="pane-notice"
           role="status"
-          className="absolute inset-x-3 bottom-3 max-h-1/2 overflow-y-auto rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] text-muted shadow-xl backdrop-blur animate-fade-up whitespace-pre-wrap"
+          className="absolute inset-x-3 bottom-3 max-h-1/2 overflow-y-auto rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up"
         >
-          {session.notice}
+          <div className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 text-muted">{session.notice.text}</span>
+            {session.notice.brief !== undefined && (
+              <CopyButton text={session.notice.brief} label="Copy brief" testId="pane-notice-copy" />
+            )}
+            <button
+              type="button"
+              data-testid="pane-notice-close"
+              className="shrink-0 text-muted hover:text-fg"
+              onClick={() => void bridge.invoke('session:notice', id, null)}
+            >
+              Close
+            </button>
+          </div>
+          {session.notice.brief !== undefined && (
+            <div className="mt-1 whitespace-pre-wrap text-muted">{session.notice.brief}</div>
+          )}
         </div>
       )}
       {ended && (
