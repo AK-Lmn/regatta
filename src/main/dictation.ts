@@ -229,6 +229,7 @@ export class Dictation {
         return
       }
       void (async () => {
+        let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
         const file = createWriteStream(dest)
         // Opening and writing report failures as events; with no listener one would crash the app.
         file.on('error', (err) => reject(err))
@@ -237,7 +238,7 @@ export class Dictation {
           throwIfAborted()
           if (!res.ok || !res.body) throw new Error(`The download failed (HTTP ${res.status}).`)
           const total = Number(res.headers.get('content-length') ?? 0)
-          const reader = res.body.getReader()
+          reader = res.body.getReader()
           let received = 0
           let lastEmit = 0
           for (;;) {
@@ -265,6 +266,11 @@ export class Dictation {
           throwIfAborted()
           resolve()
         } catch (err) {
+          try {
+            await reader?.cancel(err)
+          } catch {
+            // The body is already gone.
+          }
           try {
             if (!file.closed) {
               await new Promise<void>((resolveClose) => {
