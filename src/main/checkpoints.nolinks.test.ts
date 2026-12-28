@@ -27,6 +27,7 @@ const temp = (prefix: string): string => {
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })))
 
 describe('create without hard links', () => {
+  // These roll backs run real Git and lsof, which can take over five seconds on a busy computer.
   it('refuses to recreate a deleted file and says why, leaving no partial file', async () => {
     const cwd = temp('regatta-nolink-ws-')
     writeFileSync(join(cwd, 'a.txt'), 'a\n')
@@ -43,7 +44,7 @@ describe('create without hard links', () => {
     expect(file.note).toMatch(/no hard links/)
     expect(existsSync(join(cwd, 'gone.txt'))).toBe(false)
     expect(readdirSync(cwd).filter((n) => n.startsWith('.regatta-'))).toEqual([])
-  })
+  }, 30_000)
 
   it('never replaces a file the user created in the meantime', async () => {
     const cwd = temp('regatta-nolink-ws-')
@@ -58,5 +59,5 @@ describe('create without hard links', () => {
     await c.rollback(c.list('s1')[0]!.id)
 
     expect(readFileSync(join(cwd, 'd', 'gone.txt'), 'utf8')).toBe('the user wrote this\n')
-  })
+  }, 30_000)
 })
