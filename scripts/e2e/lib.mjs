@@ -1,5 +1,5 @@
 // Shared helpers for end-to-end tests that drive the real app with Playwright.
-// The window renders but stays hidden (REGATTA_HIDDEN=1). Screenshots go to /tmp/regatta-e2e/<test>/.
+// The window renders but stays hidden (REGATTA_HIDDEN=1). Screenshots go to <tmpdir>/regatta-e2e/<test>/.
 //
 // Every launch runs in a fake world, so a test never reads or writes anything real on this computer
 //. One fresh folder per launch, `t.world`:
@@ -28,6 +28,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { delimiter, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 export const repo = fileURLToPath(new URL('../..', import.meta.url))
@@ -99,7 +100,7 @@ export function removeWorld(world) {
 
 // The test process runs git as well (it builds throwaway repositories), so it gets the same test identity
 // and no system config. Each launch then replaces this with its own world's config.
-const processGitDir = makeFolder('/tmp/regatta-e2e-git-')
+const processGitDir = makeFolder(join(tmpdir(), 'regatta-e2e-git-'))
 copyFileSync(join(standinsDir, 'gitconfig'), join(processGitDir, 'gitconfig'))
 process.env.GIT_CONFIG_GLOBAL = join(processGitDir, 'gitconfig')
 process.env.GIT_CONFIG_NOSYSTEM = '1'
@@ -156,7 +157,7 @@ export function installStandin(world, name) {
  * environment variables that point an app at it. `launch` calls this; the world test calls it to look at the result.
  */
 export function makeWorld(opts = {}) {
-  const world = makeFolder('/tmp/regatta-e2e-world-')
+  const world = makeFolder(join(tmpdir(), 'regatta-e2e-world-'))
   const home = join(world, 'home')
   const bin = join(world, 'bin')
   mkdirSync(home, { recursive: true })
@@ -231,7 +232,7 @@ async function captureWindow(app, url) {
  *   `executablePath` launches a packaged app binary directly (no app-path argument) instead of the dev build.
  */
 export async function launch(name, opts = {}) {
-  const shots = `/tmp/regatta-e2e/${name}`
+  const shots = join(tmpdir(), 'regatta-e2e', name)
   mkdirSync(shots, { recursive: true })
   const { world, home, env: worldEnv } = makeWorld(opts)
   const profile = opts.profile ?? join(world, 'profile')
