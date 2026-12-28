@@ -64,6 +64,9 @@ interface PopoverProps {
   testId?: string
 }
 
+/** Width of the pane actions menu, wide enough for every label and hint in it, including "Checkpoints…" with its hint. */
+export const PANE_MENU_WIDTH = 260
+
 /** A click-to-open panel anchored under its button. Closes on outside click or Escape. */
 export function Popover({ button, children, align = 'start', width = 260, testId }: PopoverProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
