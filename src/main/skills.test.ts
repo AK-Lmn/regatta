@@ -261,6 +261,30 @@ describe('import', () => {
     expect(() => store.save({ ...shorter, description: 'x'.repeat(141) })).toThrow(/140 characters/)
   })
 
+  it('preserves line breaks around more-indented folded content', async () => {
+    const { store, home } = setup()
+    const file = writeSkillFile(
+      home,
+      'code',
+      '---\nname: code\ndescription: >\n  line\n    code\n  next\n---\nBody.\n'
+    )
+    const found = await store.importable()
+    expect(found[0]!.description).toBe('line\n  code\nnext')
+    const imported = await store.import(file)
+    expect(imported[0]!.description).toBe('line\n  code\nnext')
+  })
+
+  it('folds ordinary lines but not indented lines in each paragraph', async () => {
+    const { store, home } = setup()
+    const file = writeSkillFile(
+      home,
+      'paragraphs',
+      '---\nname: paragraphs\ndescription: >-\n  ordinary\n  text\n    code 1\n    code 2\n  more\n  text\n\n  another\n  paragraph\n---\nBody.\n'
+    )
+    const imported = await store.import(file)
+    expect(imported[0]!.description).toBe('ordinary text\n  code 1\n  code 2\nmore text\nanother paragraph')
+  })
+
   it('imports folded and literal multiline descriptions without keeping the indicator', async () => {
     const { store, home } = setup()
     const foldedFile = writeSkillFile(
