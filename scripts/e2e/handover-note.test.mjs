@@ -27,7 +27,7 @@ export default async function handoverNote() {
     const note = t.pane(1).locator('[data-testid=pane-notice]')
     await note.waitFor({ timeout: 15000 })
     const text = await note.innerText()
-    t.check('the note says the agent ended before it got the brief', text.includes('ended before it got the handover brief'), text.replace(/\n/g, ' | '))
+    t.check('the note says the agent ended and the brief was not sent', text.includes('had not sent it the handover brief'), text.replace(/\n/g, ' | '))
     t.check('the note keeps the brief to copy', text.includes('Carry on from here.'))
     t.check('no button could send the brief twice', (await t.pane(1).locator('[data-testid=pane-notice-send]').count()) === 0)
     t.check('the old pane keeps its card', (await t.pane(0).locator('[data-testid=relay-card]').count()) === 1)

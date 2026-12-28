@@ -93,7 +93,7 @@ describe.concurrent('a handover whose new agent ends', () => {
     // The person types quit in the new pane; the agent exits on its own.
     h.manager.write(id, 'quit\r')
     await vi.waitUntil(() => h.manager.get(id)?.status.state === 'done', { timeout: 15_000, interval: 50 })
-    await vi.waitUntil(() => h.manager.get(id)?.notice?.text.includes('ended before it got the handover brief'), { timeout: 15_000, interval: 50 })
+    await vi.waitUntil(() => h.manager.get(id)?.notice?.text.includes('had not sent it the handover brief'), { timeout: 15_000, interval: 50 })
     const notice = h.manager.get(id)?.notice
     expect(notice?.brief).toContain('Carry on from here.')
     // A dead pane takes no input, so the note offers no button that could send the brief twice.
@@ -105,6 +105,31 @@ describe.concurrent('a handover whose new agent ends', () => {
     await wait(500)
     expect(flat(h.manager.screenText(id))).not.toContain('Continuingwork')
     expect(h.manager.get(h.oldId)?.limit).not.toBeNull()
+  })
+
+  it('knows a brief the person pasted and sent, and keeps an unsent one through a restart', async () => {
+    const h = await setup()
+    const { id } = await h.relay.continueIn(h.oldId, 'grok')
+    await vi.waitUntil(() => h.manager.get(id)?.notice?.send === true, { timeout: 15_000, interval: 50 })
+    await vi.waitUntil(() => h.manager.pasteReady(id), { timeout: 15_000, interval: 50 })
+    const brief = h.manager.get(id)!.notice!.brief!
+    // Restarted before it was sent: the fresh pane still shows the brief to copy.
+    const again = await h.manager.restart(id)
+    expect(again.notice).toMatchObject({ brief })
+    // In another pane the person pastes it, as the terminal does with a copy, and presses Enter.
+    const second = await h.relay.continueIn(h.oldId, 'grok')
+    await vi.waitUntil(() => h.manager.get(second.id)?.notice?.send === true, { timeout: 15_000, interval: 50 })
+    await vi.waitUntil(() => h.manager.pasteReady(second.id), { timeout: 15_000, interval: 50 })
+    const copied = h.manager.get(second.id)!.notice!.brief!
+    h.manager.write(second.id, '\x1b[200~' + copied.replace(/\n/g, '\r') + '\x1b[201~')
+    await wait(400)
+    expect(h.manager.get(second.id)?.notice?.send).toBe(true)
+    h.manager.write(second.id, '\r')
+    await vi.waitUntil(() => flat(h.manager.screenText(second.id)).includes('Readingtheproject'), { timeout: 15_000, interval: 50 })
+    expect(h.manager.get(second.id)?.notice).toBeUndefined()
+    h.manager.kill(second.id)
+    await vi.waitUntil(() => h.manager.get(second.id)?.status.state === 'failed', { timeout: 15_000, interval: 50 })
+    expect(h.manager.get(second.id)?.notice).toBeUndefined()
   })
 
   it('says the brief was not sent when the agent dies after the paste but before Enter', async () => {

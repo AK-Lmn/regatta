@@ -49,14 +49,21 @@ interface Handover {
   fromId: string
   brief: string
   /**
-   * Waiting for the input box, left to the person (the note has the button), given to the pane, or standing
-   * in its input with Enter still to come.
+   * Waiting for the input box, left to the person (the note has the button), given to the pane, standing in
+   * its input with Enter still to come, or standing there with Enter left to the person.
    */
-  phase: 'watching' | 'offered' | 'sending' | 'typed'
+  phase: 'watching' | 'offered' | 'sending' | 'typed' | 'placed'
 }
 
 function sameLimit(plan: ContinuePlan, limit: LimitInfo): boolean {
   return plan.limitText === limit.text && plan.resetsAt === limit.resetsAt
+}
+
+/** Was the brief part of what the person sent? Line ends differ between a copy and a paste, so blanks do not count. */
+function sentBrief(text: string, brief: string): boolean {
+  const flat = (t: string): string => t.replace(/\s+/g, '')
+  // The session keeps the first 16 KB of a prompt.
+  return flat(text).includes(flat(brief).slice(0, 8000))
 }
 
 /** The agent's process is gone, so nothing can be typed into its pane. */
@@ -73,6 +80,7 @@ export class RelayService {
       this.cancelPlan(id)
       this.interruptHandover(id)
     }
+    this.deps.sessions.onUserSubmit = (id, text) => this.personSubmitted(id, text)
     // A pane whose process ended can never finish its handover: say what happened instead of waiting forever.
     this.deps.sessions.onSessionExit = (id) => this.handoverEnded(id)
     this.deps.sessions.onSessionRemoved = (id) => {
@@ -257,8 +265,8 @@ export class RelayService {
   }
 
   /**
-   * The pane's process ended while a handover was on. Enter never went out on a dead pane, so the brief
-   * was not sent in any phase: the note says what happened and keeps the brief to copy, without a button
+   * The pane's process ended while a handover was on. A brief the person sent by hand ended it before, so
+   * this one was not sent in any phase: the note says what happened and keeps the brief to copy, without a button
    * that could send it twice. The old pane keeps its card, so the handover can be started again from there.
    */
   private handoverEnded(id: string): void {
@@ -269,12 +277,31 @@ export class RelayService {
     const name = info ? AGENTS[info.agent].name : 'The agent'
     const again = 'Copy the brief and paste it into a restarted pane, or hand over again from the old pane.'
     const text =
-      handover.phase === 'typed'
+      handover.phase === 'typed' || handover.phase === 'placed'
         ? `${name} ended after the handover brief went in but before Enter was pressed, so it was not sent. ${again}`
         : handover.phase === 'sending'
           ? `${name} ended before the handover brief went in, so nothing was sent. ${again}`
-          : `${name} ended before it got the handover brief. ${again}`
+          : `${name} ended. Regatta had not sent it the handover brief. ${again}`
     this.deps.sessions.notify(id, { text, brief: handover.brief })
+  }
+
+  /**
+   * The person sent something in the pane while the brief was theirs to send. When it was the brief, the
+   * handover is done: no note may say it was not sent, and no button may send it again. The old pane keeps
+   * its card, because what stood in the input is only known from the keys.
+   */
+  private personSubmitted(id: string, text: string): void {
+    const handover = this.handovers.get(id)
+    if (handover?.phase !== 'offered' && handover?.phase !== 'placed') return
+    const { sessions } = this.deps
+    // Enter on a question answers the question, whatever stands in the input.
+    if (sessions.get(id)?.status.state !== 'waiting' && sentBrief(text, handover.brief)) {
+      this.handovers.delete(id)
+      sessions.notify(id, null)
+    } else if (handover.phase === 'placed') {
+      this.handovers.delete(id)
+      sessions.notify(id, { text: 'The handover brief stood in this pane when you pressed Enter. Check whether it was sent.', brief: handover.brief })
+    }
   }
 
   /**
@@ -284,7 +311,7 @@ export class RelayService {
   closeNotice(id: string): void {
     this.deps.sessions.notify(id, null)
     const handover = this.handovers.get(id)
-    if (handover?.phase === 'offered') this.handovers.delete(id)
+    if (handover?.phase === 'offered' || handover?.phase === 'placed') this.handovers.delete(id)
   }
 
   /** The person pressed the button. A second click finds nothing left to send. */
@@ -324,10 +351,10 @@ export class RelayService {
         setTimeout(() => {
           if (cancelled()) return
           if (asking()) {
-            // A question owns the keyboard, whenever it came up. Enter would answer it.
+            // A question owns the keyboard, whenever it came up. Enter would answer it. A usage limit also counts.
             this.handovers.delete(id)
             sessions.notify(id, {
-              text: 'The agent asked something, so Enter was not pressed. Answer it, then check that the brief is there.',
+              text: 'The agent shows a question or a limit, so Enter was not pressed. Look at that first, then check that the brief is there.',
               brief: handover.brief
             })
             return
@@ -347,13 +374,14 @@ export class RelayService {
   /** The person typed in the pane while the brief was on its way, so nothing more of it may go out by itself. */
   private interruptHandover(id: string): void {
     const handover = this.handovers.get(id)
-    if (!handover || handover.phase === 'offered') return
+    if (!handover || handover.phase === 'offered' || handover.phase === 'placed') return
     if (handover.phase !== 'typed') {
       this.offerBrief(id, handover, 'You typed in this pane first, so the handover brief was not sent.')
       return
     }
-    // The text is in the input already. Without a button it cannot get there twice.
-    this.handovers.delete(id)
+    // The text is in the input already. Without a button it cannot get there twice. The new entry cancels
+    // Regatta's own Enter, and the person's Enter ends the handover once it has gone out.
+    this.handovers.set(id, { ...handover, phase: 'placed' })
     this.deps.sessions.notify(id, {
       text: 'The handover brief stands in this pane but was not sent, because you typed before Enter went out.',
       brief: handover.brief
