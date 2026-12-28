@@ -219,7 +219,7 @@ describe('cancelling', () => {
     await emptyTrash(harness.worktrees)
     expect(sh(['worktree', 'list'], harness.repo).trim().split('\n')).toHaveLength(1)
     expect(sh(['branch', '--list', 'regatta/heat-*'], harness.repo).trim()).toBe('')
-    expect(harness.stopped).toEqual(['claude', 'codex'])
+    expect(harness.stopped.sort()).toEqual(['claude', 'codex'])
   }, 60000)
 })
 
