@@ -17,7 +17,7 @@ import {
   looksLikeAgentPrompt,
   looksLikeShellPrompt,
   matchBusy,
-  matchWaiting,
+  matchWaitingAt,
   matchWorking,
   type Pattern
 } from './patterns'
@@ -126,13 +126,20 @@ export class StatusTracker {
       .map((text, row) => ({ text, row }))
       .filter((r) => r.text.trim().length > 0)
     const recent = filled.slice(-8)
-    const bottom = recent.map((r) => r.text).join('\n')
+    const texts = recent.map((r) => r.text)
+    const bottom = texts.join('\n')
     const lastLine = filled[filled.length - 1]?.text ?? ''
     this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
 
     // An answered question that left the screen no longer suppresses a new one with the same words.
     if (this.answeredQuestion !== null && !recent.some((r) => r.text.trim().startsWith(this.answeredQuestion!))) {
       this.answeredQuestion = null
+    }
+    // Only the highest copy of an answered question is the answered one. The same words on a row
+    // below it are a new question, which counts even while the answered copy is still visible.
+    let answeredRow = -1
+    if (this.answeredQuestion !== null) {
+      answeredRow = filled.find((r) => r.text.trim().startsWith(this.answeredQuestion!))?.row ?? -1
     }
 
     // The lowest question on screen is live if the cursor sits on it, or if nobody answered it
@@ -141,9 +148,9 @@ export class StatusTracker {
     let sawQuestion = false
     for (let k = recent.length - 1; k >= 0; k--) {
       const line = recent[k]!
-      const pattern = matchWaiting(line.text, bottom)
+      const pattern = matchWaitingAt(texts, k)
       if (!pattern) continue
-      const below = recent.slice(k + 1).map((r) => r.text).join('\n')
+      const below = texts.slice(k + 1).join('\n')
       // A key hint footer such as "press enter to confirm or esc to cancel" belongs to the
       // dialog above it. Look for the question itself first and fall back to the hint.
       if (pattern.hint && KEY_HINT_FOOTER.test(line.text)) {
@@ -151,13 +158,13 @@ export class StatusTracker {
         continue
       }
       sawQuestion = true
-      if (this.questionIsLive(line.text, line.row, pattern, below, cursorRow)) {
+      if (this.questionIsLive(line.text, line.row, pattern, below, cursorRow, answeredRow)) {
         this.liveQuestion = line.text.trim()
         return this.set('waiting', pattern.label, 'output')
       }
       break
     }
-    if (!sawQuestion && hint && this.questionIsLive(hint.text, hint.row, hint.pattern, hint.below, cursorRow)) {
+    if (!sawQuestion && hint && this.questionIsLive(hint.text, hint.row, hint.pattern, hint.below, cursorRow, answeredRow)) {
       this.liveQuestion = hint.text.trim()
       return this.set('waiting', hint.pattern.label, 'output')
     }
@@ -295,12 +302,21 @@ export class StatusTracker {
   /**
    * A question on screen is live when the cursor sits on it, or when nobody answered it and the
    * agent has not started working again below it. A key hint footer below a question is part of
-   * the dialog, so only real work below counts as starting again.
+   * the dialog, so only real work below counts as starting again. Only the highest copy of an
+   * answered question is suppressed; the same words below it are a new question.
    */
-  private questionIsLive(text: string, row: number, pattern: Pattern, below: string, cursorRow: number): boolean {
+  private questionIsLive(
+    text: string,
+    row: number,
+    pattern: Pattern,
+    below: string,
+    cursorRow: number,
+    answeredRow: number
+  ): boolean {
     const onCursor = row === cursorRow
     const resumed = (pattern.with ? matchBusy(below) : matchWorking(below)) !== null
-    const answered = this.answeredQuestion !== null && text.trim().startsWith(this.answeredQuestion)
+    const answered =
+      this.answeredQuestion !== null && row === answeredRow && text.trim().startsWith(this.answeredQuestion)
     return onCursor || (!resumed && !answered)
   }
 

@@ -106,6 +106,20 @@ const OPENCODE_PERMISSION_SAVE = `△ Permission required
  Allow once  Always allow  Reject
 ⇆ select  enter confirm`
 
+/** OpenCode permission prompt for an edit, from permission.tsx: header, EditBody diff, action row.
+ *  Eleven rows, so the eight-row window keeps only the diff, the action row and the footer. */
+const OPENCODE_PERMISSION_DIFF = `△ Permission required
+  → Edit src/a.ts
+  @@ -1,7 +1,7 @@
+   const one = 1
+-  const value = 1
++  const value = 2
+   const three = 3
+   const four = 4
+   const five = 5
+Allow once  Always allow  Reject
+⇆ select  enter confirm`
+
 /** OpenCode question form: form.tsx title, "Field 1 of 2 · 0/2 completed" and the answer rows. */
 const OPENCODE_FORM = `Format the output
 Field 1 of 2 · 0/2 completed
@@ -116,9 +130,8 @@ Choose a format
 /** Qwen loading line while a confirmation is open: LoadingIndicator.tsx with the waiting frame. */
 const QWEN_LOADING = `  ⠏ Waiting for user confirmation...`
 
-/** The same line in a narrow terminal, where the frame and the words stack on two rows. */
-const QWEN_LOADING_NARROW = `  ⠏
-  Waiting for user confirmation...`
+/** The same line in a narrow pane, where LoadingIndicator.tsx truncates the phrase at the pane edge. */
+const QWEN_LOADING_CUT = `  ⠏ Waiting for user confirma`
 
 /** Qwen remove-directory confirm: PermissionsDialog.tsx ws-remove-confirm view. */
 const QWEN_CONFIRM = `Remove directory?
@@ -351,13 +364,6 @@ describe('questions the agents ask', () => {
     const s = new StatusTracker('qwen', 'output', { now: () => 1_000_000 })
     s.onInput('run the tests\r')
     s.onScreen(QWEN_LOADING)
-    expect(s.get().state).toBe('waiting')
-  })
-
-  it('qwen: reads the waiting line when the frame stacks above the words', () => {
-    const s = new StatusTracker('qwen', 'output', { now: () => 1_000_000 })
-    s.onInput('run the tests\r')
-    s.onScreen(QWEN_LOADING_NARROW)
     expect(s.get().state).toBe('waiting')
   })
 
@@ -821,4 +827,107 @@ describe('screens where nothing is asked', () => {
       }
     })
   }
+})
+
+// Repairs after the review of this pull request. Every test here fails on the previous head:
+// the paired patterns read the question and its choice anywhere in the window, the OpenCode
+// action row alone counted for nothing, a same-word question below its answered copy was
+// suppressed, and the Aider pattern scanned a long row quadratically.
+describe('review repairs', () => {
+  it('gemini: a finished answer that names the question and the choice in separate sentences stays quiet', () => {
+    const status = run('gemini', 'output', {
+      flow: 'idle',
+      screen: 'The confirmation uses "Apply this change?" as its title.\nThe first choice is labeled "Allow once".\nAll done.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('gemini: a bullet, a quote and a code line before the choice words stay quiet', () => {
+    for (const screen of [
+      'Apply this change? is the title in the docs.\n- Allow once\n> ',
+      'Apply this change? is the title in the docs.\n"Allow once"\n> ',
+      'Apply this change? is the title in the docs.\nconst choice = "Allow once"\n> '
+    ]) {
+      const status = run('gemini', 'output', { flow: 'idle', screen })
+      expect(status.state, `screen: ${JSON.stringify(screen)}`).not.toBe('waiting')
+    }
+  })
+
+  it('qwen: a finished answer that names the question and the choice in separate sentences stays quiet', () => {
+    const status = run('qwen', 'output', {
+      flow: 'idle',
+      screen: 'Qwen asks "Apply this change?" before edits.\nPick "Yes, allow once" to apply.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('opencode: a finished answer that names the header and the action in separate sentences stays quiet', () => {
+    const status = run('opencode', 'output', {
+      flow: 'idle',
+      screen: 'The header says "Permission required" in the source.\nThe first action is "Allow once".\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('opencode forms: a finished answer that names the field header and Submit in separate sentences stays quiet', () => {
+    const status = run('opencode', 'output', {
+      flow: 'idle',
+      screen: 'The form shows Field 1 of 2 in its header.\nPress Submit when the answers are in.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('codex: a documented question above an example row that begins with a number stays quiet', () => {
+    const status = run('codex', 'notify', {
+      flow: 'idle',
+      screen: 'Codex documents "Would you like to run the following command?" for approvals.\n1. Yes\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('gemini: a choice row above the question row does not count', () => {
+    const status = run('gemini', 'output', { flow: 'submit', screen: '❯ Allow once\nApply this change?\n> ' })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('opencode: the action row alone reads as waiting when a long diff pushes the header out of the window', () => {
+    const status = run('opencode', 'output', { flow: 'submit', screen: OPENCODE_PERMISSION_DIFF })
+    expect(status.state).toBe('waiting')
+  })
+
+  it('opencode: the action words quoted in a prose row stay quiet even under the header', () => {
+    const status = run('opencode', 'output', {
+      flow: 'submit',
+      screen: '△ Permission required\nThe actions read Allow once, Always allow and Reject in the source.\n> '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('qwen: reads the waiting line when a narrow pane cuts the phrase', () => {
+    const status = run('qwen', 'output', { flow: 'submit', screen: QWEN_LOADING_CUT })
+    expect(status.state).toBe('waiting')
+  })
+
+  it('qwen: a new question with the same words below the answered copy counts as waiting', () => {
+    const status = run('qwen', 'output', {
+      flow: 'answered',
+      question: QWEN_EDIT,
+      screen: 'Apply this change?\n❯ Yes, allow once\n✓ Applied\nApply this change?\n❯ Yes, allow once',
+      cursorRow: 4
+    })
+    expect(status.state).toBe('waiting')
+  })
+
+  it('aider: one long row without the default is scanned in linear time', () => {
+    // The old pattern scanned this row quadratically (337 ms here against 3 ms now).
+    const row = '? (Y)es/(N)o '.repeat(7700)
+    expect(row.length).toBeGreaterThanOrEqual(100_000)
+    const s = new StatusTracker('aider', 'output', { now: () => 1_000_000 })
+    s.onInput('go\r')
+    const start = performance.now()
+    s.onScreen(row)
+    const elapsed = performance.now() - start
+    expect(s.get().state).not.toBe('waiting')
+    expect(elapsed).toBeLessThan(100)
+  })
 })
