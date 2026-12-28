@@ -158,7 +158,7 @@ export class StatusTracker {
     let sawQuestion = false
     for (let k = recent.length - 1; k >= 0; k--) {
       const line = recent[k]!
-      const pattern = matchWaitingAt(texts, k)
+      const pattern = matchWaitingAt(texts, k, this.agent)
       if (!pattern) continue
       const below = texts.slice(k + 1).join('\n')
       // A key hint footer such as "press enter to confirm or esc to cancel" belongs to the

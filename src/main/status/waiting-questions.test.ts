@@ -1097,3 +1097,107 @@ describe('review repairs, second round', () => {
     }
   })
 })
+
+// Third round, after the comparison run showed the new head still said waiting on finished
+// answers. Quoted rows ("> ...") and numbered list items ("1. ...") counted as dialog rows
+// because >, digits and dots were decoration; the aider pattern matched anywhere in a row; the
+// Qwen waiting line swallowed any trailing prose; and a complete dialog pasted into an answer
+// counted even with answer text below it. A real dialog is the last thing on the screen apart
+// from its own hints and the agent's input box, so the agent-specific patterns now require that.
+describe('review repairs, third round', () => {
+  it('aider: the prompt words quoted in a sentence, a list, a quote or a code block stay quiet', () => {
+    const screens = [
+      'The prompt ends with "Create new file? (Y)es/(N)o [Yes]: " in the source.\n> ',
+      '- Create new file? (Y)es/(N)o [Yes]: \n> ',
+      '> Create new file? (Y)es/(N)o [Yes]: \n> ',
+      '```\nCreate new file? (Y)es/(N)o [Yes]: \n```\n> ',
+      '| Prompt | Create new file? (Y)es/(N)o [Yes]: |\n> '
+    ]
+    for (const screen of screens) {
+      const status = run('aider', 'output', { flow: 'idle', screen })
+      expect(status.state, `screen: ${JSON.stringify(screen)}`).not.toBe('waiting')
+    }
+  })
+
+  it('quoted rows and numbered list items are prose, not dialog rows', () => {
+    const screens: Array<[AgentKind, SignalSource, string]> = [
+      ['gemini', 'output', '> Apply this change?\n> ❯ Allow once\nAll done.\n> '],
+      ['gemini', 'output', '1. Apply this change?\n2. Allow once\nAll done.\n> '],
+      ['opencode', 'output', '> △ Permission required\n> Allow once  Always allow  Reject\nAll done.\n❯ '],
+      ['opencode', 'output', '1. Field 1 of 2 · 0/2 completed\nAll done.\n❯ '],
+      ['codex', 'notify', '> Would you like to run the following command?\n> › 1. Yes, proceed (y)\nAll done.\n> '],
+      ['qwen', 'output', '> Are you sure you want to proceed?\n> Enter to confirm · Esc to cancel\nAll done.\n> ']
+    ]
+    for (const [agent, signals, screen] of screens) {
+      const status = run(agent, signals, { flow: 'idle', screen })
+      expect(status.state, `agent ${agent} screen: ${JSON.stringify(screen)}`).not.toBe('waiting')
+    }
+  })
+
+  it('a dialog pasted into a code block stays quiet', () => {
+    const screens: Array<[AgentKind, SignalSource, string]> = [
+      ['opencode', 'output', '```\n△ Permission required\n Allow once  Always allow  Reject\n```\nAll done.\n❯ '],
+      ['opencode', 'output', '```\nAllow once  Always allow  Reject\n```\nAll done.\n❯ '],
+      ['opencode', 'output', '```\nField 1 of 2 · 0/2 completed\n```\nAll done.\n❯ '],
+      ['qwen', 'output', '```\n  ⠏ Waiting for user confirmation...\n```\nAll done.\n> '],
+      ['gemini', 'output', '```\nApply this change?\n❯ Allow once\n```\nAll done.\n> ']
+    ]
+    for (const [agent, signals, screen] of screens) {
+      const status = run(agent, signals, { flow: 'idle', screen })
+      expect(status.state, `agent ${agent} screen: ${JSON.stringify(screen)}`).not.toBe('waiting')
+    }
+  })
+
+  it('a complete dialog pasted into an answer with text below it stays quiet', () => {
+    const screens: Array<[AgentKind, SignalSource, string]> = [
+      [
+        'gemini',
+        'output',
+        'Here is the dialog it shows:\nApply this change?\n❯ Allow once\n  Allow for this session\n  No, suggest changes (esc)\nAll done.\n> '
+      ],
+      [
+        'opencode',
+        'output',
+        'Here is the dialog:\n△ Permission required\n Allow once  Always allow  Reject\n⇆ select  enter confirm\nAll done.\n❯ '
+      ],
+      [
+        'qwen',
+        'output',
+        'As documented:\nAre you sure you want to remove this directory from the workspace?\nEnter to confirm · Esc to cancel\nAll done.\n> '
+      ],
+      [
+        'qwen',
+        'output',
+        'As documented:\n  ⠏ Waiting for user confirmation...\nAll done.\n> '
+      ]
+    ]
+    for (const [agent, signals, screen] of screens) {
+      const status = run(agent, signals, { flow: 'idle', screen })
+      expect(status.state, `agent ${agent} screen: ${JSON.stringify(screen)}`).not.toBe('waiting')
+    }
+  })
+
+  it('the OpenCode wide action row followed by prose after a gap stays quiet', () => {
+    const status = run('opencode', 'output', {
+      flow: 'idle',
+      screen: 'Allow once   Always allow   Reject   are the three actions listed.\n❯ '
+    })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('qwen: the waiting words inside a prose row stay quiet', () => {
+    const status = run('qwen', 'output', { flow: 'idle', screen: 'Waiting for user input is expected here.\n> ' })
+    expect(status.state).not.toBe('waiting')
+  })
+
+  it('a complete dialog pasted as the last thing before the input prompt still counts (known limit)', () => {
+    // Row for row this is indistinguishable from a real dialog screen: the dialog is the last
+    // thing on the screen apart from the agent's input box. The comparison run counts how often
+    // this happens; no row-based rule can tell these apart.
+    const status = run('gemini', 'output', {
+      flow: 'idle',
+      screen: 'As documented:\nApply this change?\n❯ Allow once\n  Allow for this session\n  No, suggest changes (esc)\n> '
+    })
+    expect(status.state).toBe('waiting')
+  })
+})
