@@ -63,6 +63,15 @@ export interface SessionStatus {
   source: 'hook' | 'output' | 'process' | 'input' | 'timer'
 }
 
+/** The program in front in a pane's terminal. */
+export interface ForegroundProgram {
+  name: string
+  /** The pane's own shell, so no command runs in front of it. */
+  isShell: boolean
+  /** Paused with Ctrl+Z behind the shell's prompt. */
+  paused?: boolean
+}
+
 export interface SessionInfo {
   id: string
   agent: AgentKind

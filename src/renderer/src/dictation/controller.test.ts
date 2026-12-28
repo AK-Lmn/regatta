@@ -154,10 +154,11 @@ describe('the microphone-open time limit', () => {
 describe('dictation target', () => {
   const first = { id: 'first', agent: 'codex', exitCode: null, status: { state: 'idle' } } as SessionInfo
 
-  it.each(['closed', 'stopped'])('offers the transcript for copying when the pane is %s during transcription', async (reason) => {
+  it.each(['closed', 'stopped', 'asking before it closes'])('offers the transcript for copying when the pane is %s during transcription', async (reason) => {
     const mic = makeLateMic({ value: false })
     const { controller, win, bridge, useDictation } = await world(async () => 'Keep these words')
     const { useSessions } = await import('../store/sessions')
+    const { useUi } = await import('../store/ui')
     win.AudioContext = mic.audioContext
     mic.resolve()
     useSessions.setState({ focusedId: 'first', sessions: { first } })
@@ -165,10 +166,24 @@ describe('dictation target', () => {
     await vi.advanceTimersByTimeAsync(0)
     controller.toggleDictation()
     const stopped = { ...first, status: { state: 'failed', source: 'process' } } as SessionInfo
-    useSessions.setState({ focusedId: null, sessions: reason === 'closed' ? {} : { first: stopped } })
+    if (reason === 'asking before it closes') {
+      useUi.getState().setCloseConfirm({ sessionId: 'first', message: '', confirmLabel: '', resolve: () => undefined })
+    } else useSessions.setState({ focusedId: null, sessions: reason === 'closed' ? {} : { first: stopped } })
     await vi.advanceTimersByTimeAsync(0)
     expect(bridge.send).not.toHaveBeenCalled()
     expect(useDictation.getState().keptText).toBe('Keep these words')
+    // A question covers the Copy button: the words stay, and the time to copy them starts again after it.
+    const ask = { sessionId: 'first', message: '', confirmLabel: '', resolve: () => undefined }
+    if (reason !== 'asking before it closes') {
+      await vi.advanceTimersByTimeAsync(9000)
+      useUi.getState().setCloseConfirm(ask)
+    }
+    await vi.advanceTimersByTimeAsync(60_000)
+    useUi.getState().setCloseConfirm(null)
+    await vi.advanceTimersByTimeAsync(9000)
+    expect(useDictation.getState().keptText).toBe('Keep these words')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(useDictation.getState().keptText).toBeNull()
   }, 20000)
 
   it('keeps a pending transcript in its original pane when the shortcut is used again', async () => {

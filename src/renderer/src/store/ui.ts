@@ -12,6 +12,13 @@ export const DENSITY_FONT: Record<Exclude<Density, 'auto'>, number> = {
   dense: 11.5
 }
 
+interface CloseConfirmState {
+  sessionId: string
+  message: string
+  confirmLabel: string
+  resolve: (confirmed: boolean) => void
+}
+
 interface UiState {
   mode: Mode
   layoutId: LayoutId
@@ -25,6 +32,8 @@ interface UiState {
   density: Density
   /** Session whose checkpoints are shown. Without one, those of the project folder. */
   checkpointsFor: string | null
+  /** A pending close confirmation dialog, or null when none is shown. */
+  closeConfirm: CloseConfirmState | null
   openCheckpoints: (sessionId: string | null) => void
   setMode: (mode: Mode) => void
   setLayout: (id: LayoutId, pinned?: boolean) => void
@@ -34,6 +43,7 @@ interface UiState {
   toggleSidePanel: (panel: SidePanel) => void
   openOverlay: (overlay: Overlay) => void
   setDensity: (density: Density) => void
+  setCloseConfirm: (confirm: CloseConfirmState | null) => void
 }
 
 export const useUi = create<UiState>((set) => ({
@@ -47,6 +57,7 @@ export const useUi = create<UiState>((set) => ({
   overlay: null,
   density: 'auto',
   checkpointsFor: null,
+  closeConfirm: null,
   openCheckpoints: (sessionId) => set({ checkpointsFor: sessionId, overlay: 'checkpoints' }),
   setMode: (mode) => set({ mode }),
   setLayout: (layoutId, pinned = true) => set({ layoutId, layoutPinned: pinned, maximizedId: null }),
@@ -55,5 +66,6 @@ export const useUi = create<UiState>((set) => ({
   setSidebarTab: (sidebarTab) => set({ sidebarTab, sidebarOpen: true }),
   toggleSidePanel: (panel) => set((s) => ({ sidePanel: s.sidePanel === panel ? null : panel })),
   openOverlay: (overlay) => set({ overlay }),
-  setDensity: (density) => set({ density })
+  setDensity: (density) => set({ density }),
+  setCloseConfirm: (closeConfirm) => set({ closeConfirm })
 }))

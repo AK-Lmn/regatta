@@ -1,6 +1,6 @@
 // Small UI primitives shared by every mode.
 
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type Ref } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type Ref } from 'react'
 
 function cx(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -64,10 +64,46 @@ interface PopoverProps {
   testId?: string
 }
 
-/** A click-to-open panel anchored under its button. Closes on outside click or Escape. */
+/**
+ * A click-to-open panel under its button. It is drawn in the browser's top layer, so a narrow
+ * pane cannot cut it off, and stays next to its button in the page, so Tab goes from one to the
+ * other. Kept inside the window. Closes on outside click or Escape.
+ */
 export function Popover({ button, children, align = 'start', width = 260, testId }: PopoverProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState({ top: 0, left: 0 })
+
+  useLayoutEffect(() => {
+    const anchor = ref.current
+    const menu = menuRef.current
+    if (!open || !anchor || !menu) return
+    const place = (): void => {
+      const rect = anchor.getBoundingClientRect()
+      const margin = 8
+      const left = align === 'end' ? rect.right - menu.offsetWidth : rect.left
+      const below = rect.bottom + 6
+      // Above the button when there is no room below.
+      const top = below + menu.offsetHeight > window.innerHeight - margin ? rect.top - menu.offsetHeight - 6 : below
+      const next = {
+        top: Math.max(margin, top),
+        left: Math.max(margin, Math.min(left, window.innerWidth - menu.offsetWidth - margin))
+      }
+      setPos((now) => (now.top === next.top && now.left === next.left ? now : next))
+    }
+    // No event tells that the button moved: a side panel opens, a pane is maximized, the list in
+    // the menu arrives late. So look once per frame while the menu is open.
+    let frame = 0
+    const follow = (): void => {
+      place()
+      frame = requestAnimationFrame(follow)
+    }
+    menu.showPopover()
+    follow()
+    return () => cancelAnimationFrame(frame)
+  }, [open, align])
+
   useEffect(() => {
     if (!open) return
     const onDown = (e: MouseEvent): void => {
@@ -83,17 +119,20 @@ export function Popover({ button, children, align = 'start', width = 260, testId
       window.removeEventListener('keydown', onKey)
     }
   }, [open])
+
   return (
     <div ref={ref} className="relative no-drag">
       {button({ open, toggle: () => setOpen((o) => !o) })}
       {open && (
         <div
+          ref={menuRef}
+          popover="manual"
           data-testid={testId}
-          style={{ width }}
+          style={{ width, ...pos }}
           className={cx(
-            'absolute top-[calc(100%+6px)] z-50 rounded-xl border border-line-strong bg-raised/95 p-1.5 backdrop-blur-xl',
-            'shadow-[0_18px_50px_-12px_rgba(0,0,0,0.75)] animate-pop-in origin-top',
-            align === 'end' ? 'right-0' : 'left-0'
+            // block: a field with autoFocus takes the focus before the panel is shown.
+            'fixed inset-auto m-0 block no-drag overflow-visible rounded-xl border border-line-strong bg-raised/95 p-1.5 text-fg backdrop-blur-xl',
+            'shadow-[0_18px_50px_-12px_rgba(0,0,0,0.75)] animate-pop-in origin-top'
           )}
         >
           {children(() => setOpen(false))}

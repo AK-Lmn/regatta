@@ -1,16 +1,23 @@
 // SessionManager: owns every agent terminal (pty), its hidden screen copy and its status tracker.
 
+import { execFile as execFileCb } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
+import { promisify } from 'node:util'
 import { spawn, type IPty } from '@lydell/node-pty'
 import { Terminal as HeadlessTerminal } from '@xterm/headless'
 import type { EventChannels } from '../shared/ipc'
-import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, LimitInfo, PaneNotice, SessionInfo, SessionState, SessionStatus, WorktreeInfo } from '../shared/types'
+import type { AgentKind, CreateSessionOptions, DetectedAgent, ForegroundProgram, LaunchSetOptions, LimitInfo, PaneNotice, SessionInfo, SessionState, SessionStatus, WorktreeInfo } from '../shared/types'
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { readRows } from './status/rows'
 import { StatusTracker } from './status/tracker'
 import { enterDelay, isTerminalReport, typedText, type HeldKey } from './typed-text'
 
+const execFile = promisify(execFileCb)
+
+/** Names a shell can have at its prompt, as the system reports them. */
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'nu', 'pwsh'])
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
 const SCREEN_MS = 120
@@ -708,6 +715,29 @@ export class SessionManager {
 
   kill(id: string): void {
     this.sessions.get(id)?.pty?.kill()
+  }
+
+  /**
+   * What runs in front in the pane's terminal, or null when that is unknown. The name alone does not tell:
+   * a script runs under a shell's name too, but in a process group of its own. Behind the prompt a program
+   * can be paused with Ctrl+Z, such as an editor with text that is not saved.
+   */
+  async foreground(id: string): Promise<ForegroundProgram | null> {
+    const s = this.sessions.get(id)
+    if (!s?.pty) return null
+    try {
+      const { stdout } = await execFile('ps', ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,comm='], { timeout: 1500, maxBuffer: 16 << 20 })
+      const rows = stdout.split('\n').map((line) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line))
+      const pid = String(s.pty.pid)
+      const shell = rows.find((row) => row?.[1] === pid)
+      const name = basename(s.pty.process)
+      if (!shell || Number(shell[4]) <= 0 || !name) return null
+      if (shell[3] !== shell[4] || !(SHELLS.has(name) || name === basename(s.info.command))) return { name, isShell: false }
+      const paused = rows.find((row) => row?.[2] === pid && row[5]!.startsWith('T'))
+      return paused ? { name: basename(paused[6]!), isShell: false, paused: true } : { name, isShell: true }
+    } catch {
+      return null
+    }
   }
 
   remove(id: string): void {
