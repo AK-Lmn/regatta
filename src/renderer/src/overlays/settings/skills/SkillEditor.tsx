@@ -76,10 +76,10 @@ export function SkillEditor({ skill, usedBy, onClose }: SkillEditorProps): React
           <label htmlFor="skills-description" className="block text-[12px] font-medium text-fg">
             Description
           </label>
-          <input
+          <textarea
             id="skills-description"
             data-testid="skills-description"
-            type="text"
+            rows={2}
             value={description}
             onChange={(e) => {
               setDescription(e.target.value)
@@ -87,7 +87,7 @@ export function SkillEditor({ skill, usedBy, onClose }: SkillEditorProps): React
             }}
             placeholder="One line: what the skill is for"
             maxLength={160}
-            className="mt-1.5 w-full rounded-lg border border-line-strong bg-raised px-3 py-1.5 text-[12.5px] text-fg outline-none placeholder:text-faint focus:border-accent/60"
+            className="mt-1.5 w-full resize-y rounded-lg border border-line-strong bg-raised px-3 py-1.5 text-[12.5px] text-fg outline-none placeholder:text-faint focus:border-accent/60"
           />
         </div>
 
