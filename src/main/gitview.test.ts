@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { errorLine, gitCommit, gitEnv, gitDiff, gitLog, gitOverview, gitStage, gitUnstage, gitWorktrees, hooksFor, hooksFromPaths, setHooksSandbox } from './gitview'
 import { createWorktree } from './git'
@@ -1470,7 +1471,7 @@ describe('a partial clone is never fetched into', () => {
     sh(['add', '.'], source)
     sh(['commit', '-m', 'c3'], source)
     const clone = join(temp('regatta-pc-dst-'), 'clone')
-    execFileSync('git', ['clone', '-q', '--filter=blob:none', `file://${source}`, clone], { encoding: 'utf8', timeout: 30000 })
+    execFileSync('git', ['clone', '-q', '--filter=blob:none', pathToFileURL(source).href, clone], { encoding: 'utf8', timeout: 30000 })
     configure(clone)
     const marker = join(temp('regatta-marker-'), 'ran')
     const wrapper = join(temp('regatta-up-'), 'up.sh')
