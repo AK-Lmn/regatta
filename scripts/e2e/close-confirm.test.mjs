@@ -12,7 +12,9 @@ export default async function closeConfirm() {
   await t.step('silent command in a Terminal asks before closing', async () => {
     await t.startAgent('Terminal')
     // Run a command that prints once and then stays silent while it keeps running.
-    await t.typeInto(0, "sh -c 'echo start; sleep 1000'")
+    // echo is a shell builtin, so the output triggers the working state.
+    // sleep then runs as the foreground process, silent.
+    await t.typeInto(0, 'echo start && sleep 1000')
     // Wait for the pane to go from working to quiet (the silence timer).
     await t.waitForState(0, 'quiet', 15000)
     t.check('the pane is quiet while the command still runs', (await t.stateOf(0)) === 'quiet')
