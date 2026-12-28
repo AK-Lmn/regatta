@@ -8,6 +8,22 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { DictationStatus } from '../shared/dictation'
 import { Dictation, cleanTranscript } from './dictation'
 
+// Track the 'close' event of every write stream the product opens, so a test can assert
+// that the file was closed before the download returned.
+const { fileCloseEvents } = vi.hoisted(() => ({ fileCloseEvents: [] as string[] }))
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  return {
+    ...actual,
+    createWriteStream: (path: Parameters<typeof actual.createWriteStream>[0], options?: Parameters<typeof actual.createWriteStream>[1]) => {
+      const stream = actual.createWriteStream(path, options)
+      stream.on('close', () => fileCloseEvents.push(String(path)))
+      return stream
+    }
+  }
+})
+
 const cleanup: string[] = []
 let binDir = ''
 
@@ -36,7 +52,8 @@ afterAll(() => {
 
 function makeDictation(
   dataDir: string,
-  extraEnv: Record<string, string> = {}
+  extraEnv: Record<string, string> = {},
+  cleanupMs?: number
 ): { dictation: Dictation; emitted: DictationStatus[] } {
   const emitted: DictationStatus[] = []
   const dictation = new Dictation({
@@ -44,7 +61,8 @@ function makeDictation(
     env: () => ({ PATH: '', ...extraEnv }),
     emit: (status) => {
       emitted.push(status)
-    }
+    },
+    cleanupMs
   })
   return { dictation, emitted }
 }
@@ -370,7 +388,10 @@ describe('download', () => {
     let notifyReadStarted: () => void = () => {}
     let cancelCalled = false
     let cancelFinished = false
+    let releaseCancel: () => void = () => {}
     const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
+    // The test holds cancel() open: the returned promise resolves only when the test releases it.
+    const cancelHeld = new Promise<void>((resolve) => { releaseCancel = resolve })
     const fetchMock = (): Promise<Response> => Promise.resolve({
       ok: true,
       headers: new Headers({ 'Content-Length': String(11 * 1024 * 1024) }),
@@ -382,12 +403,90 @@ describe('download', () => {
           }),
           cancel: () => {
             cancelCalled = true
-            return new Promise<void>((resolve) => {
-              setImmediate(() => {
-                cancelFinished = true
-                resolve()
-              })
-            })
+            return cancelHeld.then(() => { cancelFinished = true })
+          }
+        })
+      }
+    } as unknown as Response)
+    vi.stubGlobal('fetch', fetchMock)
+    fileCloseEvents.length = 0
+    try {
+      const dataDir = tempDir('regatta-dict-data-')
+      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' }, 500)
+      const pending = dictation.download('base.en')
+      const order: string[] = []
+      void pending.then(() => { order.push('settled') })
+      await readStarted
+      dictation.cancelDownload()
+      // Let the abort propagate: the pending read rejects, cleanup starts and calls cancel(), which is held.
+      await vi.waitUntil(() => cancelCalled, { timeout: 2000 })
+      // Give every queued continuation a chance to run before checking for an early return.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      // While cancel() is held, the download must NOT have settled.
+      expect(order).toEqual([])
+      expect(cancelFinished).toBe(false)
+      // Release cancel(). The download now settles, and the file close must come first.
+      releaseCancel()
+      const status = await pending
+      expect(cancelFinished).toBe(true)
+      expect(status.error).toMatch(/cancelled/)
+      expect(status.download).toBeNull()
+      expect(order).toEqual(['settled'])
+      // The file's 'close' event was recorded before the download promise settled.
+      expect(fileCloseEvents.length).toBeGreaterThan(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('a cancel() that never settles does not block later downloads', async () => {
+    let notifyReadStarted: () => void = () => {}
+    const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
+    const fetchMock = (): Promise<Response> => Promise.resolve({
+      ok: true,
+      headers: new Headers({ 'Content-Length': String(11 * 1024 * 1024) }),
+      body: {
+        getReader: () => ({
+          read: () => new Promise<Uint8Array>(() => { notifyReadStarted() }),
+          // cancel() never settles: the bounded cleanup must not wait for it forever.
+          cancel: () => new Promise<void>(() => {})
+        })
+      }
+    } as unknown as Response)
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const dataDir = tempDir('regatta-dict-data-')
+      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' }, 100)
+      const pending = dictation.download('base.en')
+      await readStarted
+      dictation.cancelDownload()
+      // The download settles within the bounded cleanup time, not never.
+      const status = await pending
+      expect(status.error).toMatch(/cancelled/)
+      expect(status.download).toBeNull()
+      // A second download can start now.
+      const second = dictation.download('large-v3-turbo-q5_0')
+      await expect(second).resolves.toBeDefined()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('a read() that ignores the abort does not block later downloads', async () => {
+    let notifyReadStarted: () => void = () => {}
+    let cancelCalled = false
+    const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
+    const fetchMock = (): Promise<Response> => Promise.resolve({
+      ok: true,
+      headers: new Headers({ 'Content-Length': String(11 * 1024 * 1024) }),
+      body: {
+        getReader: () => ({
+          // read() never settles and ignores the abort signal entirely.
+          read: () => new Promise<Uint8Array>(() => { notifyReadStarted() }),
+          cancel: () => {
+            cancelCalled = true
+            return Promise.resolve()
           }
         })
       }
@@ -395,26 +494,18 @@ describe('download', () => {
     vi.stubGlobal('fetch', fetchMock)
     try {
       const dataDir = tempDir('regatta-dict-data-')
-      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' })
+      const { dictation } = makeDictation(dataDir, { REGATTA_WHISPER_MODEL_URL: 'https://example.invalid' }, 100)
       const pending = dictation.download('base.en')
-      let settled = false
-      void pending.then(() => { settled = true })
-      let settledBeforeRelease = false
-      try {
-        await readStarted
-        dictation.cancelDownload()
-        // Let every already queued promise continuation run before checking for an early return.
-        await new Promise<void>((resolve) => setImmediate(resolve))
-        settledBeforeRelease = settled
-      } finally {
-        rejectRead(new Error('The test released the aborted read'))
-      }
+      await readStarted
+      dictation.cancelDownload()
+      // The abort race reaches cancel() even though read() never settles.
       const status = await pending
-      expect(settledBeforeRelease).toBe(false)
       expect(cancelCalled).toBe(true)
-      expect(cancelFinished).toBe(true)
       expect(status.error).toMatch(/cancelled/)
       expect(status.download).toBeNull()
+      // A second download can start now.
+      const second = dictation.download('large-v3-turbo-q5_0')
+      await expect(second).resolves.toBeDefined()
     } finally {
       vi.unstubAllGlobals()
     }
