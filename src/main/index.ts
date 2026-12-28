@@ -54,6 +54,7 @@ import { Notifier } from './notifier'
 import { runSearch } from './search'
 import { SessionManager } from './sessions'
 import { SettingsStore } from './settings'
+import { inTurn } from './start-turn'
 
 // Git variables that point at one repository (GIT_DIR, GIT_WORK_TREE and the rest) must never reach the git,
 // agents and checks Regatta starts, or they would read and change a different folder than the one shown.
@@ -91,7 +92,8 @@ interface SecondStart {
 }
 function askForLock(): boolean {
   const project = process.env['REGATTA_CWD']
-  return app.requestSingleInstanceLock({ project: project ? resolve(project) : undefined } satisfies SecondStart)
+  // In turn, or two starts at the same moment can both be told that they are the first.
+  return inTurn(app.getPath('userData'), () => app.requestSingleInstanceLock({ project: project ? resolve(project) : undefined } satisfies SecondStart))
 }
 /** Whether the lock names another program that runs. It is a link to "<computer>-<process id>", and a crash leaves it behind. */
 function otherCopyRuns(): boolean {

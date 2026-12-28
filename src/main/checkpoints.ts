@@ -1389,7 +1389,9 @@ export class Checkpoints {
       this.makeStore(ctx.shadowDir)
       const fd = await tryStoreLock(ctx.shadowDir, until - performance.now()).catch((err) => {
         this.log(`Could not lock ${ctx.shadowDir}`, err)
-        throw new CheckpointError('Regatta could not lock the checkpoint folder. Check that its disk is connected and writable.')
+        // No full stop at the end: the text is put inside round brackets when a step shows it, and a
+        // stop there would read as a stray ".)".
+        throw new CheckpointError('Regatta could not lock the checkpoint folder. Check that its disk is connected and writable')
       })
       if (fd !== null) return fd
       if (performance.now() >= until) throw new StoreBusyError(`another program was still recording this folder after ${LOCK_WAIT_MS / 1000} seconds`)
@@ -1912,7 +1914,16 @@ export class Checkpoints {
       // An interrupted first snapshot can also leave git init or git config unfinished.
       for (const file of [lock, ...locksOf('init', ctx.gitDir, '')]) await this.clearStaleLock(file, ours)
       // The mark of a snapshot that was cut off stays until its lock is gone.
-      if (existsSync(lock)) throw new CheckpointError(`the lock file ${lock} is there, so another program may be using this store`)
+      if (existsSync(lock)) {
+        // A lock that is not a minute old yet goes once it is, when nobody has it open: say when trying again helps.
+        const st = lstatSync(lock, { throwIfNoEntry: false })
+        const young = st !== undefined && Math.abs(Date.now() - st.mtimeMs) < LEFT_BEHIND_MS
+        throw new CheckpointError(
+          young
+            ? `the lock file ${lock} is there and less than a minute old, so another program may be using this store. Try again in a minute`
+            : `the lock file ${lock} is there, so another program may be using this store`
+        )
+      }
       if (fd !== undefined) marked = this.mark(fd, '1')
       const locked = { ...ctx, storeLock: fd }
       const folder = await this.writeFolderNow(locked, stop)

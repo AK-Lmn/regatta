@@ -16,7 +16,7 @@ interface Ctl {
   /** Runs once, right after something was appended to a file. */
   afterAppend: (() => void) | null
   /** What taking the lock of a store, or writing its mark, runs into. */
-  guard: 'no locks' | 'disk full' | null
+  guard: 'no locks' | 'disk full' | 'lock error' | null
 }
 const ctl = vi.hoisted(() => ({ events: [], fds: new Map(), fault: null, afterAppend: null, guard: null }) as Ctl)
 
@@ -28,6 +28,7 @@ vi.mock('node:fs', async (importOriginal) => {
     openSync: (path: string, flags?: string, mode?: number) => {
       const lock = String(path).endsWith('/snapshot')
       if (lock && c.guard === 'no locks') throw Object.assign(new Error('ENOTSUP: operation not supported, open'), { code: 'ENOTSUP' })
+      if (lock && c.guard === 'lock error') throw Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO' })
       const fd = real.openSync(path, flags as string, mode)
       if (lock) c.fds.set(fd, 'snapshot')
       if (flags === 'r') c.fds.set(fd, String(path))
@@ -278,6 +279,27 @@ describe('a store whose lock or mark cannot be had', () => {
       await c.stepEnd('s1')
       utimesSync(lock, new Date(0), new Date(0))
       await c.stepStart('s1', 'fake', cwd, 'old')
+    } finally {
+      ctl.guard = null
+      for (const dir of [cwd, base]) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('the message when the store itself cannot be locked', () => {
+  it('names the disk, and ends without a stray closing mark', async () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-guard-')))
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-guard-base-')))
+    writeFileSync(join(cwd, 'a.txt'), 'one\n')
+    const c = new Checkpoints({ baseDir: () => base, emitChanged: () => {}, log: () => {}, retryDelayMs: 1 })
+    ctl.guard = 'lock error'
+    try {
+      await expect(c.stepStart('s1', 'fake', cwd, 'edit')).rejects.toThrow(/could not lock the checkpoint folder/)
+      // Shown inside round brackets: "the opening snapshot failed (…)". A full stop before the
+      // bracket would leave a stray ".)" at the end of the sentence.
+      const said = c.list('s1')[0]?.blockedReason ?? ''
+      expect(said).toContain('could not lock the checkpoint folder')
+      expect(said).not.toMatch(/\.\)$/)
     } finally {
       ctl.guard = null
       for (const dir of [cwd, base]) rmSync(dir, { recursive: true, force: true })

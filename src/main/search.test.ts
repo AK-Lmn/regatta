@@ -282,12 +282,16 @@ describe('runSearch: more matches than it shows', () => {
   it('stops git grep after the limit, with the same first matches in the same order', async () => {
     const root = makeRoot()
     execFileSync('git', ['init', '-q'], { cwd: root })
-    writeFileSync(join(root, 'a.txt'), 'needle\n'.repeat(1_800_000))
-    writeFileSync(join(root, 'b.txt'), 'needle\n')
+    // git repeats the long path on each line, so 1.4 MB of files become more than the 32 MB that would be an error. They
+    // are many small files because git takes far longer for a big one.
+    const folder = join('a'.repeat(200), 'b'.repeat(200))
+    mkdirSync(join(root, folder), { recursive: true })
+    for (let i = 0; i < 200; i++) writeFileSync(join(root, folder, `${1000 + i}.txt`), 'needle\n'.repeat(1000))
     const result = await runSearch(root, { text: 'needle', limit: 700 }, gitOnlyEnv())
     expect([result.engine, result.truncated]).toEqual(['git-grep', true])
-    expect(result.matches).toEqual(Array.from({ length: 700 }, (_, i) => ({ path: 'a.txt', line: i + 1, column: 1, text: 'needle' })))
-  })
+    expect(result.matches).toEqual(Array.from({ length: 700 }, (_, i) => ({ path: `${folder}/1000.txt`, line: i + 1, column: 1, text: 'needle' })))
+    // Longer than a search may take: its git has ended before the test gives up.
+  }, 20_000)
 
   it('does not take line breaks in file names for matches', async () => {
     const root = makeRoot()

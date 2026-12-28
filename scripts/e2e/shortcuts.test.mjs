@@ -63,6 +63,8 @@ export default async function shortcuts() {
   })
 
   await t.step('close the focused pane with Cmd+W', async () => {
+    // A pane that is still starting would ask before it closes.
+    for (let i = 0; i < 3; i++) await t.waitForState(i, 'idle', 30000)
     await win.keyboard.press('Meta+W')
     await win.waitForFunction((n) => document.querySelectorAll('[data-testid=pane]').length === n, 2, { timeout: 5000 })
     t.check('Cmd+W closes the focused pane', (await win.locator('[data-testid=pane]').count()) === 2)
