@@ -1,7 +1,7 @@
 // Process group supervision with real processes.
 
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -152,6 +152,64 @@ describe('processesInside', () => {
     await new Promise((resolve) => setTimeout(resolve, 200))
     expect(await processesInside(dir)).toEqual([])
   }, 30000)
+
+  it.skipIf(process.platform !== 'linux')('finds a native executable by /proc exe when argv0 and cwd are outside', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'regatta-inside-exe-'))
+    const outside = mkdtempSync(join(tmpdir(), 'regatta-inside-outside-'))
+    made.push(dir, outside)
+    const executable = join(dir, 'sleeper')
+    cpSync('/bin/sleep', executable)
+    const child = spawn(executable, ['30'], { cwd: outside, argv0: 'sleeper', stdio: 'ignore' })
+    try {
+      let running = ''
+      for (let i = 0; i < 200; i++) {
+        try {
+          running = readlinkSync(`/proc/${child.pid}/exe`)
+          if (running === executable) break
+        } catch {
+          // The child may not have exec'd yet.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      expect(running).toBe(executable)
+      const found = await processesInside(dir)
+      expect(found.some((p) => p.pid === child.pid && p.kind === 'file' && p.path === realpathSync(executable))).toBe(true)
+      expect(found.some((p) => p.pid === child.pid && p.kind === 'argument')).toBe(false)
+    } finally {
+      child.kill('SIGKILL')
+    }
+  }, 30000)
+
+  it.skipIf(process.platform !== 'linux')('finds a mapped file after its descriptor closes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'regatta-inside-map-'))
+    const outside = mkdtempSync(join(tmpdir(), 'regatta-inside-outside-'))
+    made.push(dir, outside)
+    const mapped = join(dir, 'mapped.bin')
+    const ready = join(outside, 'ready')
+    writeFileSync(mapped, 'mapped contents')
+    const source =
+      "import os, mmap, pathlib, time\n" +
+      "f = open(os.environ['MAP_FILE'], 'r+b')\n" +
+      'm = mmap.mmap(f.fileno(), 0)\n' +
+      'f.close()\n' +
+      "pathlib.Path(os.environ['READY_FILE']).write_text('ready')\n" +
+      'time.sleep(30)\n'
+    const child = spawn('python3', ['-c', source], {
+      cwd: outside,
+      env: { ...process.env, MAP_FILE: mapped, READY_FILE: ready },
+      stdio: 'ignore'
+    })
+    try {
+      for (let i = 0; i < 400 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 15))
+      expect(existsSync(ready)).toBe(true)
+      const found = await processesInside(dir)
+      expect(found.some((p) => p.pid === child.pid && p.kind === 'file' && p.path === realpathSync(mapped))).toBe(true)
+      expect(found.some((p) => p.pid === child.pid && p.kind === 'argument')).toBe(false)
+    } finally {
+      child.kill('SIGKILL')
+    }
+  }, 30000)
+
   it.skipIf(process.platform === 'win32')('matches arguments at path boundaries, including options, overlap and a same-prefix neighbour', async () => {
     const parent = mkdtempSync(join(tmpdir(), 'regatta-inside-args-'))
     const lane = join(parent, 'lane')

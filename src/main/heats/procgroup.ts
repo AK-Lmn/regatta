@@ -325,16 +325,23 @@ function lanePathAliases(folder: string, real: string): string[] {
   return [...out]
 }
 
-/** proc adds " (deleted)" to an fd target whose file was unlinked but is still in use. */
+/** proc adds " (deleted)" to an exe, map or fd target whose file was unlinked but is still in use. */
 function processTargetPath(raw: string): string {
   return raw.endsWith(' (deleted)') ? raw.slice(0, -' (deleted)'.length) : raw
+}
+
+/** /proc/<pid>/maps escapes backslashes and non-printing bytes in a path with backslash octal. */
+function decodeProcMapPath(raw: string): string {
+  return raw.replace(/\\(?:([0-7]{3})|\\)/g, (_, octal: string | undefined) =>
+    octal === undefined ? '\\' : String.fromCharCode(Number.parseInt(octal, 8))
+  )
 }
 
 /**
  * Processes that use something inside `folder`: a working folder or open/mapped file at or below it,
  * or a command-line argument that names the folder or something below it. This includes a Python,
  * Node or shell script started by absolute path while its working folder is elsewhere. On Linux the
- * command line is read as well as cwd and descriptors. On macOS complete
+ * executable and memory maps are read as well as cwd, arguments and descriptors. On macOS complete
  * lsof and ps listings are combined; ps supplies the raw command line because it has no NUL-separated
  * argument format, so that comparison is deliberately conservative at whitespace and quote boundaries.
  *
@@ -431,6 +438,23 @@ export async function processesInside(
             found.push({ pid, path, kind: 'argument' })
             break
           }
+        }
+      } catch (err) {
+        if (!processReadUnavailable(err)) throw err
+      }
+      try {
+        const path = procInside(readlinkSync(`/proc/${name}/exe`))
+        if (path !== null) found.push({ pid, path, kind: 'file' })
+      } catch (err) {
+        if (!processReadUnavailable(err)) throw err
+      }
+      try {
+        for (const line of readProcessUtf8(`/proc/${name}/maps`).split('\n')) {
+          if (!line.trim()) continue
+          const match = line.match(/^\S+\s+\S+\s+\S+\s+\S+\s+\d+\s+(.*)$/)
+          if (!match) throw new Error(`could not parse /proc/${name}/maps`)
+          const path = procInside(decodeProcMapPath(match[1]!))
+          if (path !== null) found.push({ pid, path, kind: 'file' })
         }
       } catch (err) {
         if (!processReadUnavailable(err)) throw err
