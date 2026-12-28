@@ -1,0 +1,185 @@
+// Close confirmation: a silent command, unsent text, the setting on every close path,
+// and the pane menu staying inside a narrow window.
+
+import { launch } from './lib.mjs'
+
+export default async function closeConfirm() {
+  const t = await launch('close-confirm')
+  const { win } = t
+
+  // --- Point 1: a silent command in a Terminal is asked about ---
+
+  await t.step('silent command in a Terminal asks before closing', async () => {
+    await t.startAgent('Terminal')
+    // Run a command that prints once and then stays silent while it keeps running.
+    await t.typeInto(0, "sh -c 'echo start; sleep 1000'")
+    // Wait for the pane to go from working to quiet (the silence timer).
+    await t.waitForState(0, 'quiet', 15000)
+    t.check('the pane is quiet while the command still runs', (await t.stateOf(0)) === 'quiet')
+    // Click the X on the pane.
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    // The in-app dialog must appear, not window.confirm.
+    await win.waitForSelector('[data-testid=close-confirm-dialog]', { timeout: 5000 })
+    const message = await win.locator('[data-testid=close-confirm-message]').textContent()
+    t.check('the dialog says a command is still running', message.includes('still running'), message)
+    await t.shot('01-silent-command-ask')
+    // Cancel: the pane must stay.
+    await win.click('[data-testid=close-confirm-cancel]')
+    await win.waitForTimeout(300)
+    t.check('cancelling keeps the pane', (await win.locator('[data-testid=pane]').count()) === 1)
+  })
+
+  await t.step('confirming the dialog closes the pane', async () => {
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.waitForSelector('[data-testid=close-confirm-dialog]', { timeout: 5000 })
+    await win.click('[data-testid=close-confirm-ok]')
+    await win.waitForTimeout(500)
+    t.check('confirming closes the pane', (await win.locator('[data-testid=pane]').count()) === 0)
+  })
+
+  // --- Point 2: typed but unsent text is asked about ---
+
+  await t.step('unsent text asks before closing', async () => {
+    await t.startAgent('Terminal')
+    // Type without pressing Enter.
+    await t.pane(0).locator('.xterm').click()
+    await win.keyboard.type('echo unsent')
+    await win.waitForTimeout(500)
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.waitForSelector('[data-testid=close-confirm-dialog]', { timeout: 5000 })
+    const message = await win.locator('[data-testid=close-confirm-message]').textContent()
+    t.check('the dialog says text was not sent', message.includes('not been sent'), message)
+    await t.shot('02-unsent-text-ask')
+    await win.click('[data-testid=close-confirm-cancel]')
+    await win.waitForTimeout(300)
+    t.check('cancelling keeps the pane and the text', (await win.locator('[data-testid=pane]').count()) === 1)
+    // Clean up: clear the line and close.
+    await t.pane(0).locator('.xterm').click()
+    await win.keyboard.press('Control+c')
+    await win.waitForTimeout(300)
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.waitForTimeout(500)
+  })
+
+  // --- Point 3: the setting applies to the X ---
+
+  await t.step('the setting asks on X for an idle pane', async () => {
+    // Turn on "Ask before closing a pane".
+    await win.keyboard.press('Meta+,')
+    await win.waitForSelector('[data-testid=settings-screen]', { timeout: 8000 })
+    await win.click('[data-testid=settings-nav-general]')
+    await win.waitForSelector('[data-testid=pref-confirm-close]', { timeout: 5000 })
+    const toggle = win.locator('[data-testid=pref-confirm-close]')
+    const checked = await toggle.getAttribute('aria-checked')
+    if (checked !== 'true') await toggle.click()
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(300)
+
+    // Open a Terminal at its prompt (idle).
+    await t.startAgent('Terminal')
+    await t.waitForState(0, 'idle', 8000)
+    // Click X: the setting must ask, even though the pane is idle.
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.waitForSelector('[data-testid=close-confirm-dialog]', { timeout: 5000 })
+    t.check('the setting asks on X for an idle pane', true)
+    await t.shot('03-setting-asks-on-x')
+    await win.click('[data-testid=close-confirm-ok]')
+    await win.waitForTimeout(500)
+    t.check('confirming closes the idle pane', (await win.locator('[data-testid=pane]').count()) === 0)
+
+    // Turn the setting back off.
+    await win.keyboard.press('Meta+,')
+    await win.waitForSelector('[data-testid=settings-screen]', { timeout: 8000 })
+    await win.click('[data-testid=settings-nav-general]')
+    await win.waitForSelector('[data-testid=pref-confirm-close]', { timeout: 5000 })
+    const toggle2 = win.locator('[data-testid=pref-confirm-close]')
+    const checked2 = await toggle2.getAttribute('aria-checked')
+    if (checked2 === 'true') await toggle2.click()
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(300)
+  })
+
+  await t.step('without the setting an idle pane closes at once', async () => {
+    await t.startAgent('Terminal')
+    await t.waitForState(0, 'idle', 8000)
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.waitForTimeout(500)
+    t.check('no dialog for an idle pane without the setting', (await win.locator('[data-testid=close-confirm-dialog]').count()) === 0)
+    t.check('the pane closed', (await win.locator('[data-testid=pane]').count()) === 0)
+  })
+
+  // --- Point 4: the pane menu stays inside a narrow window ---
+
+  await t.step('pane menu is not clipped in a narrow pane at the right edge', async () => {
+    await win.setViewportSize({ width: 960, height: 700 })
+    await win.waitForTimeout(500)
+    // Open several panes so the layout makes narrow ones.
+    await t.startAgent('Terminal')
+    await t.startAgent('Terminal')
+    await t.startAgent('Terminal')
+    await t.startAgent('Terminal')
+    await win.waitForTimeout(500)
+    // Open the actions menu on the last (rightmost) pane.
+    const paneCount = await win.locator('[data-testid=pane]').count()
+    const lastPane = t.pane(paneCount - 1)
+    await lastPane.locator('[aria-label="Pane actions"]').click()
+    await win.waitForTimeout(300)
+    const menu = win.locator('[data-testid=pane-actions-menu]')
+    const menuVisible = await menu.count()
+    t.check('the pane menu opens', menuVisible > 0)
+    if (menuVisible > 0) {
+      const menuBox = await menu.boundingBox()
+      const viewport = win.viewportSize()
+      t.check(
+        'the menu stays inside the window',
+        menuBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= viewport.width,
+        `menu x=${menuBox?.x} w=${menuBox?.width} viewport=${viewport.width}`
+      )
+      await t.shot('04-menu-narrow-right')
+    }
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(200)
+  })
+
+  await t.step('pane menu is not clipped in a narrow pane at the left edge', async () => {
+    // Open the actions menu on the first (leftmost) pane.
+    const firstPane = t.pane(0)
+    await firstPane.locator('[aria-label="Pane actions"]').click()
+    await win.waitForTimeout(300)
+    const menu = win.locator('[data-testid=pane-actions-menu]')
+    const menuVisible = await menu.count()
+    if (menuVisible > 0) {
+      const menuBox = await menu.boundingBox()
+      const viewport = win.viewportSize()
+      t.check(
+        'the menu stays inside the window at the left edge',
+        menuBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= viewport.width,
+        `menu x=${menuBox?.x} w=${menuBox?.width} viewport=${viewport.width}`
+      )
+      await t.shot('05-menu-narrow-left')
+    }
+    await win.keyboard.press('Escape')
+  })
+
+  await t.step('pane menu at 1440px', async () => {
+    await win.setViewportSize({ width: 1440, height: 900 })
+    await win.waitForTimeout(500)
+    const firstPane = t.pane(0)
+    await firstPane.locator('[aria-label="Pane actions"]').click()
+    await win.waitForTimeout(300)
+    const menu = win.locator('[data-testid=pane-actions-menu]')
+    if ((await menu.count()) > 0) {
+      const menuBox = await menu.boundingBox()
+      const viewport = win.viewportSize()
+      t.check(
+        'the menu stays inside the window at 1440px',
+        menuBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= viewport.width,
+        `menu x=${menuBox?.x} w=${menuBox?.width} viewport=${viewport.width}`
+      )
+      await t.shot('06-menu-1440')
+    }
+    await win.keyboard.press('Escape')
+  })
+
+  return t.close()
+}

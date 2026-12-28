@@ -105,6 +105,7 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
           <Popover
             align="end"
             width={PANE_MENU_WIDTH}
+            testId="pane-actions-menu"
             button={({ toggle, open }) => (
               <IconButton onClick={toggle} active={open} title="More" aria-label="Pane actions">
                 <Ellipsis size={15} />
