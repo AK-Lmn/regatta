@@ -332,7 +332,8 @@ function decodeProcMapPath(raw: string): string {
 /**
  * Processes that use something inside `folder`: a working folder or open/mapped file at or below it,
  * or a command-line argument that names the folder or something below it. This includes a Python,
- * Node or shell script started by absolute path while its working folder is elsewhere. On Linux the
+ * Node or shell script started by absolute path, or by relative path resolved against the process's
+ * own working folder, while its working folder is elsewhere. On Linux the
  * executable and memory maps are read as well as cwd, arguments and descriptors. On macOS complete
  * lsof and ps listings are combined; ps supplies the raw command line because it has no NUL-separated
  * argument format, so that comparison is deliberately conservative at whitespace and quote boundaries.
@@ -398,6 +399,16 @@ export async function processesInside(
     }
     return null
   }
+  // A relative argument in the ps command text resolves against the process's working folder,
+  // split at the same boundaries commandArgumentInside matches at.
+  const commandRelativeArgumentInside = (command: string, cwd: string): string | null => {
+    for (const token of command.split(/[\s="'`]+/)) {
+      if (!token || isAbsolute(token) || token.startsWith('-')) continue
+      const path = absoluteInside(resolve(cwd, token))
+      if (path !== null) return path
+    }
+    return null
+  }
   // lsof writes some characters as escapes: the folder is compared both as it really is and as lsof would write it.
   const writtenPrefix = fold(encodeLsofName(real))
   const inside = (raw: string): boolean => {
@@ -426,7 +437,11 @@ export async function processesInside(
       try {
         // Bytes that are not UTF-8 cannot belong to the lane's path. One program with such a name must not keep every lane.
         for (const arg of readFileSync(`/proc/${name}/cmdline`, 'utf8').split('\0')) {
-          const path = argumentInside(arg)
+          let path = argumentInside(arg)
+          if (path === null && cwd !== null && !isAbsolute(arg) && !arg.startsWith('-')) {
+            // A relative argument names the process's working folder plus the argument.
+            path = absoluteInside(resolve(cwd, arg))
+          }
           if (path !== null) {
             found.push({ pid, path, kind: 'argument' })
             break
@@ -472,6 +487,7 @@ export async function processesInside(
 
   const lsof = await runListingTool('lsof', ['-nP', '-w', '-F', 'pfn'], limits)
   const excluded = new Set<number>([process.pid, lsof.pid])
+  const cwdByPid = new Map<number, string>()
   let pid = 0
   let fd = ''
   let listed = false
@@ -487,7 +503,10 @@ export async function processesInside(
     } else if (line.startsWith('n') && pid > 0 && !skip) {
       const name = line.slice(1)
       // Sockets, pipes and the like have names that are not paths.
-      if (name.startsWith('/') && inside(name)) found.push({ pid, path: decodeLsofName(name).text, kind: fd === 'cwd' ? 'cwd' : 'file' })
+      if (name.startsWith('/')) {
+        if (fd === 'cwd') cwdByPid.set(pid, decodeLsofName(name).text)
+        if (inside(name)) found.push({ pid, path: decodeLsofName(name).text, kind: fd === 'cwd' ? 'cwd' : 'file' })
+      }
     }
   }
   if (!listed || !lsof.out.endsWith('\n')) throw new Error('lsof listed no processes, or its output was cut off')
@@ -503,8 +522,18 @@ export async function processesInside(
     psListed = true
     pid = Number(match[1])
     if (psExcluded.has(pid)) continue
-    const path = commandArgumentInside(match[2]!)
-    if (path !== null) found.push({ pid, path, kind: 'argument' })
+    const command = match[2]!
+    const path = commandArgumentInside(command)
+    if (path !== null) {
+      found.push({ pid, path, kind: 'argument' })
+      continue
+    }
+    // A relative argument resolves against the working folder lsof reported for this process.
+    const cwd = cwdByPid.get(pid)
+    if (cwd !== undefined) {
+      const relative = commandRelativeArgumentInside(command, cwd)
+      if (relative !== null) found.push({ pid, path: relative, kind: 'argument' })
+    }
   }
   if (!psListed || !ps.out.endsWith('\n')) throw new Error('ps listed no processes, or its output was cut off')
   return found
