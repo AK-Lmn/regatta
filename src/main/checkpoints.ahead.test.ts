@@ -4,7 +4,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { availableParallelism, constants as osConstants, tmpdir } from 'node:os'
+import { availableParallelism, constants as osConstants, setPriority, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { Checkpoints, type CheckpointsDeps } from './checkpoints'
@@ -508,8 +508,23 @@ describe('how busy storing ahead keeps the computer', () => {
   it('gives way to other programs while nobody waits, and not once somebody pressed Enter', async () => {
     const nice = (pid: string): number => Number(execFileSync('ps', ['-o', 'nice=', '-p', pid], { encoding: 'utf8' }))
     const own = nice(String(process.pid))
-    // An unprivileged runner cannot reduce an inherited nice value, so the child keeps the higher value.
-    const background = Math.max(own, osConstants.priority.PRIORITY_BELOW_NORMAL)
+    // Find out what this runner actually does when the product lowers a child's priority: start a real child,
+    // call setPriority the same way, and read the nice value back. A privileged runner can lower it; an
+    // unprivileged one cannot reduce an inherited value, so the child keeps the higher value.
+    const probe = spawn('sleep', ['5'])
+    let background = own
+    try {
+      if (probe.pid !== undefined) {
+        try {
+          setPriority(probe.pid, osConstants.priority.PRIORITY_BELOW_NORMAL)
+        } catch {
+          // Not allowed here: the child keeps its inherited value.
+        }
+        background = nice(String(probe.pid))
+      }
+    } finally {
+      probe.kill('SIGKILL')
+    }
     const script = `[ "$cmd" = update-index ] && { sleep 0.3; echo "nice $(ps -o nice= -p $$)" >> "$(dirname "$0")/log"; }`
     const levels = (calls: string[]): number[] => calls.filter((l) => l.startsWith('nice ')).map((l) => Number(l.slice(5)))
     const { c } = make()
