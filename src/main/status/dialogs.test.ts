@@ -298,7 +298,7 @@ describe('rows of a narrow pane', () => {
   }
 
   it('aider: puts a broken question together, with the cursor on it', async () => {
-    const term = await terminal(40, AIDER_SHELL.replace('\n', '\r\n'))
+    const term = await terminal(40, AIDER_SHELL.replaceAll('\n', '\r\n'))
     const { rows, cursorRow } = readRows(term.buffer.active, term.rows, true)
     expect(rows[1]!.trimEnd()).toBe("Run shell command? (Y)es/(N)o/(S)kip all/(D)on't ask again [Yes]:")
     expect(cursorRow).toBe(1)
