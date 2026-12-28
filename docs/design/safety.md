@@ -235,7 +235,8 @@ what the user chose after being shown it; that is the user's own action, like em
    its latest commit, with or without a recorded commit (`requireOtherRef`; without a recorded commit this check
    alone decides, as it always has for lanes Storage moved). A recorded commit can be one no other ref holds, and
    then the branch is that commit's only branch, so Empty trash keeps the branch and says so in one plain sentence
-   instead of deleting it. Every git command during preservation and branch deletion (`rev-parse`, `symbolic-ref`,
+   instead of deleting it. A losing or discarded lane's last commit is usually on no other ref, so its branch
+   stays after Empty trash until the user deletes it with `git branch -D`. Every git command during preservation and branch deletion (`rev-parse`, `symbolic-ref`,
    `cat-file`, `hash-object`, `commit-tree`, and `update-ref` for both the keep ref and the branch delete)
    runs with `-c core.hooksPath=<an empty folder Regatta owns>` (refusing if that folder is not empty), so
    user hooks (`reference-transaction` and all others) never run during preservation or removal. A branch
@@ -248,8 +249,9 @@ what the user chose after being shown it; that is the user's own action, like em
    always the work). The reflog is read before and after keeping; if it grew in between, the branch is
    kept and looked at again. It is pointed at by `refs/regatta/discarded/<name>` (the branch name without the leading
    `regatta/`, or a name the caller gives; `-2`, `-3` when taken; created only if the name is free).
-   Only after that ref exists is the branch deleted; if any step fails everything is kept. No question
-   is asked about branches, tags or stashes that might also hold the commits. The caller tells the user
+   Only after that ref exists is the branch deleted; if any step fails everything is kept. The engine's own
+   deletion asks nothing about other branches, tags or stashes that might also hold the commits (the parked ref
+   keeps them reachable); Empty trash does ask, as above. The caller tells the user
    where the copy is: `git branch <name> refs/regatta/discarded/<name>^1` restores the tip, `git log
    refs/regatta/discarded/<name>` lists everything kept.
 4. **Process lifetime** (`supervise` in `procgroup.ts`): agents and checks run in their own process
