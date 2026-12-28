@@ -20,10 +20,18 @@ const REPORT_START = /\x1b(?:\[M[^\x00-\x1f]{0,2}|[\]P][ -~]{0,1024}\x1b?)$/y
 const SPLIT_MS = 50
 /**
  * A paste can arrive in several writes, so it stays open much longer than one key press.
- * A lost closing marker must still not swallow later Enter presses for good.
+ * A lost closing marker must still not swallow the line breaks of later writes for good.
  * 1000 ms covers slow chunked pastes on a cold machine yet recovers before a user notices.
  */
 const PASTE_IDLE_MS = 1000
+
+/**
+ * How long after the text Enter is pressed, so a TUI sees a submit and not a paste. Text of several lines goes in as
+ * a paste, and Claude Code 2.1.100 ignores Enter for 100 ms after one.
+ */
+export function enterDelay(text: string): number {
+  return /[\r\n]/.test(text) ? 200 : 80
+}
 
 /** Removes key sequences, including split ones. CR means submit, LF is a line inside a paste. */
 export function typedText(held: HeldKey, data: string, now: number): string {
@@ -32,8 +40,8 @@ export function typedText(held: HeldKey, data: string, now: number): string {
   if (held.text && now - held.at <= SPLIT_MS) input = held.text + data
   else out = held.text.slice(1)
   held.text = ''
-  // A lost closing marker must not swallow later Enter presses.
-  if (held.pasting && now - held.at > PASTE_IDLE_MS) held.pasting = held.pastedCR = false
+  // xterm sends a paste in one piece with its marks, so a line break that comes alone is the Enter key.
+  if (held.pasting && (now - held.at > PASTE_IDLE_MS || /^\x1b?[\r\n]$/.test(data))) held.pasting = held.pastedCR = false
 
   let i = 0
   while (i < input.length) {

@@ -8,7 +8,7 @@ import type { AgentKind, CreateSessionOptions, DetectedAgent, LaunchSetOptions, 
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { StatusTracker } from './status/tracker'
-import { isTerminalReport, typedText, type HeldKey } from './typed-text'
+import { enterDelay, isTerminalReport, typedText, type HeldKey } from './typed-text'
 
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
@@ -690,7 +690,7 @@ export class SessionManager {
       const s = this.sessions.get(id)
       if (!s?.pty) continue
       this.paste(id, text)
-      setTimeout(() => this.write(id, '\r'), 80)
+      setTimeout(() => this.write(id, '\r'), enterDelay(text))
       sent++
     }
     return sent

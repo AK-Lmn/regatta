@@ -35,9 +35,18 @@ describe('typedText', () => {
 
   it('keeps pasted breaks distinct from submit keys across every split', () => {
     const paste = '\x1b[200~one\r\ntwo\rthree\nfour\x1b[201~'
-    expect(read([...paste, '\r'])).toBe('one\ntwo\nthree\nfour\r')
+    for (let i = 1; i < paste.length; i++) {
+      const writes = [paste.slice(0, i), paste.slice(i)]
+      expect(read([...writes, '\r'])).toBe('one\ntwo\nthree\nfour\r')
+    }
     expect(read([paste, '\n'])).toBe('one\ntwo\nthree\nfour\r')
-    expect(read(['\x1b[200~unfinished', '\r'], 2000)).toBe('unfinished\r')
+    expect(read(['\x1b[200~unfinished', ' and\rmore'], 2000)).toBe('unfinished and\rmore')
+  })
+
+  it('always takes a line break that comes alone for the Enter key', () => {
+    expect(read(['\x1b[200~lost end mark', '\r'])).toBe('lost end mark\r')
+    expect(read(['\x1b[200~lost', 't', 'y', 'p', 'e', 'd', '\r'], 200)).toBe('losttyped\r')
+    expect(read(['\x1b[200~cut\x1b[20', '1~', '\r'], 60)).toMatch(/\r$/)
   })
 
   it('keeps a paste together when its chunks arrive on a slow machine', () => {
