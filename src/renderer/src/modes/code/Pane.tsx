@@ -8,7 +8,7 @@ import { useUi } from '../../store/ui'
 import { useNow } from '../../lib/useNow'
 import { basename } from '../../lib/format'
 import { AgentBadge, StatusChip } from '../../components/marks'
-import { IconButton, MenuDivider, MenuItem, PANE_MENU_WIDTH, Popover, cx } from '../../components/ui'
+import { IconButton, MenuDivider, MenuItem, Popover, cx } from '../../components/ui'
 import { bridge } from '../../lib/bridge'
 import { attachTerminal, clearTerminal, detachTerminal, fitTerminal, focusTerminal, terminalText } from '../../terminal/registry'
 import { NewPaneMenu } from './Toolbar'
@@ -104,7 +104,6 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
         <div className="ml-auto flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
           <Popover
             align="end"
-            width={PANE_MENU_WIDTH}
             testId="pane-actions-menu"
             button={({ toggle, open }) => (
               <IconButton onClick={toggle} active={open} title="More" aria-label="Pane actions">

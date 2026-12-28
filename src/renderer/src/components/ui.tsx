@@ -1,7 +1,6 @@
 // Small UI primitives shared by every mode.
 
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type Ref } from 'react'
-import { createPortal } from 'react-dom'
+import { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type Ref } from 'react'
 
 function cx(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -65,57 +64,51 @@ interface PopoverProps {
   testId?: string
 }
 
-/** Width of the pane actions menu, wide enough for every label and hint in it, including "Checkpoints…" with its hint. */
-export const PANE_MENU_WIDTH = 260
-
 /**
- * A click-to-open panel anchored under its button, portaled to the window so a narrow pane
- * cannot clip it. Placed next to its button and kept inside the window. Closes on outside
- * click, Escape, and follows a resize.
+ * A click-to-open panel under its button. It is drawn in the browser's top layer, so a narrow
+ * pane cannot cut it off, and stays next to its button in the page, so Tab goes from one to the
+ * other. Kept inside the window. Closes on outside click or Escape.
  */
 export function Popover({ button, children, align = 'start', width = 260, testId }: PopoverProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
-  const buttonRef = useRef<HTMLDivElement>(null)
+  const ref = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
+  const [pos, setPos] = useState({ top: 0, left: 0 })
 
-  // Place the menu next to its button, inside the window, whenever it opens or the window changes.
-  useEffect(() => {
-    if (!open) return
+  useLayoutEffect(() => {
+    const anchor = ref.current
+    const menu = menuRef.current
+    if (!open || !anchor || !menu) return
     const place = (): void => {
-      const btn = buttonRef.current
-      const menu = menuRef.current
-      if (!btn || !menu) return
-      const rect = btn.getBoundingClientRect()
-      const menuWidth = menu.offsetWidth
-      const menuHeight = menu.offsetHeight
+      const rect = anchor.getBoundingClientRect()
       const margin = 8
-      let left = align === 'end' ? rect.right - menuWidth : rect.left
-      // Keep the menu inside the window horizontally.
-      left = Math.max(margin, Math.min(left, window.innerWidth - menuWidth - margin))
-      let top = rect.bottom + 6
-      // Flip above the button when there is not enough room below.
-      if (top + menuHeight > window.innerHeight - margin) {
-        top = Math.max(margin, rect.top - menuHeight - 6)
-      }
-      setPos({ top, left })
+      const left = align === 'end' ? rect.right - menu.offsetWidth : rect.left
+      const below = rect.bottom + 6
+      // Above the button when there is no room below.
+      const top = below + menu.offsetHeight > window.innerHeight - margin ? rect.top - menu.offsetHeight - 6 : below
+      setPos({
+        top: Math.max(margin, top),
+        left: Math.max(margin, Math.min(left, window.innerWidth - menu.offsetWidth - margin))
+      })
     }
-    // Place after the menu has rendered so its size is known.
-    const frame = requestAnimationFrame(place)
+    menu.showPopover()
+    place()
+    // The list in a menu can arrive after it opened, and the button can move under it.
+    const resized = new ResizeObserver(place)
+    resized.observe(menu)
     window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
     return () => {
-      cancelAnimationFrame(frame)
+      resized.disconnect()
       window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
     }
   }, [open, align])
 
   useEffect(() => {
     if (!open) return
     const onDown = (e: MouseEvent): void => {
-      const target = e.target as Node
-      if (buttonRef.current?.contains(target)) return
-      if (menuRef.current?.contains(target)) return
-      setOpen(false)
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
     }
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setOpen(false)
@@ -129,23 +122,23 @@ export function Popover({ button, children, align = 'start', width = 260, testId
   }, [open])
 
   return (
-    <div ref={buttonRef} className="relative no-drag">
+    <div ref={ref} className="relative no-drag">
       {button({ open, toggle: () => setOpen((o) => !o) })}
-      {open &&
-        createPortal(
-          <div
-            ref={menuRef}
-            data-testid={testId}
-            style={{ width, top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? 'visible' : 'hidden' }}
-            className={cx(
-              'fixed no-drag z-50 rounded-xl border border-line-strong bg-raised/95 p-1.5 backdrop-blur-xl',
-              'shadow-[0_18px_50px_-12px_rgba(0,0,0,0.75)] animate-pop-in origin-top'
-            )}
-          >
-            {children(() => setOpen(false))}
-          </div>,
-          document.body
-        )}
+      {open && (
+        <div
+          ref={menuRef}
+          popover="manual"
+          data-testid={testId}
+          style={{ width, ...pos }}
+          className={cx(
+            // block: a field with autoFocus takes the focus before the panel is shown.
+            'fixed inset-auto m-0 block no-drag overflow-visible rounded-xl border border-line-strong bg-raised/95 p-1.5 text-fg backdrop-blur-xl',
+            'shadow-[0_18px_50px_-12px_rgba(0,0,0,0.75)] animate-pop-in origin-top'
+          )}
+        >
+          {children(() => setOpen(false))}
+        </div>
+      )}
     </div>
   )
 }
