@@ -304,7 +304,14 @@ export class Dictation {
         }
 
         try {
-          const res = await fetch(url, { signal, redirect: 'follow' })
+          const fetching = fetch(url, { signal, redirect: 'follow' })
+          const answer = await race(fetching)
+          if (!answer.ok) {
+            // The file failed first: an answer that still comes must not keep its connection open.
+            void fetching.then((late) => late.body?.cancel()).catch(() => {})
+            throw answer.reason
+          }
+          const res = answer.value
           if (signal.aborted) throw new Error('The download was cancelled.')
           if (!res.ok || !res.body) {
             // Cancel the body so a non-OK answer does not leave its socket open.
@@ -338,8 +345,9 @@ export class Dictation {
             }
           }
           const end = await race(
-            new Promise<void>((resolveEnd) => {
-              file.end(() => resolveEnd())
+            new Promise<void>((resolveEnd, rejectEnd) => {
+              // Node hands the last write's failure to this callback, possibly before the 'error' event.
+              file.end((err?: Error | null) => (err ? rejectEnd(err) : resolveEnd()))
             })
           )
           if (!end.ok) throw end.reason
