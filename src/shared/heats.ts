@@ -108,6 +108,14 @@ export interface HeatState {
    * process is still using, a branch that moved on. Shown to the user; never an error.
    */
   notes?: string[]
+  /**
+   * True when a merge or discard finished but the heat still owns something it could not remove
+   * (a lane a program is using, a branch no other ref holds, a baseline left in use). The card then
+   * offers to try removing again, and Settings > Storage may list a kept lane, because the engine
+   * runs nothing in it any more; its own checks decide there. A folder held for a program that
+   * would not stop stays claimed either way.
+   */
+  leftovers?: boolean
 }
 
 /** Paths that count as test files for the integrity gate. */

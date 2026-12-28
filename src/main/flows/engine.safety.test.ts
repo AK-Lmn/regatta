@@ -990,7 +990,8 @@ describe('a git that stops after it has made something', () => {
     await h.engine.discard(run.id)
     expect(readdirSync(h.worktrees)).toEqual(['.regatta-trash'])
     expect((await emptyTrash(h.worktrees)).outcomes.filter((o) => o.status === 'deleted')).toHaveLength(1)
-    expect(regattaBranches(h.repo)).toEqual([])
+    // The run was discarded, not merged, so its commit is on no other branch or tag: the branch stays.
+    expect(regattaBranches(h.repo)).toEqual([run.branch])
     expect(worktreeCount(h.repo)).toBe(1)
   }, LONG)
 
