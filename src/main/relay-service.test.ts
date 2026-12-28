@@ -37,6 +37,7 @@ function fakeSessions(
     hold: false,
     held: [] as { id: string; data: string; fromUser: boolean; control?: { cancelled?: () => boolean; delivered?: () => void } }[],
     onUserInput: null as ((id: string) => void) | null,
+    onUserSubmit: null as ((id: string, text: string, edited: boolean) => void) | null,
     get: (id: string) => map.get(id),
     lastPrompt: (id: string) => map.get(id)?.title === 'ask-me' ? 'fix the failing auth test' : '',
     screenText: (id: string) =>
@@ -509,5 +510,179 @@ exec '${realGit}' "$@"
       rmSync(repo, { recursive: true, force: true })
       rmSync(decoy, { recursive: true, force: true })
     }
+  })
+})
+
+describe('RelayService: a handover the new pane cannot finish', () => {
+  it('says on the ended pane what happened when the agent ends while the brief is offered', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 300 })
+    await relay.continueIn('aaa', 'codex')
+    await new Promise((done) => setTimeout(done, 600))
+    expect(s.notices.at(-1)?.notice?.send).toBe(true)
+    // The agent exits while the note is on offer.
+    s.get('new01')!.status = { state: 'done', since: Date.now(), reason: 'exited with code 0', source: 'process' }
+    s.onSessionExit?.('new01')
+    expect(s.notices.at(-1)?.notice?.text).toContain('had not sent it the handover brief')
+    expect(s.notices.at(-1)?.notice?.brief).toContain('Carry on from here.')
+    // A dead pane takes no input, so the note offers no button.
+    expect(s.notices.at(-1)?.notice?.send).toBeUndefined()
+    // The old pane keeps its card, and nothing was typed into the dead pane.
+    expect(s.get('aaa')?.limit).not.toBeNull()
+    expect(s.dismissed).toEqual([])
+    relay.sendBrief('new01')
+    await new Promise((done) => setTimeout(done, 300))
+    expect(s.written).toEqual([])
+  })
+
+  it('says the brief was not sent when the agent ends after the paste but before Enter', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    // Enter waits in the queue, like a submit held behind a checkpoint.
+    s.holdEnter = true
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.written.map((w) => w.text).join('')).toContain('Carry on from here.'), { timeout: 5000 })
+    // The agent exits now, while Enter is still on its way.
+    s.get('new01')!.status = { state: 'failed', since: Date.now(), reason: 'process was stopped', source: 'process' }
+    s.onSessionExit?.('new01')
+    expect(s.notices.at(-1)?.notice?.text).toContain('before Enter was pressed')
+    expect(s.notices.at(-1)?.notice?.text).toContain('so it was not sent')
+    expect(s.notices.at(-1)?.notice?.brief).toContain('Carry on from here.')
+    expect(s.notices.at(-1)?.notice?.send).toBeUndefined()
+    // Even when the held Enter is released, it never goes out: the handover is over.
+    s.release()
+    await new Promise((done) => setTimeout(done, 400))
+    expect(s.written.map((w) => w.text)).toEqual([expect.stringContaining('Carry on from here.')])
+    expect(s.get('aaa')?.limit).not.toBeNull()
+    expect(s.dismissed).toEqual([])
+  })
+
+  it('says nothing was sent when the agent ends while the paste still waits in the queue', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.hold = true
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.held).toHaveLength(1), { timeout: 5000 })
+    s.get('new01')!.status = { state: 'failed', since: Date.now(), reason: 'process was stopped', source: 'process' }
+    s.onSessionExit?.('new01')
+    expect(s.notices.at(-1)?.notice?.text).toContain('ended before the handover brief went in')
+    expect(s.notices.at(-1)?.notice?.brief).toContain('Carry on from here.')
+    s.release()
+    await new Promise((done) => setTimeout(done, 300))
+    expect(s.written).toEqual([])
+    expect(s.get('aaa')?.limit).not.toBeNull()
+    expect(s.dismissed).toEqual([])
+  })
+
+  it('ends the offer when the person pastes the brief and sends it', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 300 })
+    await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.notices.at(-1)?.notice?.send).toBe(true), { timeout: 5000 })
+    const brief = s.notices.at(-1)!.notice!.brief!
+    // Another message leaves the offer alone, and so does an Enter that answers a question.
+    s.onUserSubmit?.('new01', 'hello', false)
+    s.get('new01')!.status = { state: 'waiting', since: Date.now(), reason: 'asks', source: 'output' }
+    s.onUserSubmit?.('new01', brief, false)
+    expect(s.notices.at(-1)?.notice?.send).toBe(true)
+    // The person sends it in the open input box, with other line ends and a word of their own.
+    s.get('new01')!.status = { state: 'idle', since: Date.now(), reason: 'ready', source: 'output' }
+    s.onUserSubmit?.('new01', brief.replace(/\n/g, '\r\n') + ' Thanks.', false)
+    expect(s.notices.at(-1)?.notice).toBeNull()
+    // Neither a late click nor the end of the agent says or does anything more.
+    relay.sendBrief('new01')
+    s.onSessionExit?.('new01')
+    expect(s.notices.at(-1)?.notice).toBeNull()
+    expect(s.written).toEqual([])
+    expect(s.dismissed).toEqual([])
+  })
+
+  it('knows that the brief was sent when the person presses the last Enter', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.holdEnter = true
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.held.map((h) => h.data)).toEqual(['\r']), { timeout: 5000 })
+    const brief = s.written[0]!.text
+    s.get('new01')!.status = { state: 'idle', since: Date.now(), reason: 'ready', source: 'output' }
+    s.onUserInput?.('new01')
+    expect(s.notices.at(-1)?.notice?.text).toContain('was not sent')
+    s.onUserSubmit?.('new01', brief, false)
+    expect(s.notices.at(-1)?.notice).toBeNull()
+    s.onSessionExit?.('new01')
+    expect(s.notices.at(-1)?.notice).toBeNull()
+    // Regatta's own Enter stays cancelled.
+    s.release()
+    expect(s.written).toHaveLength(1)
+  })
+
+  it('asks the person to check when they edited the line before they sent it', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 300 })
+    await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.notices.at(-1)?.notice?.send).toBe(true), { timeout: 5000 })
+    s.get('new01')!.status = { state: 'idle', since: Date.now(), reason: 'ready', source: 'output' }
+    s.onUserSubmit?.('new01', s.notices.at(-1)!.notice!.brief!, true)
+    expect(s.notices.at(-1)?.notice?.text).toContain('Check whether it was sent')
+    expect(s.notices.at(-1)?.notice?.brief).toContain('Carry on from here.')
+    // No button: it could send the brief a second time.
+    expect(s.notices.at(-1)?.notice?.send).toBeUndefined()
+    expect(s.get('aaa')?.limit).not.toBeNull()
+  })
+
+  it('claims nothing when the brief stood in the input and the person sent something it cannot place', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.holdEnter = true
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.held.map((h) => h.data)).toEqual(['\r']), { timeout: 5000 })
+    s.onUserInput?.('new01')
+    s.onUserSubmit?.('new01', 'something else', false)
+    expect(s.notices.at(-1)?.notice?.text).toContain('Check whether it was sent')
+    expect(s.notices.at(-1)?.notice?.brief).toContain('Carry on from here.')
+    s.onSessionExit?.('new01')
+    expect(s.notices.at(-1)?.notice?.text).toContain('Check whether it was sent')
+  })
+
+  it('ends the offer cleanly when the person closes the note', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 300 })
+    await relay.continueIn('aaa', 'codex')
+    await new Promise((done) => setTimeout(done, 600))
+    expect(s.notices.at(-1)?.notice?.send).toBe(true)
+    // The person closes the note, as the pane's Close button does.
+    relay.closeNotice('new01')
+    expect(s.notices.at(-1)?.notice).toBeNull()
+    // Nothing is left waiting for a button that is gone: a later click sends nothing.
+    relay.sendBrief('new01')
+    await new Promise((done) => setTimeout(done, 300))
+    expect(s.written).toEqual([])
+    // The old pane keeps its card, so a fresh handover can be started from there.
+    expect(s.get('aaa')?.limit).not.toBeNull()
+    expect(s.dismissed).toEqual([])
+  })
+
+  it('holds Enter back when a question is already on the screen as the brief goes in', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.notReady.add('new01')
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined, readyCeilingMs: 300 })
+    await relay.continueIn('aaa', 'codex')
+    await new Promise((done) => setTimeout(done, 600))
+    expect(s.notices.at(-1)?.notice?.send).toBe(true)
+    // A question shares the screen with the empty input box, and the person presses the button.
+    s.notReady.delete('new01')
+    s.get('new01')!.status = { state: 'waiting', since: Date.now(), reason: 'asks', source: 'output' }
+    relay.sendBrief('new01')
+    await vi.waitFor(() => expect(s.notices.at(-1)?.notice?.text).toContain('Enter was not pressed'), { timeout: 5000 })
+    // The brief went into the box, but Enter would answer the question, so it was not pressed.
+    expect(s.written.map((w) => w.text)).toEqual([expect.stringContaining('Carry on from here.')])
+    expect(s.notices.at(-1)?.notice?.send).toBeUndefined()
+    expect(s.notices.at(-1)?.notice?.brief).toContain('Carry on from here.')
+    expect(s.get('aaa')?.limit).not.toBeNull()
+    expect(s.dismissed).toEqual([])
   })
 })

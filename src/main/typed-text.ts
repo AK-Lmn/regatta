@@ -33,6 +33,14 @@ export function enterDelay(text: string): number {
   return /[\r\n]/.test(text) ? 200 : 80
 }
 
+/**
+ * Can these keys change a line in a way that typed text does not show? Arrows, Ctrl-U, Ctrl-W, Tab and the like. Text,
+ * line ends, Backspace and the marks of a paste are followed, so they do not count.
+ */
+export function editsLine(data: string): boolean {
+  return data === '\t' || /[\x00-\x07\x0b\x0c\x0e-\x1f]/.test(data.replace(/\x1b\[20[01]~/g, ''))
+}
+
 /** Removes key sequences, including split ones. CR means submit, LF is a line inside a paste. */
 export function typedText(held: HeldKey, data: string, now: number): string {
   let out = ''
