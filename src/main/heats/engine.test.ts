@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join, sep } from 'node:path'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import { AGENTS } from '../../shared/agents'
 import type { CheckSpec } from '../../shared/heats'
 import { HeatEngine } from './engine'
@@ -13,14 +13,15 @@ import { alive, branches, decideHeat, ENV, finished, gate, GUARD, head, heat, ID
 import type { Harness } from './engine.harness'
 
 describe('a clear winner', () => {
-  const harness = makeHarness(['claude', 'codex'], {
-    claude: { ...SCENARIOS['good']!, delayMs: 60 },
-    codex: { ...SCENARIOS['good']!, delayMs: 400 }
-  })
-  let id = ''
+  let harness: Harness
+  let id: string
   const winner = (): string => laneOf(heat(harness, id), 'claude').id
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    harness = makeHarness(['claude', 'codex'], {
+      claude: { ...SCENARIOS['good']!, delayMs: 60 },
+      codex: { ...SCENARIOS['good']!, delayMs: 400 }
+    })
     id = (await harness.engine.start(options(['claude', 'codex']))).id
     await waitFor('the heat to be decided', () => heat(harness, id).status === 'decided')
   }, 90000)
@@ -143,18 +144,20 @@ describe('a clear winner', () => {
   }, 60000)
 
   it('will not merge the same heat twice', async () => {
+    await harness.engine.merge(id, winner())
     await expect(harness.engine.merge(id, winner())).rejects.toThrow('This heat has not been decided yet.')
   }, 30000)
 })
 
 describe('a tie', () => {
-  const harness = makeHarness(['claude', 'codex'], {
-    claude: { ...SCENARIOS['good']!, delayMs: 100, reportMs: 100 },
-    codex: { ...SCENARIOS['good']!, delayMs: 110, reportMs: 110 }
-  })
-  let id = ''
+  let harness: Harness
+  let id: string
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    harness = makeHarness(['claude', 'codex'], {
+      claude: { ...SCENARIOS['good']!, delayMs: 100, reportMs: 100 },
+      codex: { ...SCENARIOS['good']!, delayMs: 110, reportMs: 110 }
+    })
     id = (await harness.engine.start(options(['claude', 'codex']))).id
     await waitFor('the heat to be decided', () => heat(harness, id).status === 'decided')
   }, 90000)
@@ -176,13 +179,14 @@ describe('a tie', () => {
 })
 
 describe('cancelling', () => {
-  const harness = makeHarness(['claude', 'codex'], {
-    claude: { ...SCENARIOS['good']!, delayMs: 30000 },
-    codex: { ...SCENARIOS['good']!, delayMs: 30000 }
-  })
-  let id = ''
+  let harness: Harness
+  let id: string
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    harness = makeHarness(['claude', 'codex'], {
+      claude: { ...SCENARIOS['good']!, delayMs: 30000 },
+      codex: { ...SCENARIOS['good']!, delayMs: 30000 }
+    })
     id = (await harness.engine.start(options(['claude', 'codex']))).id
     await waitFor('both lanes to run', () => heat(harness, id).lanes.every((l) => l.phase === 'running'))
     harness.engine.cancel(id)
