@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { Checkpoints, type CheckpointsDeps } from './checkpoints'
 
-// Which processes were asked to give way. What the system makes of it is not ours: some build machines set it back.
+// Which processes were asked to give way. The value a build machine reports for them afterwards was not always this one.
 const { lowered } = vi.hoisted(() => ({ lowered: new Map<number, number>() }))
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>()
@@ -519,6 +519,7 @@ describe('how busy storing ahead keeps the computer', () => {
   })
 
   it('gives way to other programs while nobody waits, and not once somebody pressed Enter', async () => {
+    lowered.clear()
     const script = `[ "$cmd" = update-index ] && echo "pid $$" >> "$(dirname "$0")/log"`
     const priorities = (calls: string[]): (number | undefined)[] => calls.filter((l) => l.startsWith('pid ')).map((l) => lowered.get(Number(l.slice(4))))
     const { c } = make()
