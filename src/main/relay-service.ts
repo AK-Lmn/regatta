@@ -59,6 +59,9 @@ function sameLimit(plan: ContinuePlan, limit: LimitInfo): boolean {
   return plan.limitText === limit.text && plan.resetsAt === limit.resetsAt
 }
 
+/** The agent's process is gone, so nothing can be typed into its pane. */
+const ended = ({ status }: SessionInfo): boolean => status.state === 'done' || status.state === 'failed'
+
 export class RelayService {
   private readonly plans = new Map<string, ContinuePlan>()
   /** By the new pane's id. A write belongs to one entry, so it is cancelled once the entry is another one or gone. */
@@ -226,9 +229,9 @@ export class RelayService {
       const { agent, status } = info
       const { name } = AGENTS[agent]
       const now = Date.now()
-      const open = this.deps.sessions.pasteReady(id) && inputBoxOpen(agent, this.deps.sessions.screenText(id).split('\n'))
-      openSince = open ? (openSince ?? now) : null
-      if (!knowsInputBox(agent)) this.offerBrief(id, handover, `Regatta cannot tell when ${name} is ready, so the handover brief was not sent.`)
+      openSince = this.deps.sessions.pasteReady(id) && this.boxOpen(info) ? (openSince ?? now) : null
+      if (ended(info)) this.offerBrief(id, handover, `${name} ended before it got the handover brief.`)
+      else if (!knowsInputBox(agent)) this.offerBrief(id, handover, `Regatta cannot tell when ${name} is ready, so the handover brief was not sent.`)
       else if (status.state === 'waiting') this.offerBrief(id, handover, `${name} asked something first, so the handover brief was not sent.`)
       else if (openSince !== null && now - openSince >= SETTLE_MS) this.sendHandover(id, handover)
       else if (openSince === null && now - startedAt >= ceiling) {
@@ -236,6 +239,11 @@ export class RelayService {
       } else setTimeout(check, 100)
     }
     check()
+  }
+
+  /** Is the empty input box of the pane's agent on the screen right now? */
+  private boxOpen({ id, agent }: SessionInfo): boolean {
+    return inputBoxOpen(agent, this.deps.sessions.screenText(id).split('\n'))
   }
 
   /** Leaves the brief to the person: a note in the pane with the text and a button that sends it. */
@@ -249,9 +257,19 @@ export class RelayService {
     const handover = this.handovers.get(id)
     const info = this.deps.sessions.get(id)
     if (handover?.phase !== 'offered' || !info) return
-    if (!this.deps.sessions.pasteReady(id)) {
+    const { name } = AGENTS[info.agent]
+    const wait = ((): string | null => {
+      if (ended(info)) return `${name} ended before it got the handover brief.`
       // Without paste every line of the brief would be a message of its own.
-      this.offerBrief(id, handover, `${AGENTS[info.agent].name} does not take pasted text yet, so the handover brief was not sent.`)
+      if (!this.deps.sessions.pasteReady(id)) return `${name} does not take pasted text yet, so the handover brief was not sent.`
+      // Into the empty input box the brief may go. Otherwise it must not join text somebody typed or answer a question.
+      if (this.boxOpen(info)) return null
+      if (info.draft || info.saving) return 'There is unsent text in this pane, so the handover brief was not sent. Send or clear that text first.'
+      if (info.status.state === 'waiting') return `${name} is asking something, so the handover brief was not sent. Answer it first.`
+      return null
+    })()
+    if (wait) {
+      this.offerBrief(id, handover, wait)
       return
     }
     this.deps.sessions.notify(id, null)
@@ -262,6 +280,8 @@ export class RelayService {
   private sendHandover(id: string, handover: Handover): void {
     const { sessions } = this.deps
     const cancelled = (): boolean => this.handovers.get(id) !== handover
+    const asking = (): boolean => sessions.get(id)?.status.state === 'waiting'
+    const askedBefore = asking()
     handover.phase = 'sending'
     sessions.paste(id, handover.brief, false, {
       cancelled,
@@ -269,6 +289,15 @@ export class RelayService {
         handover.phase = 'typed'
         setTimeout(() => {
           if (cancelled()) return
+          if (asking() && !askedBefore) {
+            // A question came up behind the paste. Enter would answer it.
+            this.handovers.delete(id)
+            sessions.notify(id, {
+              text: 'The agent asked something while the handover brief went in, so Enter was not pressed. Answer it, then check that the brief is there.',
+              brief: handover.brief
+            })
+            return
+          }
           sessions.write(id, '\r', false, {
             cancelled,
             delivered: () => {

@@ -23,7 +23,6 @@ describe('the input box of a fresh agent', () => {
     ['codex', CODEX.replace('Ask Codex to do anything', 'fix the tests')],
     ['gemini', GEMINI.replace('  Type your message or @path/to/file', 'fix the tests')],
     ['qwen', QWEN.replace('  Type your message or @path/to/file', 'fix the tests')],
-    ['opencode', OPENCODE.replace(/Ask anything.*/u, 'fix the tests')],
     ['aider', `${AIDER}fix the tests`],
     ['fake', `${TEST_AGENT}fix the tests`]
   ] as Array<[AgentKind, string]>)('%s: not open with something typed into it', (agent, screen) => {
@@ -32,8 +31,6 @@ describe('the input box of a fresh agent', () => {
 
   it.each([
     ['codex', 'while it still starts', CODEX.replaceAll(/^.*GPT.*\n/gmu, '')],
-    ['opencode', 'without a provider', OPENCODE.replace('Claude Sonnet 5.6 Anthropic', 'No provider selected Connect a provider')],
-    ['opencode', 'with a model that is gone', OPENCODE.replace('Claude Sonnet 5.6 Anthropic', 'sonnet (unavailable) anthropic')],
     ['claude', 'in a menu', '  Do you trust the files in this folder?\n\n❯ 1. Yes, I trust this folder\n  2. No, exit\n\n  Enter to confirm · Esc to cancel'],
     ['aider', 'in a question', `${'─'.repeat(80)}\nAdd .aider* to .gitignore (recommended)? (Y)es/(N)o [Yes]: `]
   ] as Array<[AgentKind, string, string]>)('%s: not open %s', (agent, _name, screen) => {
@@ -43,14 +40,13 @@ describe('the input box of a fresh agent', () => {
   it.each([
     ['codex', CODEX.replace('to do anything', 'to do\n  anything')],
     ['gemini', GEMINI.replace('or @path', 'or\n     @path')],
-    ['qwen', QWEN.replace('or @path', 'or\n    @path')],
-    ['opencode', OPENCODE.replace('Fix broken', 'Fix\n  ┃  broken')]
+    ['qwen', QWEN.replace('or @path', 'or\n    @path')]
   ] as Array<[AgentKind, string]>)('%s: not open when a narrow pane breaks its row', (agent, screen) => {
     expect(opens(agent, screen)).toBe(false)
   })
 
-  it.each(['grok', 'cursor', 'amp', 'shell'] as AgentKind[])('%s: never open, nobody knows its box', (agent) => {
+  it.each(['grok', 'cursor', 'amp', 'opencode', 'shell'] as AgentKind[])('%s: never open, its box proves nothing', (agent) => {
     expect(knowsInputBox(agent)).toBe(false)
-    for (const [, screen] of READY) expect(opens(agent, screen)).toBe(false)
+    for (const screen of [OPENCODE, ...READY.map(([, ready]) => ready)]) expect(opens(agent, screen)).toBe(false)
   })
 })

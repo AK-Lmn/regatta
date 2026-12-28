@@ -207,6 +207,29 @@ describe.concurrent('a handover', () => {
     await arrived(h)
   })
 
+  it('does not join text that somebody typed, also when the button is pressed', async () => {
+    const h = await handover('grok', ['❯ '])
+    await offered(h, 'cannot tell when Grok is ready')
+    h.manager.write(h.id, 'please ')
+    h.relay.sendBrief(h.id)
+    await offered(h, 'There is unsent text in this pane')
+    h.manager.write(h.id, '\r')
+    await vi.waitUntil(() => h.inputs().length === 1, { timeout: 15_000, interval: 50 })
+    h.relay.sendBrief(h.id)
+    await arrived(h, 1)
+  })
+
+  it('does not answer a question, also when the button is pressed', async () => {
+    const h = await handover('codex', ['Do you trust the files in this folder?\nPress enter to continue', CODEX])
+    await offered(h, 'asked something first')
+    h.relay.sendBrief(h.id)
+    await offered(h, 'is asking something')
+    h.manager.write(h.id, '\r')
+    await h.shows('Ask Codex to do anything')
+    h.relay.sendBrief(h.id)
+    await arrived(h, 1)
+  })
+
   it('is never typed line by line, also when the person sends it', async () => {
     const h = await handover('codex', [CODEX], { pasteDelay: -1, ceiling: 1500 })
     await offered(h, 'did not show its input box')

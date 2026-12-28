@@ -402,6 +402,35 @@ exec '${realGit}' "$@"
     expect(s.dismissed).toEqual([])
   })
 
+  it('does not press Enter when a question comes up behind the paste', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    const paste = s.paste.bind(s)
+    s.paste = (id, ...rest) => {
+      paste(id, ...rest)
+      s.get(id)!.status = { state: 'waiting', since: Date.now(), reason: 'asks', source: 'output' }
+    }
+    await relay.continueIn('aaa', 'codex')
+    await vi.waitFor(() => expect(s.notices.at(-1)?.notice?.text).toContain('Enter was not pressed'), { timeout: 5000 })
+    expect(s.written.map((w) => w.text)).toEqual([expect.stringContaining('Carry on from here.')])
+    // The text may be in the input already, so there is no button that would put it there again.
+    expect(s.notices.at(-1)?.notice?.send).toBeUndefined()
+    expect(s.notices.at(-1)?.notice?.brief).toContain('Carry on from here.')
+    expect(s.dismissed).toEqual([])
+  })
+
+  it('keeps the brief when the new agent ends before it could get it', async () => {
+    const s = fakeSessions([session('aaa', LIMIT)])
+    s.newStatus = { state: 'failed', since: Date.now(), reason: 'exited', source: 'process' }
+    const relay = new RelayService({ sessions: s, emitLimit: () => undefined })
+    await relay.continueIn('aaa', 'codex')
+    expect(s.notices.at(-1)?.notice?.text).toContain('ended before it got the handover brief')
+    relay.sendBrief('new01')
+    expect(s.written).toEqual([])
+    expect(s.notices.at(-1)?.notice?.brief).toContain('Carry on from here.')
+    expect(s.dismissed).toEqual([])
+  })
+
   it('never sends a brief twice when it waited in the queue and the person took over', async () => {
     const s = fakeSessions([session('aaa', LIMIT)])
     s.hold = true

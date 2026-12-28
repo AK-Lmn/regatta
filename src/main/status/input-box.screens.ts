@@ -72,7 +72,6 @@ export const READY: Array<[AgentKind, string]> = [
   ['codex', CODEX],
   ['gemini', GEMINI],
   ['qwen', QWEN],
-  ['opencode', OPENCODE],
   ['aider', AIDER],
   ['fake', TEST_AGENT]
 ]

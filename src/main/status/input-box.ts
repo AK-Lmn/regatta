@@ -12,11 +12,11 @@
 //                        questions can still follow, so it does not count
 //   Gemini CLI 0.74.1    packages/cli/src/ui/components/Composer.tsx and InputPrompt.tsx
 //   Qwen Code 0.32.0     packages/cli/src/ui/components/Composer.tsx and BaseTextInput.tsx
-//   OpenCode 2.6.7       packages/tui/src/component/prompt/index.tsx and metadata.tsx, routes/home.tsx
 //   Aider 0.86.2         aider/io.py (rule and get_input)
 //   Test Agent           scripts/fake-agent.mjs
 // Cursor and Amp are not open source. Grok Build 1.0.45 is, but its empty box is a bare "❯", which its
-// questions draw as well.
+// questions draw as well. OpenCode 2.6.7 leaves its box on the screen while a form of an MCP server has the
+// keyboard (packages/tui/src/routes/home.tsx), so there the box proves nothing.
 
 import type { AgentKind } from '../../shared/types'
 
@@ -34,8 +34,6 @@ const BOXES: Partial<Record<AgentKind, InputBox>> = {
   codex: { input: /^[›»] Ask Codex to do anything$/u, below: /^\S.* · \S/u },
   gemini: { above: RULE, input: /^[>*] {3}Type your message or @path\/to\/file$/u, below: RULE },
   qwen: { above: RULE, input: /^[>*] {3}Type your (?:message or @path\/to\/file|request, or \/usage)$/u, below: RULE },
-  // Without a provider the same box stands there, and Enter opens the sign-in.
-  opencode: { input: /^┃\s+Ask anything… ".+"$/u, below: /^┃\s+\S.* · (?!No provider selected|.*\(unavailable\))\S/u },
   aider: { above: RULE, input: /^>$/u },
   fake: { above: /^Type a task\. .*quit to exit\.$/u, input: /^>$/u }
 }
@@ -47,7 +45,7 @@ export const knowsInputBox = (agent: AgentKind): boolean => BOXES[agent] !== und
 export function inputBoxOpen(agent: AgentKind, rows: string[]): boolean {
   const box = BOXES[agent]
   if (!box) return false
-  const filled = rows.map((row) => row.trim()).filter((row) => row !== '' && row !== '┃')
+  const filled = rows.map((row) => row.trim()).filter((row) => row !== '')
   const at = filled.findLastIndex((row) => box.input.test(row))
   if (at === -1) return false
   if (box.above && !box.above.test(filled[at - 1] ?? '')) return false
