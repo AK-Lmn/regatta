@@ -196,7 +196,6 @@ export class StatusTracker {
       case 'PreCompact':
         return this.set('working', 'working', 'hook')
       case 'Notification': {
-        // Older hooks omit the type and still use the message to signal an idle pane.
         switch (p['notification_type']) {
           case 'idle_prompt':
             return this.set('idle', 'ready for a prompt', 'hook')
@@ -204,14 +203,21 @@ export class StatusTracker {
           case 'elicitation_dialog':
           case 'elicitation_url_dialog':
           case 'agent_needs_input':
+          case 'quota_auto_resume_stale':
+          case 'quota_auto_resume_disabled':
             return this.set('waiting', message || 'needs you', 'hook')
-          case undefined:
-          case null:
-          case '':
+          case 'auth_success':
+          case 'auth_storage_failure':
+          case 'agent_completed':
+          case 'elicitation_complete':
+          case 'elicitation_response':
+          case 'quota_auto_resume_fired':
+          case 'plugin_notification':
+            return null
+          default:
+            // Older hooks and new notification types still need a message-based fallback.
             if (/waiting for your input/i.test(message)) return this.set('idle', 'ready for a prompt', 'hook')
             return this.set('waiting', message || 'needs you', 'hook')
-          default:
-            return null
         }
       }
       case 'Stop':

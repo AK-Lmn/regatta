@@ -65,23 +65,43 @@ describe('StatusTracker: Claude Code with hooks', () => {
     expect(s.get().reason).toContain('permission')
   })
 
-  it('keeps the current state for informational notifications', () => {
+  it.each([
+    'auth_success',
+    'auth_storage_failure',
+    'agent_completed',
+    'elicitation_complete',
+    'elicitation_response',
+    'quota_auto_resume_fired',
+    'plugin_notification',
+  ])('keeps the current state for %s notifications', (notification_type) => {
     const s = new StatusTracker('claude', 'hooks')
     s.onHook('PreToolUse', {})
-    expect(s.onHook('Notification', { message: 'Signed in', notification_type: 'auth_success' })).toBeNull()
-    expect(s.get().state).toBe('working')
-    expect(s.onHook('Notification', { message: 'Update available', notification_type: 'plugin_notification' })).toBeNull()
+    expect(s.onHook('Notification', { message: 'Update', notification_type })).toBeNull()
     expect(s.get().state).toBe('working')
   })
 
-  it.each(['permission_prompt', 'elicitation_dialog', 'elicitation_url_dialog', 'agent_needs_input'])(
-    'marks %s notifications as waiting',
-    (notification_type) => {
-      const s = new StatusTracker('claude', 'hooks')
-      s.onHook('Notification', { message: 'Please respond', notification_type })
-      expect(s.get().state).toBe('waiting')
-    }
-  )
+  it.each([
+    'permission_prompt',
+    'elicitation_dialog',
+    'elicitation_url_dialog',
+    'agent_needs_input',
+    'quota_auto_resume_stale',
+    'quota_auto_resume_disabled',
+  ])('marks %s notifications as waiting', (notification_type) => {
+    const s = new StatusTracker('claude', 'hooks')
+    s.onHook('Notification', { message: 'Please respond', notification_type })
+    expect(s.get().state).toBe('waiting')
+  })
+
+  it('uses the message for an unrecognized notification type', () => {
+    const s = new StatusTracker('claude', 'hooks')
+    s.onHook('PreToolUse', {})
+    s.onHook('Notification', { message: 'Please respond', notification_type: 'future_prompt' })
+    expect(s.get().state).toBe('waiting')
+    expect(s.get().reason).toBe('Please respond')
+    s.onHook('Notification', { message: 'Claude is waiting for your input', notification_type: 'future_idle' })
+    expect(s.get().state).toBe('idle')
+  })
 
   it('uses the typed idle signal without relying on message wording', () => {
     const s = new StatusTracker('claude', 'hooks')
