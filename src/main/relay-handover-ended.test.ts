@@ -69,6 +69,9 @@ async function setup(opts: { holdEnterOf?: AgentKind } = {}) {
   execFileSync('git', ['add', 'note.txt'], { cwd })
   execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd })
   const old = await manager.create({ agent: 'aider', cols: 80, rows: 40, cwd })
+  // A fresh pty is in canonical mode, which turns \r into \n, and the stand-in flattens \n into a space:
+  // typed before the agent's raw mode, a line never submits. Its bracketed paste mark comes after raw mode.
+  await vi.waitUntil(() => manager.pasteReady(old.id), { timeout: 15_000, interval: 50 })
   manager.write(old.id, 'limit\r')
   await vi.waitUntil(() => manager.get(old.id)?.limit, { timeout: 15_000, interval: 50 })
   const relay = new RelayService({ sessions: manager, emitLimit: () => undefined })
@@ -85,6 +88,8 @@ describe.concurrent('a handover whose new agent ends', () => {
     const { id } = await h.relay.continueIn(h.oldId, 'grok')
     await vi.waitUntil(() => h.manager.get(id)?.notice?.send === true, { timeout: 15_000, interval: 50 })
     expect(flat(h.manager.screenText(id))).not.toContain('Continuingwork')
+    // Same canonical-mode rule as in setup: wait for the agent's raw mode before typing quit.
+    await vi.waitUntil(() => h.manager.pasteReady(id), { timeout: 15_000, interval: 50 })
     // The person types quit in the new pane; the agent exits on its own.
     h.manager.write(id, 'quit\r')
     await vi.waitUntil(() => h.manager.get(id)?.status.state === 'done', { timeout: 15_000, interval: 50 })

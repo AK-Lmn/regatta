@@ -197,7 +197,7 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
         </div>
       )}
       {(session.notice || ended) && (
-        <div className="absolute inset-x-3 bottom-3 flex max-h-1/2 flex-col gap-2">
+        <div className={cx('absolute inset-x-3 bottom-3 flex flex-col gap-2', ended ? 'max-h-1/2' : 'max-h-1/3')}>
           {session.notice && (
             <div
               data-testid="pane-notice"
