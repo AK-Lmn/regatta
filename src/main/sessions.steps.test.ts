@@ -338,6 +338,36 @@ describe('an Enter while the step of a prompt being typed still opens', () => {
     expect(steps.relabel.mock.calls.at(-1)).toEqual([id, 'three'])
   })
 
+  it('loses nothing that is written while it waits: all of it reaches the agent, in order', async () => {
+    const { manager, id, gate, written } = await typed()
+    const pieces = [' a paste\rof two lines', '\r', '\x1b', 'more', '\x1b[A', '\r']
+    for (const piece of pieces) manager.write(id, piece)
+    expect(manager.broadcast([id], 'to\nall')).toBe(1)
+    await flush()
+    expect(written()).toEqual(['two'])
+    await new Promise((r) => setTimeout(r, 150))
+    gate.resolve()
+    await vi.waitUntil(() => written().length === 9)
+    expect(written()).toEqual(['two', ...pieces, 'to\nall', '\r'])
+  })
+
+  it('says so in the pane after a second, for as long as anything is held back', async () => {
+    const { manager, id, gate, written } = await typed()
+    const saving = (): boolean => manager.get(id)!.saving === true
+    manager.write(id, '\r')
+    await flush()
+    expect(saving()).toBe(false)
+    await vi.waitUntil(saving, { timeout: 3000 })
+    // Ctrl-C drops the Enter. The undo point is still being made, and what comes next waits for it.
+    manager.write(id, '\x03')
+    manager.write(id, 'three')
+    await flush()
+    expect([saving(), written()]).toEqual([true, ['two', '\x03']])
+    gate.resolve()
+    await vi.waitUntil(() => written().at(-1) === 'three')
+    expect(saving()).toBe(false)
+  })
+
   it('never comes: the step closes when the typing has stopped, and when the program ends', async () => {
     const { manager, steps, id, gate } = await typed(undefined, 1)
     gate.resolve()
@@ -817,6 +847,18 @@ describe('menu keys after the hooks are known', () => {
 })
 
 describe('the first hook waits for a baseline that an Enter already started', () => {
+  it('says in the pane that a prompt waits which Claude Code already has', async () => {
+    const gate = deferred()
+    const { manager } = setup(agent('claude', 'hooks'), () => gate.promise)
+    const info = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    manager.onHook(info.id, 'SessionStart', {})
+    const first = manager.onHook(info.id, 'UserPromptSubmit', { prompt: 'build it' })
+    await vi.waitUntil(() => manager.get(info.id)!.saving === true, { timeout: 3000 })
+    gate.resolve()
+    await first
+    expect(manager.get(info.id)!.saving).toBe(false)
+  })
+
   it('holds the UserPromptSubmit answer until the opening snapshot exists', async () => {
     const gate = deferred()
     const { manager, steps } = setup(agent('claude', 'hooks'), () => gate.promise)

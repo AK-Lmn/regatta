@@ -21,6 +21,8 @@ const STEP_LABEL = 200
 const BETWEEN = 'Between two prompts'
 /** Input waits this long at most for the opening checkpoint, so a stuck git cannot swallow a keypress. */
 const STEP_START_CEILING_MS = 30_000
+/** A prompt that waits longer than this says so in its pane. */
+const SAVING_SHOWN_MS = 1000
 /** The hook answer must come before the agent's own 30 second wait for it ends. */
 const HOOK_START_CEILING_MS = 25_000
 
@@ -80,6 +82,8 @@ interface Session {
   /** Input held back until the opening checkpoint exists, in order. */
   inputQueue: QueuedInput[]
   draining: boolean
+  /** How many prompts have been waiting for a checkpoint long enough to say so. */
+  longWaits: number
   /** The opening checkpoint while it is still being made. */
   opening: Promise<void> | null
   /** A checkpoint an earlier prompt no longer waited for and that is still being made. The next prompt does not wait either. */
@@ -238,6 +242,7 @@ export class SessionManager {
       hookSeen: false,
       inputQueue: [],
       draining: false,
+      longWaits: 0,
       opening: null,
       late: null,
       epoch: 0,
@@ -397,6 +402,15 @@ export class SessionManager {
     this.deps.emit('session:draft', { id: s.info.id, draft })
   }
 
+  /** Tells the window whether a prompt has been waiting for its checkpoint for a moment. */
+  private noteLongWait(s: Session, change: 1 | -1): void {
+    s.longWaits += change
+    const saving = s.longWaits > 0
+    if (saving === (s.info.saving === true) || !this.sessions.has(s.info.id)) return
+    s.info.saving = saving
+    this.deps.emit('session:saving', { id: s.info.id, saving })
+  }
+
   private applyStatus(session: Session, status: SessionStatus | null): void {
     if (!status) return
     const { info, tracker, state: before, onlyAnswersKeys: answered } = session
@@ -474,10 +488,17 @@ export class SessionManager {
     const opens = !session.stepOpen
     const begun = this.beginStep(session, job?.submitted.slice(0, STEP_LABEL))
     if (opens && job?.submitted) session.stepFor = job
+    let long = false
+    const show = setTimeout(() => {
+      long = true
+      this.noteLongWait(session, 1)
+    }, SAVING_SHOWN_MS)
     try {
       await Promise.race([begun, ceiling])
     } finally {
       if (timer) clearTimeout(timer)
+      clearTimeout(show)
+      if (long) this.noteLongWait(session, -1)
     }
     if (timedOut) {
       session.stepLate = true
