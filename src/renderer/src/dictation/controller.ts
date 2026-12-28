@@ -54,9 +54,12 @@ function stopListeningOverhead(): void {
   }
 }
 
+/** The time counts from when the pill can be reached: not while the question before a pane closes covers it. */
 function hideSoon(ms: number): void {
   clearHideTimer()
-  hideTimer = window.setTimeout(() => useDictation.getState().reset(), ms)
+  const covered = (): boolean => useUi.getState().closeConfirm !== null
+  const wait = covered() ? 250 : ms
+  hideTimer = window.setTimeout(() => (wait < ms || covered() ? hideSoon(ms) : useDictation.getState().reset()), wait)
 }
 
 function openDictationSettings(): void {
@@ -246,7 +249,8 @@ function deliver(text: string): void {
   } else {
     ui.set({ phase: 'added', message: 'Here is what you said', keptText: text, level: 0 })
   }
-  hideSoon(2500)
+  // Long enough to reach the Copy button when the words went nowhere.
+  hideSoon(useDictation.getState().keptText === null ? 2500 : 10_000)
 }
 
 /** Remembers where the words should land: the focused text box, the focused pane, or nowhere. */

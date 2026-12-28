@@ -172,6 +172,14 @@ describe('dictation target', () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(bridge.send).not.toHaveBeenCalled()
     expect(useDictation.getState().keptText).toBe('Keep these words')
+    // The question covers the Copy button, so the words stay until it can be reached.
+    await vi.advanceTimersByTimeAsync(reason === 'asking before it closes' ? 60_000 : 9000)
+    expect(useDictation.getState().keptText).toBe('Keep these words')
+    useUi.getState().setCloseConfirm(null)
+    await vi.advanceTimersByTimeAsync(9000)
+    if (reason === 'asking before it closes') expect(useDictation.getState().keptText).toBe('Keep these words')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(useDictation.getState().keptText).toBeNull()
   }, 20000)
 
   it('keeps a pending transcript in its original pane when the shortcut is used again', async () => {

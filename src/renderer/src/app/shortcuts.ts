@@ -79,7 +79,7 @@ export function useShortcuts(): void {
       const key = e.key.toLowerCase()
       const n = Number(e.key)
       let handled: boolean
-      if (n >= 1 && n <= 5) {
+      if (n >= 1 && n <= 5 && !useUi.getState().closeConfirm) {
         useUi.getState().setMode(MODES[n - 1]!)
         handled = true
       } else {
