@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { AGENTS } from '../../shared/agents'
 import type { CheckSpec, GateResult } from '../../shared/heats'
 import type { NightState, NightTaskRun } from '../../shared/nightwatch'
@@ -203,7 +203,11 @@ function gate(run: NightTaskRun, id: GateResult['id']): GateResult {
 afterAll(cleanUp)
 
 describe('adding and removing tasks', () => {
-  const harness = makeHarness(['claude', 'codex'], { claude: SCENARIOS['good']!, codex: SCENARIOS['good']! })
+  let harness: Harness
+
+  beforeEach(() => {
+    harness = makeHarness(['claude', 'codex'], { claude: SCENARIOS['good']!, codex: SCENARIOS['good']! })
+  })
 
   it('validates the task and appends to the queue', () => {
     expect(harness.engine.state().queue).toHaveLength(0)
@@ -233,6 +237,8 @@ describe('adding and removing tasks', () => {
   })
 
   it('removes a task from the queue', () => {
+    harness.engine.addTask(task('first task'))
+    harness.engine.addTask(task('second task', 'codex'))
     const id = harness.engine.state().queue[0]?.id ?? ''
     harness.engine.removeTask(id)
     expect(harness.engine.state().queue).toHaveLength(1)
@@ -244,6 +250,9 @@ describe('adding and removing tasks', () => {
   })
 
   it('persists the queue to disk and reloads it', () => {
+    harness.engine.addTask(task('first task'))
+    harness.engine.addTask(task('second task', 'codex'))
+    harness.engine.removeTask(harness.engine.state().queue[0]!.id)
     const id = harness.engine.state().queue[0]?.id ?? ''
     const newEngine = new NightWatch({
       dataDir: harness.dataDir,
@@ -479,11 +488,12 @@ describe('cancelling a night', () => {
 })
 
 describe('merging a ready run', () => {
-  const harness = makeHarness(['claude', 'codex'], { claude: SCENARIOS['good']!, codex: SCENARIOS['good']! })
-  let nightId = ''
-  let runId = ''
+  let harness: Harness
+  let nightId: string
+  let runId: string
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    harness = makeHarness(['claude', 'codex'], { claude: SCENARIOS['good']!, codex: SCENARIOS['good']! })
     harness.engine.addTask(task('merge task'))
     const state = await harness.engine.schedule('now')
     nightId = state.nights[0]!.id
@@ -514,16 +524,18 @@ describe('merging a ready run', () => {
   }, 60000)
 
   it('will not merge the same run twice', async () => {
+    await harness.engine.merge(runId)
     await expect(harness.engine.merge(runId)).rejects.toThrow('Only a ready run can be merged.')
   }, 30000)
 })
 
 describe('discarding a run', () => {
-  const harness = makeHarness(['claude', 'codex'], { claude: SCENARIOS['good']!, codex: SCENARIOS['good']! })
-  let nightId = ''
-  let runId = ''
+  let harness: Harness
+  let nightId: string
+  let runId: string
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    harness = makeHarness(['claude', 'codex'], { claude: SCENARIOS['good']!, codex: SCENARIOS['good']! })
     harness.engine.addTask(task('discard task'))
     const state = await harness.engine.schedule('now')
     nightId = state.nights[0]!.id
@@ -548,6 +560,7 @@ describe('discarding a run', () => {
   }, 60000)
 
   it('refuses to discard a merged run', async () => {
+    await harness.engine.discard(runId)
     await expect(harness.engine.discard(runId)).rejects.toThrow('That run has already been merged or discarded.')
   }, 30000)
 })

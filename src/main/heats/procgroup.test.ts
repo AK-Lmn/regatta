@@ -157,9 +157,11 @@ describe('processesInside', () => {
     const dir = mkdtempSync(join(tmpdir(), 'regatta-inside-exe-'))
     const outside = mkdtempSync(join(tmpdir(), 'regatta-inside-outside-'))
     made.push(dir, outside)
+    // Node is a single-purpose binary that ignores argv0, so the renamed copy still runs, unlike
+    // /bin/sleep on systems where it is a multicall binary that dispatches on its own name.
     const executable = join(dir, 'sleeper')
-    cpSync('/bin/sleep', executable)
-    const child = spawn(executable, ['30'], { cwd: outside, argv0: 'sleeper', stdio: 'ignore' })
+    cpSync(realpathSync(process.execPath), executable)
+    const child = spawn(executable, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: outside, argv0: 'sleeper', stdio: 'ignore' })
     try {
       let running = ''
       for (let i = 0; i < 200; i++) {
