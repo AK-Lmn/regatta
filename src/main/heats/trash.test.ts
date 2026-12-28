@@ -342,25 +342,27 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
   it('asks again right before the move and keeps a lane a program started in while the move was prepared', async () => {
     const { repo, worktreesDir, path, record } = await makeLane('recheck-lane')
     const readyFile = join(path, 'child-ready')
-    let child: ChildProcess | null = null
+    const spawned: ChildProcess[] = []
     procHook.calls = 0
     procHook.afterCheck = async (call) => {
       // The first check answered "nobody inside". A program starts now, while the move is being
       // prepared: the check directly before the rename must see it and keep the lane.
-      if (call !== 1 || child) return
-      child = spawn(
+      if (call !== 1 || spawned.length > 0) return
+      const kid = spawn(
         process.execPath,
         ['-e', 'require("node:fs").writeFileSync("child-ready", "ready"); setInterval(() => {}, 1000)'],
         { cwd: path, stdio: 'ignore' }
       )
-      children.push(child)
+      children.push(kid)
+      spawned.push(kid)
       while (!existsSync(readyFile)) await new Promise((r) => setTimeout(r, 15))
     }
     try {
       const kept = await trashOwnedWorktree(record)
       expect(kept.status).toBe('kept')
       expect(kept.reason).toContain('is in use by')
-      expect(kept.reason).toContain(String(child!.pid))
+      expect(spawned).toHaveLength(1)
+      expect(kept.reason).toContain(String(spawned[0]!.pid))
       expect(existsSync(path)).toBe(true)
       // What the steps before did is undone as the other kept exits undo it: no lock and no entry
       // folder left behind, and the parked commits stay (keepRef), which loses nothing.
@@ -369,10 +371,10 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
       expect(kept.keepRef).toMatch(/^refs\/regatta\//)
     } finally {
       procHook.afterCheck = null
-      if (child) {
-        const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
+      for (const kid of spawned) {
+        const exited = new Promise<void>((resolve) => kid.once('exit', () => resolve()))
         try {
-          process.kill(child.pid!, 'SIGKILL')
+          process.kill(kid.pid!, 'SIGKILL')
         } catch {
           // Already gone.
         }
@@ -389,15 +391,15 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
     const logPath = join(path, 'append.log')
     writeFileSync(logPath, 'before-move\n')
     const readyFile = join(path, 'child-ready')
-    let fd: number | null = null
-    let child: ChildProcess | null = null
-    let childReady = false
+    const fds: number[] = []
+    const spawned: ChildProcess[] = []
+    const state = { childReady: false }
     // The rename hook fires directly before the move, after the last in-use check: an open file and
     // a program appear in the one window where a move under them can still happen, and the rename
     // itself must not disturb either.
     rmHook.other = (op, from) => {
-      if (op !== 'rename' || resolve(from) !== resolve(path) || child) return
-      child = spawn(
+      if (op !== 'rename' || resolve(from) !== resolve(path) || spawned.length > 0) return
+      const kid = spawn(
         process.execPath,
         [
           '-e',
@@ -406,49 +408,53 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
         ],
         { cwd: path, stdio: 'ignore' }
       )
-      children.push(child)
+      children.push(kid)
+      spawned.push(kid)
       // Wait until the child really has its current folder inside the lane: the ready file is
       // written relative to that folder. The child is a separate process and runs while this spins.
       const until = Date.now() + 15000
       while (!existsSync(readyFile) && Date.now() < until) {
         // Busy wait, so the rename cannot happen before the child is in place.
       }
-      childReady = existsSync(readyFile)
-      fd = openSync(logPath, 'a')
+      state.childReady = existsSync(readyFile)
+      fds.push(openSync(logPath, 'a'))
     }
     try {
       const res = await trashOwnedWorktree(record)
       expect(res.status).toBe('trashed')
-      expect(childReady).toBe(true)
+      expect(state.childReady).toBe(true)
+      expect(spawned).toHaveLength(1)
+      expect(fds).toHaveLength(1)
+      const kid = spawned[0]!
       const trashed = res.trashPath!
       // The open descriptor still writes into the same file, now in the trash.
-      writeSync(fd!, 'after-move\n')
-      fsyncSync(fd!)
+      writeSync(fds[0]!, 'after-move\n')
+      fsyncSync(fds[0]!)
       expect(readFileSync(join(trashed, 'append.log'), 'utf8')).toBe('before-move\nafter-move\n')
       // The child's current folder moved with the lane: signalled through the trashed path, it
       // writes relative to its folder, now in the trash.
       writeFileSync(join(trashed, 'child-go'), 'go')
-      await new Promise<void>((resolve, reject) => {
+      await new Promise<void>((resolvePromise, reject) => {
         const timeout = setTimeout(() => reject(new Error('child did not exit in time')), 5000)
-        child.once('exit', (code) => {
+        kid.once('exit', (code) => {
           clearTimeout(timeout)
           expect(code).toBe(0)
-          resolve()
+          resolvePromise()
         })
       })
       expect(readFileSync(join(trashed, 'created-after-trash.txt'), 'utf8')).toBe('from-child\n')
     } finally {
       rmHook.other = null
-      if (fd !== null) {
+      for (const fd of fds) {
         try {
           closeSync(fd)
         } catch {
           // Already closed.
         }
       }
-      if (child) {
+      for (const kid of spawned) {
         try {
-          process.kill(child.pid!, 'SIGKILL')
+          process.kill(kid.pid!, 'SIGKILL')
         } catch {
           // Already gone.
         }
