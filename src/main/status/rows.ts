@@ -1,10 +1,10 @@
-// Reading the visible rows of a hidden terminal screen. For agents that print plain lines
-// (aider), a logical line that the terminal wrapped onto several physical rows is joined back
-// into one row, so a question that wraps in a narrow pane is still searched as one row. Agents
-// that draw their own lines keep their rows as they are: the isWrapped bit can survive an
-// in-place repaint, and joining then corrupts the screen.
+// The visible rows of a session's hidden screen.
+//
+// Aider prints plain lines, so in a narrow pane the terminal breaks its questions in two. Those rows are
+// put together again. Every other agent draws its own rows, and there the terminal's mark for a broken line
+// can be left over from an earlier drawing, so they stay as they are.
 
-/** The part of a terminal buffer the reader needs. */
+/** The part of a terminal buffer that is read here. */
 export interface RowBuffer {
   viewportY: number
   baseY: number
@@ -12,26 +12,19 @@ export interface RowBuffer {
   getLine(y: number): { isWrapped: boolean; translateToString(trimRight: boolean): string } | undefined
 }
 
-/** The visible rows as one string, the cursor's row in it (-1 when off screen), and per row whether the terminal wrapped it onto the row above. */
-export function readRows(buf: RowBuffer, rowCount: number, joinWrapped = false): { text: string; cursorRow: number; wrapped: boolean[] } {
-  const lines: string[] = []
-  const wrapped: boolean[] = []
+/** The visible rows, and which of them the cursor is on (-1 when none). */
+export function readRows(buf: RowBuffer, rowCount: number, joinBroken: boolean): { rows: string[]; cursorRow: number } {
+  const rows: string[] = []
   let cursorRow = -1
-  const cursorY = buf.baseY + buf.cursorY
-  for (let y = buf.viewportY; y < buf.viewportY + rowCount; y++) {
+  const end = buf.viewportY + rowCount
+  for (let y = buf.viewportY; y < end; y++) {
     const line = buf.getLine(y)
-    // Keep the blank at the edge of a row that goes on below, or two words grow together.
-    const goesOn = joinWrapped && y + 1 < buf.viewportY + rowCount && buf.getLine(y + 1)?.isWrapped === true
+    // A row that goes on below keeps the blank at its edge, or two words grow together.
+    const goesOn = joinBroken && y + 1 < end && buf.getLine(y + 1)?.isWrapped === true
     const text = line?.translateToString(!goesOn) ?? ''
-    // A wrapped row continues the row above it; the first visible row cannot be joined.
-    if (joinWrapped && line?.isWrapped && lines.length > 0) lines[lines.length - 1] = lines[lines.length - 1]! + text
-    else {
-      lines.push(text)
-      // A joined logical row is complete; a physical row keeps the terminal's wrap bit, which
-      // says this row continues the row above it.
-      wrapped.push(joinWrapped ? false : line?.isWrapped === true)
-    }
-    if (y === cursorY) cursorRow = lines.length - 1
+    if (joinBroken && line?.isWrapped && rows.length > 0) rows[rows.length - 1] += text
+    else rows.push(text)
+    if (y === buf.baseY + buf.cursorY) cursorRow = rows.length - 1
   }
-  return { text: lines.join('\n'), cursorRow, wrapped }
+  return { rows, cursorRow }
 }

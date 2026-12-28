@@ -154,10 +154,10 @@ export interface SessionDeps {
   }
 }
 
-/** The visible rows of a session's hidden screen, joined into one string. Only aider prints plain
- * lines that the terminal wraps; every other agent draws its own lines, so their rows stay as they are. */
-function readScreen(session: Session): string {
-  return readRows(session.screen.buffer.active, session.screen.rows, session.info.agent === 'aider').text
+/** The visible rows of a session's hidden screen, joined into one string, and the row the cursor is on. */
+function readScreen(session: Session): { screen: string; cursorRow: number } {
+  const { rows, cursorRow } = readRows(session.screen.buffer.active, session.screen.rows, session.info.agent === 'aider')
+  return { screen: rows.join('\n'), cursorRow }
 }
 
 export class SessionManager {
@@ -314,12 +314,8 @@ export class SessionManager {
   }
 
   private analyzeScreen(session: Session): void {
-    const { text: screen, cursorRow, wrapped } = readRows(
-      session.screen.buffer.active,
-      session.screen.rows,
-      session.info.agent === 'aider'
-    )
-    this.applyStatus(session, session.tracker.onScreen(screen, cursorRow, wrapped))
+    const { screen, cursorRow } = readScreen(session)
+    this.applyStatus(session, session.tracker.onScreen(screen, cursorRow))
     // Whatever was typed is gone, for example a key that ended a program.
     this.noteDraft(session, session.tracker.atBarePrompt())
     this.checkLimit(session, screen)
@@ -359,7 +355,7 @@ export class SessionManager {
   dismissLimit(id: string): void {
     const s = this.sessions.get(id)
     if (!s) return
-    const handled = s.info.limit ?? detectLimit(readScreen(s), Date.now())
+    const handled = s.info.limit ?? detectLimit(readScreen(s).screen, Date.now())
     s.limitHandled = handled ? { ...handled } : null
     if (s.info.limit) {
       s.info.limit = null
@@ -375,7 +371,7 @@ export class SessionManager {
   /** The text now visible on this session's screen, one entry per row. */
   screenText(id: string): string {
     const s = this.sessions.get(id)
-    return s ? readScreen(s) : ''
+    return s ? readScreen(s).screen : ''
   }
 
   /** The terminal size of this session, so a new pane can start the same shape. */

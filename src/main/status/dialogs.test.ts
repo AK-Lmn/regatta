@@ -1,0 +1,323 @@
+import { describe, expect, it } from 'vitest'
+import { Terminal as HeadlessTerminal } from '@xterm/headless'
+import type { AgentKind, SignalSource } from '../../shared/types'
+import { readRows } from './rows'
+import { StatusTracker } from './tracker'
+
+// The screens of Codex and Gemini are the rendered snapshots in their own repositories, with other commands
+// in some. Those of Qwen Code, OpenCode and Aider are put together from their sources (see dialogs.ts).
+
+const CODEX_COMMAND = `  Would you like to run the following command?
+
+  Reason: need filesystem access
+
+  $ cat /tmp/readme.txt
+
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel`
+
+const CODEX_OTHER_THREAD = `  Would you like to run the following command?
+
+  Thread: Robie [explorer]
+
+  $ echo hi
+
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel or o to open thread`
+
+const CODEX_FORM = `  Question 1/2 (2 unanswered)
+  Choose an option.
+
+  › 1. Option 1  First choice.
+    2. Option 2  Second choice.
+    3. Option 3  Third choice.
+
+  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt`
+
+const CODEX_FORM_NARROW = `  Question 1/2 (2 unanswered)
+  Choose an option.
+
+    1. Option 1  First choice.
+  › 2. Option 2  Second choice.
+    3. Option 3  Third choice.
+
+  tab to add notes | enter to submit answer
+  ←/→ to navigate questions | esc to interrupt`
+
+const CODEX_FORM_NOTES = `  Question 1/1 (1 unanswered)
+  Choose an option.
+
+  › 1. Option 1  First choice.
+    2. Option 2  Second choice.
+
+  › Add notes
+
+  tab or esc to clear notes | enter to submit answer`
+
+const CODEX_FORM_TEXT = `  Question 2/2 (2 unanswered)
+  Share details.
+
+  › Type your answer (optional)
+
+  enter to submit all | ⌃p / ⌃n change question | esc to interrupt`
+
+const CODEX_FORM_UNANSWERED = `  Submit with unanswered questions?
+  2 unanswered questions
+
+  › 1. Proceed  Submit with 2 unanswered questions
+    2. Go back  Return to the first unanswered question
+
+  Press enter to confirm or esc to go back`
+
+const GEMINI_EDIT = `╭──────────────────────────────────────────────────────────────────────────────╮
+│  No changes detected.                                                        │
+╰──────────────────────────────────────────────────────────────────────────────╯
+Apply this change?
+
+● 1. Allow once
+  2. Allow for this session
+  3. Allow for this file in all future sessions ~/.gemini/policies/auto-saved.toml
+  4. Modify with external editor
+  5. No, suggest changes (esc)`
+
+const GEMINI_SHELL = `Allow execution of [Shell]?
+
+● 1. Allow once
+  2. Allow for this session
+  3. No, suggest changes (esc)`
+
+// ToolConfirmationQueue.tsx draws its frame around the same rows.
+const GEMINI_FRAMED = `╭──────────────────────────────────────────────╮
+│ ? Edit  src/a.ts                             │
+│                                              │
+│ Apply this change?                           │
+│                                              │
+│   1. Allow once                              │
+│ ● 2. Allow for this session                  │
+│   3. Allow for this file in all future       │
+│      sessions                                │
+│   4. Modify with external editor             │
+│   5. No, suggest changes (esc)               │
+╰──────────────────────────────────────────────╯`
+
+const GEMINI_MCP = `Allow execution of MCP tool "grep" from server "docs"?
+
+● 1. Allow once
+  2. Allow tool for this session
+  3. Allow all server tools for this session
+  4. No, suggest changes (esc)`
+
+const QWEN_EDIT = `Apply this change?
+
+› 1. Yes, allow once
+  2. Yes, allow always
+  3. Modify with external editor
+  4. No, suggest changes (esc)`
+
+const QWEN_LINE = `${QWEN_EDIT}
+
+  ⠏ Waiting for user confirmation...`
+
+const QWEN_LINE_CUT = '  1. Yes, allow once\n  ⠏ Waiting for user confirma…'
+
+const OPENCODE_WIDE = `△ Permission required
+  → Edit src/a.ts
+
+   Allow once   Always allow   Reject                    ctrl+f fullscreen  ⇆ select  enter confirm`
+
+const OPENCODE_NARROW = `△ Permission required
+  → Edit src/a.ts
+
+   Allow once   Always allow   Reject
+  ⇆ select  enter confirm`
+
+const OPENCODE_ALWAYS = `△ Always allow
+
+   Confirm   Cancel        ⇆ select  enter confirm`
+
+const OPENCODE_FORM = `  Format the output
+  Field 1 of 2 · 0/2 completed
+  Choose a format
+  1. JSON
+  2. Text
+  ⇆ tab  ↑↓ select  enter confirm  esc dismiss`
+
+const OPENCODE_FORM_SINGLE = `  What is the name?
+  enter submit  esc dismiss`
+
+const AIDER_CREATE = 'src/new_feature.py\nCreate new file? (Y)es/(N)o [Yes]: '
+const AIDER_SHELL = "npm test\nRun shell command? (Y)es/(N)o/(S)kip all/(D)on't ask again [Yes]: "
+const AIDER_URL = "https://example.com\nAdd URL to the chat? (Y)es/(N)o/(A)ll/(S)kip all/(D)on't ask again [Yes]: "
+const AIDER_TYPING = 'Attempt to fix lint errors? (Y)es/(N)o [Yes]: n'
+
+const SIGNALS: Partial<Record<AgentKind, SignalSource>> = { codex: 'notify' }
+
+function tracker(agent: AgentKind): StatusTracker {
+  return new StatusTracker(agent, SIGNALS[agent] ?? 'output', { now: () => 1_000_000 })
+}
+
+/** What a screen is read as while the agent has a prompt to work on. */
+function read(agent: AgentKind, screen: string): string {
+  const s = tracker(agent)
+  s.onInput('do the task\r')
+  s.onScreen(screen)
+  return s.get().state
+}
+
+describe('open dialogs', () => {
+  const open: Array<[AgentKind, string, string]> = [
+    ['codex', 'a command', CODEX_COMMAND],
+    ['codex', 'a command of another thread', CODEX_OTHER_THREAD],
+    ['codex', 'a question form', CODEX_FORM],
+    ['codex', 'a question form in a narrow pane', CODEX_FORM_NARROW],
+    ['codex', 'a question form with notes', CODEX_FORM_NOTES],
+    ['codex', 'a question to write an answer to', CODEX_FORM_TEXT],
+    ['codex', 'the question about open questions', CODEX_FORM_UNANSWERED],
+    ['gemini', 'an edit', GEMINI_EDIT],
+    ['gemini', 'a command', GEMINI_SHELL],
+    ['gemini', 'an edit in a frame, with a choice on two rows', GEMINI_FRAMED],
+    ['gemini', 'an MCP tool', GEMINI_MCP],
+    ['qwen', 'an edit', QWEN_EDIT],
+    ['qwen', 'the waiting line', QWEN_LINE],
+    ['qwen', 'the waiting line in a narrow pane', QWEN_LINE_CUT],
+    ['opencode', 'a permission', OPENCODE_WIDE],
+    ['opencode', 'a permission in a narrow pane', OPENCODE_NARROW],
+    ['opencode', 'the second question of always allow', OPENCODE_ALWAYS],
+    ['opencode', 'a form', OPENCODE_FORM],
+    ['opencode', 'a form with one field', OPENCODE_FORM_SINGLE],
+    ['aider', 'a new file', AIDER_CREATE],
+    ['aider', 'a command', AIDER_SHELL],
+    ['aider', 'a web page', AIDER_URL],
+    ['aider', 'an answer being typed', AIDER_TYPING]
+  ]
+  it.each(open)('%s waits: %s', (agent, _name, screen) => {
+    expect(read(agent, screen)).toBe('waiting')
+  })
+
+  it.each(open)('%s does not wait when an answer shows: %s', (agent, _name, screen) => {
+    // patterns.ts has always read these words as a question, wherever they stand.
+    if (/press enter to confirm/i.test(screen)) return
+    for (const end of ['\n> ', '\nAll done.\n> ']) expect(read(agent, screen + end)).not.toBe('waiting')
+  })
+})
+
+describe('answers about dialogs', () => {
+  const closed: Array<[AgentKind, string]> = [
+    // The three screens of the last review.
+    ['gemini', 'The prompt ended this way:\nApply this change?\n❯ Allow once\nYes, I applied it and verified the result.\n> '],
+    ['opencode', 'The form showed this exact status row:\nField 1 of 2 · 0/2 completed\nThen I chose JSON and submitted it.\nAll done.\n> '],
+    ['codex', 'The prompt ended this way:\nWould you like to run the following command?\n› 1. Yes, proceed (y)\n2. Run the tests first\n3. Review the diff second\n> '],
+    // Still being written, so there is no input box below yet.
+    ['gemini', 'The steps:\n1. Allow once\n2. No, suggest changes (esc)'],
+    ['gemini', '● 1. Allow once\n  2. Then run the tests\n  3. No changes are needed'],
+    ['gemini', '● 1. Allow once\n  3. No, suggest changes (esc)'],
+    ['qwen', 'It says ⠏ Waiting for user confirmation... while it waits.'],
+    ['qwen', '  ⠏ Waiting for user comments'],
+    ['opencode', 'Allow once  Always allow  Reject are the three actions.'],
+    ['opencode', 'Press enter confirm or esc dismiss in the form.'],
+    ['codex', 'Use tab to add notes | enter to submit answer'],
+    ['aider', '- Create new file? (Y)es/(N)o [Yes]: '],
+    ['aider', 'Aider prints "Create new file? (Y)es/(N)o [Yes]: " and reads a line.'],
+    // Another agent's dialog, for example in the output of a test.
+    ['gemini', AIDER_CREATE],
+    ['aider', GEMINI_SHELL]
+  ]
+  it.each(closed)('%s does not wait: %j', (agent, screen) => {
+    expect(read(agent, screen)).not.toBe('waiting')
+  })
+})
+
+describe('one dialog after another', () => {
+  it.each([
+    ['codex', CODEX_COMMAND, CODEX_COMMAND.replace('readme', 'other')],
+    ['codex', CODEX_FORM, CODEX_FORM_TEXT],
+    ['gemini', GEMINI_SHELL, GEMINI_MCP],
+    ['opencode', OPENCODE_WIDE, OPENCODE_WIDE.replace('a.ts', 'b.ts')],
+    ['opencode', OPENCODE_WIDE, OPENCODE_ALWAYS],
+    ['aider', AIDER_CREATE, `${AIDER_CREATE}y\nsrc/b.py\nCreate new file? (Y)es/(N)o [Yes]: `]
+  ] as Array<[AgentKind, string, string]>)('%s: an answered one is over, the next one waits (%#)', (agent, first, second) => {
+    const s = tracker(agent)
+    s.onInput('do the task\r')
+    s.onScreen(first)
+    expect(s.get().state).toBe('waiting')
+    s.onInput('\r')
+    expect(s.get().state).toBe('working')
+    s.onScreen(first)
+    expect(s.get().state).toBe('working')
+    s.onScreen(second)
+    expect(s.get().state).toBe('waiting')
+  })
+
+  it.each([
+    ['codex', CODEX_COMMAND],
+    ['gemini', GEMINI_SHELL],
+    ['opencode', OPENCODE_NARROW],
+    ['aider', AIDER_CREATE]
+  ] as Array<[AgentKind, string]>)('%s: the very same one waits again once the first is gone', (agent, screen) => {
+    const s = tracker(agent)
+    s.onInput('do the task\r')
+    s.onScreen(screen)
+    s.onInput('\r')
+    s.onScreen('Reading a file')
+    expect(s.get().state).toBe('working')
+    s.onScreen(screen)
+    expect(s.get().state).toBe('waiting')
+  })
+
+  it('moving the pointer does not make an answered dialog a new one', () => {
+    const s = tracker('gemini')
+    s.onScreen(GEMINI_SHELL)
+    s.onInput('\r')
+    s.onScreen(GEMINI_SHELL.replace('● 1', '  1').replace('  3', '● 3'))
+    expect(s.get().state).toBe('working')
+  })
+
+  it('the same words in a plain question wait again too', () => {
+    const s = tracker('amp')
+    s.onScreen('Do you want to proceed?')
+    s.onInput('\r')
+    s.onScreen('Do you want to proceed?')
+    expect(s.get().state).toBe('working')
+    s.onScreen('Reading a file')
+    s.onScreen('Do you want to proceed?')
+    expect(s.get().state).toBe('waiting')
+  })
+})
+
+describe('rows of a narrow pane', () => {
+  async function terminal(cols: number, ...writes: string[]): Promise<HeadlessTerminal> {
+    const term = new HeadlessTerminal({ cols, rows: 10, allowProposedApi: true })
+    for (const text of writes) await new Promise<void>((done) => term.write(text, done))
+    return term
+  }
+
+  it('aider: puts a broken question together, with the cursor on it', async () => {
+    const term = await terminal(40, AIDER_SHELL.replace('\n', '\r\n'))
+    const { rows, cursorRow } = readRows(term.buffer.active, term.rows, true)
+    expect(rows[1]!.trimEnd()).toBe("Run shell command? (Y)es/(N)o/(S)kip all/(D)on't ask again [Yes]:")
+    expect(cursorRow).toBe(1)
+    expect(read('aider', rows.join('\n'))).toBe('waiting')
+  })
+
+  it('aider: keeps the blank at the edge', async () => {
+    const line = `${'x'.repeat(39)} next word`
+    const term = await terminal(40, line)
+    expect(readRows(term.buffer.active, term.rows, true).rows[0]!.trimEnd()).toBe(line)
+  })
+
+  it('the others: a mark left from an earlier drawing joins nothing', async () => {
+    // 26 letters break at 20 columns. Then both rows are written over, and the mark on the second one stays.
+    const term = await terminal(20, 'abcdefghijklmnopqrstuvwxyz', '\x1b[1;1Hthe answer          \x1b[2;1H>     ')
+    expect(term.buffer.active.getLine(1)?.isWrapped).toBe(true)
+    const { rows, cursorRow } = readRows(term.buffer.active, term.rows, false)
+    expect(rows.slice(0, 2)).toEqual(['the answer', '>'])
+    expect(cursorRow).toBe(1)
+    expect(read('gemini', rows.join('\n'))).toBe('idle')
+  })
+})

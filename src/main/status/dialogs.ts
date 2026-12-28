@@ -1,0 +1,127 @@
+// The questions agents draw on the screen and wait on until somebody answers.
+//
+// While such a dialog is open it takes the place of the agent's input box, so it is the last thing on the
+// screen. That tells it from an answer that only talks about one: below an answer stands the input box.
+// So every rule here starts at the lowest row and wants whole rows, never words inside a sentence. When in
+// doubt it says nothing, and the patterns in patterns.ts decide as before.
+//
+// The rows are those of the released sources:
+//   Codex 0.180.0        codex-rs/tui/src/bottom_pane (approval_overlay.rs, request_user_input)
+//   Gemini CLI 0.74.1    packages/cli/src/ui/components/messages/ToolConfirmationMessage.tsx
+//   Qwen Code 0.32.0     the same file, and components/LoadingIndicator.tsx
+//   OpenCode 2.6.7       packages/tui/src/routes/session/permission.tsx and form.tsx
+//   Aider 0.86.2         aider/io.py, confirm_ask
+
+import type { AgentKind } from '../../shared/types'
+
+export interface Dialog {
+  /** Short reason shown to the user. */
+  label: string
+  /** What stands on the screen, without the pointer and a typed answer. Another question has another text. */
+  text: string
+}
+
+const PERMISSION = 'asked for permission'
+const QUESTION = 'asked a question'
+
+/** A row that only draws the frame around a dialog. */
+const FRAME = /^[\s\u2500-\u257f]*$/u
+/** One choice of a numbered list, with the pointer in front of the chosen one. */
+const CHOICE = /^\s*([●›❯]?)\s*(\d+)\. (\S.*)$/u
+/** How the choices of a Gemini or Qwen confirmation begin. The last one always says no. */
+const CONFIRMATION = /^(?:yes|no|allow|always allow|modify with|switch to)\b/i
+
+/** Without the left and right line of a frame, keeping how far the text stands in. */
+const unframed = (row: string): string => row.replace(/^\s*[│┃]/u, '').replace(/[│┃]?\s*$/u, '').trimEnd()
+
+/** Gemini and Qwen: "● 1. Allow once" down to "3. No, suggest changes (esc)", at the very end. */
+function confirmation(rows: string[]): boolean {
+  let i = rows.length - 1
+  while (i >= 0 && FRAME.test(rows[i]!)) i--
+  let next = 0
+  let count = 0
+  let pointers = 0
+  for (; i >= 0; i--) {
+    const row = unframed(rows[i]!)
+    const choice = CHOICE.exec(row)
+    if (!choice) {
+      // The rest of a choice that is too long for a narrow pane stands under its words.
+      if (/^\s{5,}\S/.test(row)) continue
+      return false
+    }
+    const n = Number(choice[2])
+    const words = choice[3]!
+    if (count === 0 ? !/^no\b/i.test(words) : n !== next || !CONFIRMATION.test(words)) return false
+    if (choice[1]) pointers++
+    count++
+    next = n - 1
+    if (n === 1) break
+  }
+  return count > 1 && pointers === 1
+}
+
+/** Qwen shows this frame of its spinner, standing still, while it waits. A narrow pane cuts the words. */
+const QWEN_WAITS = /^\s*⠏ (Waiting for user c[a-z]*)(?:\.{1,3}|…)?\s*$/u
+const qwenWaits = (row: string): boolean => 'Waiting for user confirmation'.startsWith(QWEN_WAITS.exec(row)?.[1] ?? '-')
+
+const CODEX_CONFIRM = /^\s*Press \S+ to confirm or \S+ to (?:cancel|go back)(?: or \S+ to open thread)?\s*$/
+const CODEX_TIP =
+  /^(?:option \d+\/\d+|tab to add notes|tab or esc to clear notes|.{1,12} to submit (?:answer|all)|←\/→ to navigate questions|.{1,20} change question|.{1,12} to interrupt)$/u
+
+/** The key hints under the questions Codex asks. In a narrow pane they take several rows. */
+function codexForm(rows: string[]): boolean {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const tips = rows[i]!.trim().split(' | ')
+    if (!tips.every((tip) => CODEX_TIP.test(tip))) return false
+    if (tips.some((tip) => / to submit (?:answer|all)$/.test(tip))) return true
+  }
+  return false
+}
+
+/** The choices of an OpenCode permission and its key hints, on one row or, in a narrow pane, on two. */
+const OPENCODE_PERMISSION =
+  /^[\s\u2500-\u257f]*(?:(?:Allow once|Always allow|Reject|Confirm|Cancel)\s{2,})*(?:\S+ (?:fullscreen|minimize)\s+)?⇆ select\s+enter confirm\s*$/u
+/** The key hints under the forms of OpenCode. An error may stand behind them. */
+const OPENCODE_FORM =
+  /^[\s\u2500-\u257f]*(?:⇆ tab\s+)?(?:↑↓ (?:select|scroll)\s+)?enter (?:submit|confirm|toggle|done|edit|continue|open link|I finished)\s+(?:c copy\s+)?esc (?:dismiss|close)(?:\s{3,}\S.*)?\s*$/u
+
+/** Aider asks on one line and reads the answer on the same one. */
+const AIDER_ASKS =
+  /\? \(Y\)es\/\(N\)o(?:\/\(A\)ll)?(?:\/\(S\)kip all)?(?:\/\(D\)on't ask again)? \[(?:Yes|No)\]:([ \w']{0,14})$/
+/** A list or a quote that only repeats such a line. */
+const QUOTED = /^\s*(?:[-*>|`]|\d+[.)])/
+
+/** The question the agent waits on, from the lowest rows of its screen that are not blank, or null. */
+export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
+  const last = rows[rows.length - 1]
+  if (last === undefined) return null
+  let label: string | null = null
+  let typed = 0
+  switch (agent) {
+    case 'codex':
+      if (CODEX_CONFIRM.test(last)) label = PERMISSION
+      else if (codexForm(rows)) label = QUESTION
+      break
+    case 'gemini':
+      if (confirmation(rows)) label = PERMISSION
+      break
+    case 'qwen':
+      if (qwenWaits(last) || confirmation(rows)) label = PERMISSION
+      break
+    case 'opencode':
+      if (OPENCODE_PERMISSION.test(last)) label = PERMISSION
+      else if (OPENCODE_FORM.test(last)) label = QUESTION
+      break
+    case 'aider': {
+      const asks = QUOTED.test(last) ? null : AIDER_ASKS.exec(last)
+      if (asks) {
+        label = 'asked a yes or no question'
+        typed = asks[1]!.length
+      }
+      break
+    }
+  }
+  if (label === null) return null
+  const text = rows.join('\n')
+  return { label, text: text.slice(0, text.length - typed).replace(/[●›❯]/gu, ' ') }
+}

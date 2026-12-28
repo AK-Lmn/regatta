@@ -12,15 +12,8 @@
 
 import type { AgentKind, SessionState, SessionStatus, SignalSource } from '../../shared/types'
 import { hasVisibleText } from './ansi'
-import {
-  KEY_HINT_FOOTER,
-  looksLikeAgentPrompt,
-  looksLikeShellPrompt,
-  matchBusy,
-  matchWaitingAt,
-  matchWorking,
-  type Pattern
-} from './patterns'
+import { openDialog } from './dialogs'
+import { looksLikeAgentPrompt, looksLikeShellPrompt, matchWaiting, matchWorking } from './patterns'
 
 export interface TrackerOptions {
   now?: () => number
@@ -50,9 +43,9 @@ export class StatusTracker {
   /** Text of the question currently shown, and of the last question the user answered. */
   private liveQuestion: string | null = null
   private answeredQuestion: string | null = null
-  /** How often the answered question stood on screen when it was answered, less what scrolled away since. */
-  private answeredCopies = 0
-  private visibleCopies = 0
+  /** The same for a dialog that is known row by row (dialogs.ts). */
+  private liveDialog: string | null = null
+  private answeredDialog: string | null = null
   private readonly now: () => number
   private readonly quietAfterMs: number
   private readonly submitWindowMs: number
@@ -119,81 +112,45 @@ export class StatusTracker {
   }
 
   /**
-   * The text now visible on screen, one entry per row, the row the cursor is on (-1 if unknown),
-   * and per row whether the terminal wrapped it onto the row above (a continuation row).
+   * The text now visible on screen, one entry per row, and the row the cursor is on (-1 if unknown).
    * Called after output settles.
    */
-  onScreen(screen: string, cursorRow = -1, wrapped: boolean[] = []): SessionStatus | null {
+  onScreen(screen: string, cursorRow = -1): SessionStatus | null {
     if (this.isFinal()) return null
     const filled = screen
       .split('\n')
-      .map((text, row) => ({ text, row, wrapped: wrapped[row] === true }))
+      .map((text, row) => ({ text, row }))
       .filter((r) => r.text.trim().length > 0)
     const recent = filled.slice(-8)
-    const texts = recent.map((r) => r.text)
-    const recentWrapped = recent.map((r) => r.wrapped)
-    const bottom = texts.join('\n')
+    const bottom = recent.map((r) => r.text).join('\n')
     const lastLine = filled[filled.length - 1]?.text ?? ''
     this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
 
-    // An answered question that left the screen no longer suppresses a new one with the same words.
-    // A question can span several rows (an OpenCode action row with the rows above it), so the
-    // first row of the remembered text is what a visible copy starts with.
-    if (this.answeredQuestion !== null) {
-      const firstLine = this.answeredQuestion.split('\n')[0]!
-      if (!recent.some((r) => r.text.trim().startsWith(firstLine))) {
-        this.answeredQuestion = null
-      }
-    }
-    // Every copy that was there when the user answered is answered. One more copy below them is a new question.
-    const copies = (question: string | null): number => {
-      if (question === null) return 0
-      const firstLine = question.split('\n')[0]!
-      return filled.filter((r) => r.text.trim().startsWith(firstLine)).length
-    }
-    this.answeredCopies = Math.min(this.answeredCopies, copies(this.answeredQuestion))
-    const asksAgain = copies(this.answeredQuestion) > this.answeredCopies
+    // A dialog can stay on screen for a moment after the answer. Once it is gone, the same words are a new question.
+    const dialog = openDialog(
+      this.agent,
+      recent.map((r) => r.text)
+    )
+    this.liveDialog = dialog?.text ?? null
+    if (!dialog) this.answeredDialog = null
+    else if (dialog.text !== this.answeredDialog) return this.set('waiting', dialog.label, 'output')
+    const old = this.answeredQuestion
+    if (old !== null && !filled.some((r) => r.text.trim().startsWith(old))) this.answeredQuestion = null
 
     // The lowest question on screen is live if the cursor sits on it, or if nobody answered it
     // and the agent has not started working again below it.
-    let hint: { text: string; row: number; pattern: Pattern; below: string } | null = null
-    let sawQuestion = false
-    for (let k = recent.length - 1; k >= 0; k--) {
+    for (let k = dialog ? -1 : recent.length - 1; k >= 0; k--) {
       const line = recent[k]!
-      const pattern = matchWaitingAt(texts, k, this.agent, recentWrapped)
+      const pattern = matchWaiting(line.text)
       if (!pattern) continue
-      const below = texts.slice(k + 1).join('\n')
-      // A key hint footer such as "press enter to confirm or esc to cancel" belongs to the
-      // dialog above it. Look for the question itself first and fall back to the hint.
-      if (pattern.hint && KEY_HINT_FOOTER.test(line.text)) {
-        hint ??= { text: line.text, row: line.row, pattern, below }
-        continue
-      }
-      sawQuestion = true
-      // For an action row the row alone does not say what the permission is for, so the identity
-      // includes the non-blank rows directly above it in the visible part. The very same dialog
-      // drawn again in the same place cannot be told apart from the old one.
-      let identity = line.text.trim()
-      if (pattern.actionRow) {
-        const above: string[] = []
-        for (let j = k - 1; j >= 0; j--) {
-          const t = texts[j]!.trim()
-          if (t === '') break
-          above.unshift(t)
-        }
-        identity = [...above, identity].join('\n')
-      }
-      if (this.questionIsLive(identity, line.row, pattern, below, cursorRow, asksAgain)) {
-        this.liveQuestion = identity
-        this.visibleCopies = copies(this.liveQuestion)
+      const onCursor = line.row === cursorRow
+      const resumed = matchWorking(recent.slice(k + 1).map((r) => r.text).join('\n')) !== null
+      const answered = this.answeredQuestion !== null && line.text.trim().startsWith(this.answeredQuestion)
+      if (onCursor || (!resumed && !answered)) {
+        this.liveQuestion = line.text.trim()
         return this.set('waiting', pattern.label, 'output')
       }
       break
-    }
-    if (!sawQuestion && hint && this.questionIsLive(hint.text, hint.row, hint.pattern, hint.below, cursorRow, asksAgain)) {
-      this.liveQuestion = hint.text.trim()
-      this.visibleCopies = copies(this.liveQuestion)
-      return this.set('waiting', hint.pattern.label, 'output')
     }
 
     if (this.status.state === 'waiting' && this.status.source === 'output') {
@@ -226,8 +183,8 @@ export class StatusTracker {
     this.lastSubmitAt = this.now()
     const s = this.status.state
     if (s === 'waiting') {
-      this.answeredQuestion = this.liveQuestion
-      this.answeredCopies = this.visibleCopies
+      if (this.liveDialog !== null) this.answeredDialog = this.liveDialog
+      else this.answeredQuestion = this.liveQuestion
       return this.set('working', 'answered', 'input')
     }
     if (this.agent === 'shell') return null
@@ -325,30 +282,6 @@ export class StatusTracker {
   /** Agents with hooks are trusted over screen guesses once they have spoken. */
   private hookAuthority(t: number): boolean {
     return this.signals !== 'output' && this.lastHookAt > 0 && t - this.lastHookAt < this.hookAuthorityMs && this.signals === 'hooks'
-  }
-
-  /**
-   * A question on screen is live when the cursor sits on it, or when nobody answered it and the
-   * agent has not started working again below it. A key hint footer below a question is part of
-   * the dialog, so only real work below counts as starting again.
-   */
-  private questionIsLive(
-    text: string,
-    row: number,
-    pattern: Pattern,
-    below: string,
-    cursorRow: number,
-    asksAgain: boolean
-  ): boolean {
-    const onCursor = row === cursorRow
-    const resumed = (pattern.with || pattern.withActionRow ? matchBusy(below) : matchWorking(below)) !== null
-    // An action row is identified by its whole context (the rows above it too), so the answered
-    // check compares the full identity; other questions compare the row text by prefix.
-    const answered =
-      this.answeredQuestion !== null &&
-      !asksAgain &&
-      (pattern.actionRow ? text === this.answeredQuestion : text.startsWith(this.answeredQuestion))
-    return onCursor || (!resumed && !answered)
   }
 
   private isFinal(): boolean {
