@@ -76,7 +76,12 @@ what the user chose after being shown it; that is the user's own action, like em
      (`foreign`); an unknown identity keeps the folder where it is (`kept`).
    - **No lane moves while a program is using it.** Before anything is kept or moved, and once more directly
      before the move, `trashOwnedWorktree` asks `processesInside` (as in Empty trash) about the lane folder,
-     so a program that starts while the move is prepared still keeps the lane. A lane picked in Settings > Storage stays while a
+     so a program that starts while the move is prepared still keeps the lane. The inventory covers a working
+     folder, an open or memory-mapped file, and a command-line argument at or below the lane at a path-separator
+     boundary, including `--option=/path`. Linux reads `/proc/<pid>/cwd`, `fd`, `cmdline`, `exe` and `maps`.
+     macOS combines a complete `lsof` listing with `ps` command lines; because `ps` does not preserve argument
+     boundaries, its raw text comparison is conservative. The current Regatta process and the listing tools
+     themselves are excluded, while agent-started programs count. A lane picked in Settings > Storage stays while a
      program uses something in it, or when that cannot be told: it can be the agent of another copy of Regatta,
      which has the same worktrees folder but app data of its own. An engine that retires its own lane asks the same
      question, so a lane whose agent left a detached background job or a server running inside it stays where it is,
@@ -103,7 +108,8 @@ what the user chose after being shown it; that is the user's own action, like em
      git's own `worktree prune` and `gc` never remove the worktree's git folder, whatever happens to the repair step
      below; if the rename fails, Regatta unlocks it again. `entry.json` is fsynced, and so are the entry, trash and
      worktrees folders before and after the rename, so a power loss leaves either the folder at its old path or a
-     complete entry. On one volume a rename is atomic: at
+     complete entry. A concurrent listing or Empty trash leaves a metadata-only entry younger than one minute
+     alone, so it cannot remove the record of an in-flight move. On one volume a rename is atomic: at
      every instant the folder is whole at exactly one path. Its contents, permissions, extended attributes,
      ACLs, hard links and open files are untouched by the rename itself: a program writing through a file it has
      open keeps writing into the same file, now in the trash, and a program whose current folder is inside keeps
@@ -171,11 +177,12 @@ what the user chose after being shown it; that is the user's own action, like em
      `.git` file and its git folder's `commondir`, and only a branch under `regatta/` is deleted.
    - **Emptying the trash is the only deletion, and only a person does it**, from Settings > Storage. The
      list shows each entry's original path, branch, size and when it was moved. Entries a program is using
-     (`lsof`) are skipped, and entries changed after they were moved (by modification time, outside the provided `node_modules` copy) are
+     (the process inventory above) are skipped, and entries changed after they were moved (by modification time, outside the provided `node_modules` copy) are
      flagged. After one confirmation, for
      each entry, one at a time (a failure on one entry is reported and the next goes on): keep its commits again
      (new ones may have been made in the trash) under the entry's own keep ref; as the very last step before EACH deletion
-     (the folder, the entry, and the git folder separately), with nothing in between, read the worktree's own logs, pseudo refs and `refs/worktree/*` again and
+     (the folder, the entry, and the git folder separately), with nothing in between, read the worktree's own logs, pseudo refs, `refs/worktree/*`,
+     and the exact bytes of `gitdir`, `commondir` and `config.worktree` again and
      skip the entry if they changed since the keep, and check with `lstat` and `realpath` that the entry folder (and
      the worktree folder in it) is still the real folder it was when emptying it began, never a link put in its
      place (nothing is written into the entry through a link either; known gap: a folder swapped for a link while the
@@ -195,7 +202,8 @@ what the user chose after being shown it; that is the user's own action, like em
      nothing but `entry.json` (and `.DS_Store`): anything else that appeared there stays, with the entry.
    - **After a crash** at any step the folder is either at its old path (the next attempt moves it) or in the
      trash (the move happened). An entry folder with no worktree in it holds only Regatta's `entry.json` and
-     is removed. An entry whose `entry.json` is missing or unreadable is still listed, with its repository and
+     is removed once that metadata is at least one minute old; a younger metadata-only entry is left for a
+     concurrent move to finish. An entry whose `entry.json` is missing or unreadable is still listed, with its repository and
      branch read from the worktree's own `.git` file, and can be emptied the same way. Empty trash writes two marks
      into `entry.json`: `emptying` before its first deletion, and `folderDeleted` once it deleted everything in the
      worktree folder, which it first renamed to `<entry>/.regatta-deleting`; only then is that empty folder removed.
@@ -246,7 +254,8 @@ what the user chose after being shown it; that is the user's own action, like em
    reflog entry (the old id matters: after a partial expiry it can be the only trace of a commit),
    deduplicated, annotated tags peeled to their commit, anything else that is not a commit dropped, chained through several keep commits past 500
    parents (every keep commit has the tip, or the worktree's HEAD, as its first parent, so `<ref>^1` is
-   always the work). The reflog is read before and after keeping; if it grew in between, the branch is
+   always the work). The reflog is read before and after keeping, then once more after the final worktree
+   check and immediately before `update-ref`; if it grew in any of those windows, the branch is
    kept and looked at again. It is pointed at by `refs/regatta/discarded/<name>` (the branch name without the leading
    `regatta/`, or a name the caller gives; `-2`, `-3` when taken; created only if the name is free).
    Only after that ref exists is the branch deleted; if any step fails everything is kept. The engine's own
@@ -323,4 +332,10 @@ kept. A commit written into a worktree's git folder in the microseconds between 
 folder and its delete is lost (the sub-second carve-out above); a commit any earlier keeps the folder. A copy of a trashed worktree made somewhere other than its original path (or put there and then moved away) without
 `git worktree repair` still uses the trashed worktree's git folder, which Regatta cannot see: Empty trash deletes
 that git folder, and git then stops working in the copy: its files stay, and so do its commits (under the keep
-ref), but what was only staged there and its branch checkout go with the git folder.
+ref), but what was only staged there and its branch checkout go with the git folder. The process inventory
+cannot see a script passed on standard input or through an interpreter option that leaves no lane path in its
+arguments. On Linux, a proc read refused for another user's process remains invisible, as before. On macOS the
+raw `ps` comparison can conservatively keep a lane when command text merely mentions its path. The Windows
+process inventory is unchanged. A branch reflog entry written in the microseconds between the final reflog
+comparison and `update-ref` can still be lost with the branch. A `gitdir`, `commondir` or `config.worktree`
+change in the microseconds between the last snapshot and the git-folder delete has the same residual race.
