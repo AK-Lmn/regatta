@@ -6,12 +6,10 @@ import type { AgentKind, LimitInfo, SessionInfo } from '../shared/types'
 import type { SessionManager } from './sessions'
 import { withoutRepoRouting } from './env'
 import { buildBrief } from './relay'
+import { enterDelay } from './typed-text'
 
 /** How long after the reset time the agent is told to carry on. */
 const RESUME_DELAY_MS = 30_000
-
-/** How long after the text Enter is pressed, so a TUI sees a submit and not a paste. */
-const ENTER_DELAY_MS = 80
 
 /** The longest a timer can wait: anything longer fires after one millisecond. */
 const MAX_TIMER_MS = 2 ** 31 - 1
@@ -175,7 +173,7 @@ export class RelayService {
       if (plan.enterTimer === enterTimer) plan.enterTimer = null
       if (plan.state !== 'typing') return
       this.writePlanned(sessionId, plan, '\r', true)
-    }, ENTER_DELAY_MS)
+    }, enterDelay('continue'))
     plan.enterTimer = enterTimer
   }
 
@@ -193,8 +191,8 @@ export class RelayService {
 
   /** Types text, then presses Enter a moment later. */
   private type(id: string, text: string): void {
-    this.deps.sessions.write(id, text, false)
-    setTimeout(() => this.deps.sessions.write(id, '\r', false), ENTER_DELAY_MS)
+    this.deps.sessions.paste(id, text, false)
+    setTimeout(() => this.deps.sessions.write(id, '\r', false), enterDelay(text))
   }
 
   /** Waits until a fresh pane is past "starting", or four seconds, whichever comes first. */
