@@ -270,6 +270,30 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
     }, 30000)
   }
 
+  it('leaves a young metadata-only entry alone when listing and emptying overlap a move', async () => {
+    const { worktreesDir, record } = await makeLane('young-metadata-lane')
+    const firstCall = procHook.calls
+    let during: { exists: boolean; listed: number; outcomes: number } | null = null
+    procHook.afterCheck = async (call) => {
+      if (call !== firstCall + 2) return
+      const trashDir = join(realpathSync(worktreesDir), TRASH_DIR_NAME)
+      const name = readdirSync(trashDir)[0]!
+      const entryPath = join(trashDir, name)
+      const listed = await listTrash(worktreesDir)
+      const emptied = await emptyTrash(worktreesDir, withRepoLock)
+      during = { exists: existsSync(entryPath), listed: listed.length, outcomes: emptied.outcomes.length }
+    }
+    let result
+    try {
+      result = await trashOwnedWorktree(record)
+    } finally {
+      procHook.afterCheck = null
+    }
+    expect(during).toEqual({ exists: true, listed: 0, outcomes: 0 })
+    expect(result.status, result.reason ?? undefined).toBe('trashed')
+    expect(result.trashPath).toBeTruthy()
+  })
+
   it('preserves untracked files, ignored files, permissions, xattrs, nested repositories, and inodes across the move', async () => {
     const { path, record } = await makeLane('survive-lane')
 
@@ -826,7 +850,7 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
     const trashDir = join(realWts, TRASH_DIR_NAME)
     mkdirSync(trashDir, { mode: 0o700 })
 
-    // 1. Entry with only entry.json (simulated crash before renameSync) is removed by listTrash.
+    // 1. An aged entry with only entry.json (simulated crash before renameSync) is removed by listTrash.
     const orphanEntry = mkdtempSync(join(trashDir, 'orphan-'))
     writeFileSync(
       join(orphanEntry, 'entry.json'),
@@ -837,7 +861,7 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
         branch: 'regatta/orphan',
         identity: record.identity,
         keepRef: 'refs/regatta/discarded/orphan',
-        movedAt: new Date().toISOString(),
+        movedAt: new Date(Date.now() - 120_000).toISOString(),
         repaired: false
       }),
       { mode: 0o600 }

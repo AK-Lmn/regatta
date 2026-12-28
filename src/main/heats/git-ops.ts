@@ -2508,6 +2508,21 @@ function isMovedOutEntry(meta: TrashEntryMeta | null): boolean {
   return existingWorktreeLockReason(meta.identity) === TRASH_LOCK_REASON && !sameWorktree(meta.originalPath, meta.identity)
 }
 
+const METADATA_ONLY_GRACE_MS = 60_000
+
+/** A move writes entry.json before the rename. Until that record is a minute old, a concurrent scan must leave it alone. */
+function metadataOnlyEntryYoung(entryPath: string, meta: TrashEntryMeta | null): boolean {
+  let stamp = Date.parse(meta?.movedAt ?? '')
+  if (!Number.isFinite(stamp)) {
+    try {
+      stamp = lstatSync(entryPath).mtimeMs
+    } catch {
+      return true
+    }
+  }
+  return Date.now() - stamp < METADATA_ONLY_GRACE_MS
+}
+
 function cleanupOrphanEntryDir(entryPath: string): void {
   for (const file of ['entry.json', '.DS_Store']) {
     try {
@@ -2644,6 +2659,7 @@ export async function listTrash(worktreesDir: string, emptyErrors?: ReadonlyMap<
         })
         continue
       }
+      if (nonMeta.length === 0 && metadataOnlyEntryYoung(entryPath, meta)) continue
       cleanupOrphanEntryDir(entryPath)
       continue
     }
@@ -3222,6 +3238,7 @@ export async function emptyTrash(
           })
           continue
         }
+        if (nonMeta.length === 0 && metadataOnlyEntryYoung(entryPath, rawMeta)) continue
         cleanupOrphanEntryDir(entryPath)
         continue
       }
