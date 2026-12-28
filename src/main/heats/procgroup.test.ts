@@ -1,7 +1,7 @@
 // Process group supervision with real processes.
 
 import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -180,7 +180,7 @@ describe('processesInside', () => {
     }
   }, 30000)
 
-  it.skipIf(process.platform !== 'linux')('finds a mapped file after its descriptor closes', async () => {
+  it.skipIf(process.platform !== 'linux')('finds a mapped file after every descriptor for it closes', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'regatta-inside-map-'))
     const outside = mkdtempSync(join(tmpdir(), 'regatta-inside-outside-'))
     made.push(dir, outside)
@@ -192,6 +192,12 @@ describe('processesInside', () => {
       "f = open(os.environ['MAP_FILE'], 'r+b')\n" +
       'm = mmap.mmap(f.fileno(), 0)\n' +
       'f.close()\n' +
+      "for name in os.listdir('/proc/self/fd'):\n" +
+      '    try:\n' +
+      "        if os.readlink(f'/proc/self/fd/{name}') == os.environ['MAP_FILE']:\n" +
+      '            os.close(int(name))\n' +
+      '    except OSError:\n' +
+      '        pass\n' +
       "pathlib.Path(os.environ['READY_FILE']).write_text('ready')\n" +
       'time.sleep(30)\n'
     const child = spawn('python3', ['-c', source], {
@@ -202,6 +208,14 @@ describe('processesInside', () => {
     try {
       for (let i = 0; i < 400 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 15))
       expect(existsSync(ready)).toBe(true)
+      const held = readdirSync(`/proc/${child.pid}/fd`).filter((fd) => {
+        try {
+          return readlinkSync(`/proc/${child.pid}/fd/${fd}`) === mapped
+        } catch {
+          return false
+        }
+      })
+      expect(held).toEqual([])
       const found = await processesInside(dir)
       expect(found.some((p) => p.pid === child.pid && p.kind === 'file' && p.path === realpathSync(mapped))).toBe(true)
       expect(found.some((p) => p.pid === child.pid && p.kind === 'argument')).toBe(false)
