@@ -4,7 +4,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { availableParallelism, tmpdir } from 'node:os'
+import { availableParallelism, constants as osConstants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { Checkpoints, type CheckpointsDeps } from './checkpoints'
@@ -508,14 +508,16 @@ describe('how busy storing ahead keeps the computer', () => {
   it('gives way to other programs while nobody waits, and not once somebody pressed Enter', async () => {
     const nice = (pid: string): number => Number(execFileSync('ps', ['-o', 'nice=', '-p', pid], { encoding: 'utf8' }))
     const own = nice(String(process.pid))
+    // An unprivileged runner cannot reduce an inherited nice value, so the child keeps the higher value.
+    const background = Math.max(own, osConstants.priority.PRIORITY_BELOW_NORMAL)
     const script = `[ "$cmd" = update-index ] && { sleep 0.3; echo "nice $(ps -o nice= -p $$)" >> "$(dirname "$0")/log"; }`
     const levels = (calls: string[]): number[] => calls.filter((l) => l.startsWith('nice ')).map((l) => Number(l.slice(5)))
     const { c } = make()
     await withGit(script, async (calls) => {
       await c.prepare('s1', plain())
-      expect(levels(calls())).toEqual([10])
+      expect(levels(calls())).toEqual([background])
       await c.stepStart('s2', 'fake', plain(), 'edit')
-      expect(levels(calls())).toEqual([10, own])
+      expect(levels(calls())).toEqual([background, own])
     })
   })
 })
