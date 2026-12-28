@@ -366,7 +366,7 @@ describe('download', () => {
   })
 
   it('waits for the aborted fetch to clean up before returning', async () => {
-    let rejectRead: ((reason: Error) => void) | null = null
+    let rejectRead: (reason: Error) => void = () => {}
     let notifyReadStarted: () => void = () => {}
     const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
     const fetchMock = (): Promise<Response> => Promise.resolve({
@@ -396,7 +396,7 @@ describe('download', () => {
         await new Promise<void>((resolve) => setImmediate(resolve))
         settledBeforeRelease = settled
       } finally {
-        rejectRead?.(new Error('The test released the aborted read'))
+        rejectRead(new Error('The test released the aborted read'))
       }
       const status = await pending
       expect(settledBeforeRelease).toBe(false)
