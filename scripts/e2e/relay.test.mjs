@@ -5,6 +5,8 @@ import { launch } from './lib.mjs'
 export default async function relay() {
   const t = await launch('relay')
   const { win } = t
+  // The end of the brief without its blanks: a row of the terminal can end inside a word.
+  const end = 'Carryonfromhere.'
 
   await t.step('two agents start', async () => {
     await t.startAgent('Test Agent')
@@ -53,14 +55,35 @@ export default async function relay() {
     // The carried-over prompt is typed once the new agent is ready. A fake world starts with no checkpoint store, so the
     // first step in it takes a couple of seconds longer than in a used home; wait for the text instead of a fixed pause.
     let text = ''
-    for (let i = 0; i < 30 && !text.includes('Carry on from here.'); i++) {
+    for (let i = 0; i < 30 && !text.includes(end); i++) {
       await win.waitForTimeout(500)
-      text = (await t.textOf(2)).replace(/\s+/g, ' ')
+      text = (await t.textOf(2)).replace(/\s+/g, '')
     }
     await t.shot('04-continued')
-    t.check('the new pane carries the work over', text.includes('Carry on from here.'), text.slice(0, 100))
-    t.check('the old pane drops the card', (await t.pane(0).locator('[data-testid=relay-card]').count()) === 0)
+    t.check('the new pane carries the work over', text.includes(end), text.slice(0, 100))
+    // The card goes once Enter is out, a moment after the text.
+    const dropped = await t.pane(0).locator('[data-testid=relay-card]').waitFor({ state: 'detached', timeout: 15000 }).then(() => true, () => false)
+    t.check('the old pane drops the card', dropped)
     t.check('the new pane is its own session', (await t.pane(2).getAttribute('data-session')) !== (await t.pane(0).getAttribute('data-session')))
+  })
+
+  await t.step('an agent whose input box nobody knows gets the brief by a click', async () => {
+    const [old, note] = [t.pane(1).locator('[data-testid=relay-card]'), win.locator('[data-testid=pane-notice]')]
+    await t.typeInto(1, 'limit')
+    await old.waitFor({ timeout: 20000 })
+    await t.pane(1).locator('[data-testid=relay-continue]').click()
+    await win.locator('[data-testid=relay-continue-menu] button', { hasText: 'Grok' }).click()
+    await note.waitFor({ timeout: 20000 })
+    await win.waitForTimeout(2500)
+    await t.shot('05-brief-offered')
+    t.check('the note keeps the text', (await note.innerText()).includes('Carry on from here.'))
+    t.check('nothing was typed', !(await t.textOf(3)).includes('Continuing work'))
+    t.check('the old pane keeps its card', (await old.count()) === 1)
+    await win.locator('[data-testid=pane-notice-send]').click()
+    const sent = await old.waitFor({ state: 'detached', timeout: 15000 }).then(() => true, () => false)
+    await t.shot('06-brief-sent')
+    t.check('the click sends it and the old pane drops the card', sent && (await t.textOf(3)).replace(/\s+/g, '').includes(end))
+    t.check('the note is gone', (await note.count()) === 0)
   })
 
   return t.close()

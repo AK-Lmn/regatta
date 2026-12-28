@@ -92,10 +92,22 @@ export interface SessionInfo {
   draft?: boolean
   /** A prompt has waited a moment by now, because the undo point of its step is still being made. */
   saving?: boolean
+  /** A notice shown in the pane, for example a handover brief that could not be delivered and is kept here. */
+  notice?: PaneNotice | null
   /** Claude Code's transcript file for this session, from its hook payloads. */
   transcriptPath: string | null
   /** The sign-in this pane runs with (an AccountInfo id); null for agents without accounts. */
   account: string | null
+}
+
+/** A notice shown in a pane: the sentence on screen, and optionally a text kept for the user to copy. */
+export interface PaneNotice {
+  /** The sentence shown in the pane. */
+  text: string
+  /** Kept with the notice so the user keeps it; a Copy button copies only this, not the sentence. */
+  brief?: string
+  /** The brief has not reached the pane, so the notice has a button that sends it. */
+  send?: boolean
 }
 
 /** A sign-in for Claude Code or Codex. The computer's own sign-in has the id "<cli>:system". */

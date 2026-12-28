@@ -8,12 +8,13 @@ import { useUi } from '../../store/ui'
 import { useNow } from '../../lib/useNow'
 import { basename } from '../../lib/format'
 import { AgentBadge, StatusChip } from '../../components/marks'
-import { IconButton, MenuDivider, MenuItem, Popover, cx } from '../../components/ui'
+import { Button, IconButton, MenuDivider, MenuItem, Popover, cx } from '../../components/ui'
 import { bridge } from '../../lib/bridge'
 import { attachTerminal, clearTerminal, detachTerminal, fitTerminal, focusTerminal, terminalText } from '../../terminal/registry'
 import { NewPaneMenu } from './Toolbar'
 import { RelayCard } from './RelayCard'
 import { AccountPicker } from './AccountPicker'
+import { CopyButton } from '../../overlays/night/CopyButton'
 
 export function Pane({ session, focused }: { session: SessionInfo; focused: boolean }): React.JSX.Element {
   const body = useRef<HTMLDivElement>(null)
@@ -193,6 +194,36 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
           className="pointer-events-none absolute inset-x-3 bottom-3 rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] text-muted shadow-xl backdrop-blur animate-fade-up"
         >
           Making an undo point before {AGENTS[session.agent].name} starts.
+        </div>
+      )}
+      {session.notice && !ended && (
+        <div
+          data-testid="pane-notice"
+          role="status"
+          className="absolute inset-x-3 bottom-3 max-h-1/3 overflow-y-auto rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="min-w-48 flex-1 text-muted">{session.notice.text}</span>
+            {session.notice.send && (
+              <Button variant="outline" size="sm" data-testid="pane-notice-send" onClick={() => void bridge.invoke('relay:sendBrief', id)}>
+                Send brief
+              </Button>
+            )}
+            {session.notice.brief !== undefined && (
+              <CopyButton text={session.notice.brief} label="Copy brief" testId="pane-notice-copy" />
+            )}
+            <button
+              type="button"
+              data-testid="pane-notice-close"
+              className="shrink-0 text-muted hover:text-fg"
+              onClick={() => void bridge.invoke('session:notice', id, null)}
+            >
+              Close
+            </button>
+          </div>
+          {session.notice.brief !== undefined && (
+            <div className="mt-1 whitespace-pre-wrap text-muted">{session.notice.brief}</div>
+          )}
         </div>
       )}
       {ended && (

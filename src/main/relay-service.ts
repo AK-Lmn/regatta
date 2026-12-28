@@ -7,6 +7,7 @@ import type { SessionManager } from './sessions'
 import { withoutRepoRouting } from './env'
 import { buildBrief } from './relay'
 import { enterDelay } from './typed-text'
+import { inputBoxOpen, knowsInputBox } from './status/input-box'
 
 /** How long after the reset time the agent is told to carry on. */
 const RESUME_DELAY_MS = 30_000
@@ -17,12 +18,16 @@ const MAX_TIMER_MS = 2 ** 31 - 1
 /** Git never needs longer than this to describe the work so far. */
 const GIT_TIMEOUT_MS = 5_000
 
-/** How long a fresh pane gets to leave "starting" before the brief is typed into it. */
-const START_TIMEOUT_MS = 4_000
+/** How long a fresh pane gets to show its input box before the person is asked to send the brief. */
+const READY_TIMEOUT_MS = 30_000
+/** The input box must stay on the screen this long. A question can still come up right after the first drawing. */
+const SETTLE_MS = 1_000
 
 export interface RelayDeps {
   sessions: SessionManager
   emitLimit: (id: string, limit: LimitInfo | null) => void
+  /** Longest a new pane gets to show its input box before the person is asked to send the brief (default 30 s). */
+  readyCeilingMs?: number
 }
 
 type PlanState = 'waiting' | 'typing' | 'done' | 'cancelled'
@@ -38,19 +43,40 @@ interface ContinuePlan {
   consumed: boolean
 }
 
+/** A handover brief on its way into a new pane. */
+interface Handover {
+  /** The pane that hit its limit. It keeps its card until the brief was sent. */
+  fromId: string
+  brief: string
+  /**
+   * Waiting for the input box, left to the person (the note has the button), given to the pane, or standing
+   * in its input with Enter still to come.
+   */
+  phase: 'watching' | 'offered' | 'sending' | 'typed'
+}
+
 function sameLimit(plan: ContinuePlan, limit: LimitInfo): boolean {
   return plan.limitText === limit.text && plan.resetsAt === limit.resetsAt
 }
 
+/** The agent's process is gone, so nothing can be typed into its pane. */
+const ended = ({ status }: SessionInfo): boolean => status.state === 'done' || status.state === 'failed'
+
 export class RelayService {
   private readonly plans = new Map<string, ContinuePlan>()
+  /** By the new pane's id. A write belongs to one entry, so it is cancelled once the entry is another one or gone. */
+  private readonly handovers = new Map<string, Handover>()
 
   constructor(private readonly deps: RelayDeps) {
-    // Typing in the pane cancels a resume the user was waiting for.
-    this.deps.sessions.onUserInput = (id) => this.cancelPlan(id)
+    // Typing in the pane cancels a resume the user was waiting for, and a brief still on its way.
+    this.deps.sessions.onUserInput = (id) => {
+      this.cancelPlan(id)
+      this.interruptHandover(id)
+    }
     this.deps.sessions.onSessionRemoved = (id) => {
       this.cancelPlan(id)
       this.plans.delete(id)
+      this.handovers.delete(id)
     }
   }
 
@@ -129,8 +155,8 @@ export class RelayService {
   }
 
   /**
-   * Opens a new pane with another agent in the same folder, sends it a brief built from
-   * records, and forgets the old pane's limit.
+   * Opens a new pane with another agent in the same folder and hands it a brief built from records.
+   * The old pane keeps its limit until the brief was sent.
    */
   async continueIn(sessionId: string, agent: AgentKind): Promise<SessionInfo> {
     if (agent === 'shell') throw new Error('Pick an agent, not the Terminal')
@@ -148,9 +174,7 @@ export class RelayService {
     })
     const { cols, rows } = this.deps.sessions.size(sessionId)
     const created = await this.deps.sessions.create({ agent, cols, rows, cwd: from.cwd })
-    await this.waitForStart(created.id)
-    this.type(created.id, brief)
-    this.deps.sessions.dismissLimit(sessionId)
+    this.watchInput(created.id, { fromId: sessionId, brief, phase: 'watching' })
     return created
   }
 
@@ -189,25 +213,116 @@ export class RelayService {
     })
   }
 
-  /** Types text, then presses Enter a moment later. */
-  private type(id: string, text: string): void {
-    this.deps.sessions.paste(id, text, false)
-    setTimeout(() => this.deps.sessions.write(id, '\r', false), enterDelay(text))
+  /**
+   * Sends the brief once the agent's normal input box has stood on the screen for a moment. Nothing else may
+   * get it: typed into a question or a sign-in, it would answer that. So after a question, without a box in
+   * time, or with an agent whose box nobody knows, sending is left to the person.
+   */
+  private watchInput(id: string, handover: Handover): void {
+    this.handovers.set(id, handover)
+    const ceiling = this.deps.readyCeilingMs ?? READY_TIMEOUT_MS
+    const startedAt = Date.now()
+    let openSince: number | null = null
+    const check = (): void => {
+      const info = this.deps.sessions.get(id)
+      if (!info || this.handovers.get(id) !== handover) return
+      const { agent, status } = info
+      const { name } = AGENTS[agent]
+      const now = Date.now()
+      openSince = this.deps.sessions.pasteReady(id) && this.boxOpen(info) ? (openSince ?? now) : null
+      if (ended(info)) this.offerBrief(id, handover, `${name} ended before it got the handover brief.`)
+      else if (!knowsInputBox(agent)) this.offerBrief(id, handover, `Regatta cannot tell when ${name} is ready, so the handover brief was not sent.`)
+      else if (status.state === 'waiting') this.offerBrief(id, handover, `${name} asked something first, so the handover brief was not sent.`)
+      else if (openSince !== null && now - openSince >= SETTLE_MS) this.sendHandover(id, handover)
+      else if (openSince === null && now - startedAt >= ceiling) {
+        this.offerBrief(id, handover, `${name} did not show its input box within ${Math.round(ceiling / 1000)} seconds, so the handover brief was not sent.`)
+      } else setTimeout(check, 100)
+    }
+    check()
   }
 
-  /** Waits until a fresh pane is past "starting", or four seconds, whichever comes first. */
-  private waitForStart(id: string): Promise<void> {
-    const startedAt = Date.now()
-    return new Promise((done) => {
-      const check = (): void => {
-        const info = this.deps.sessions.get(id)
-        if (!info || info.status.state !== 'starting' || Date.now() - startedAt >= START_TIMEOUT_MS) {
-          done()
-          return
-        }
-        setTimeout(check, 100)
+  /** Is the empty input box of the pane's agent on the screen right now? */
+  private boxOpen({ id, agent }: SessionInfo): boolean {
+    return inputBoxOpen(agent, this.deps.sessions.screenText(id).split('\n'))
+  }
+
+  /** Leaves the brief to the person: a note in the pane with the text and a button that sends it. */
+  private offerBrief(id: string, { fromId, brief }: Handover, text: string): void {
+    this.handovers.set(id, { fromId, brief, phase: 'offered' })
+    this.deps.sessions.notify(id, { text, brief, send: true })
+  }
+
+  /** The person pressed the button. A second click finds nothing left to send. */
+  sendBrief(id: string): void {
+    const handover = this.handovers.get(id)
+    const info = this.deps.sessions.get(id)
+    if (handover?.phase !== 'offered' || !info) return
+    const { name } = AGENTS[info.agent]
+    const wait = ((): string | null => {
+      if (ended(info)) return `${name} ended before it got the handover brief.`
+      // Without paste every line of the brief would be a message of its own.
+      if (!this.deps.sessions.pasteReady(id)) return `${name} does not take pasted text yet, so the handover brief was not sent.`
+      // Into the empty input box the brief may go. Otherwise it must not join text somebody typed or answer a question.
+      if (this.boxOpen(info)) return null
+      if (info.draft || info.saving) return 'There is unsent text in this pane, so the handover brief was not sent. Send or clear that text first.'
+      if (info.status.state === 'waiting') return `${name} is asking something, so the handover brief was not sent. Answer it first.`
+      return null
+    })()
+    if (wait) {
+      this.offerBrief(id, handover, wait)
+      return
+    }
+    this.deps.sessions.notify(id, null)
+    this.sendHandover(id, handover)
+  }
+
+  /** Types the brief as one paste and presses Enter once it has gone out, also when it had to wait in the input queue. */
+  private sendHandover(id: string, handover: Handover): void {
+    const { sessions } = this.deps
+    const cancelled = (): boolean => this.handovers.get(id) !== handover
+    const asking = (): boolean => sessions.get(id)?.status.state === 'waiting'
+    const askedBefore = asking()
+    handover.phase = 'sending'
+    sessions.paste(id, handover.brief, false, {
+      cancelled,
+      delivered: () => {
+        handover.phase = 'typed'
+        setTimeout(() => {
+          if (cancelled()) return
+          if (asking() && !askedBefore) {
+            // A question came up behind the paste. Enter would answer it.
+            this.handovers.delete(id)
+            sessions.notify(id, {
+              text: 'The agent asked something while the handover brief went in, so Enter was not pressed. Answer it, then check that the brief is there.',
+              brief: handover.brief
+            })
+            return
+          }
+          sessions.write(id, '\r', false, {
+            cancelled,
+            delivered: () => {
+              this.handovers.delete(id)
+              sessions.dismissLimit(handover.fromId)
+            }
+          })
+        }, enterDelay(handover.brief))
       }
-      check()
+    })
+  }
+
+  /** The person typed in the pane while the brief was on its way, so nothing more of it may go out by itself. */
+  private interruptHandover(id: string): void {
+    const handover = this.handovers.get(id)
+    if (!handover || handover.phase === 'offered') return
+    if (handover.phase !== 'typed') {
+      this.offerBrief(id, handover, 'You typed in this pane first, so the handover brief was not sent.')
+      return
+    }
+    // The text is in the input already. Without a button it cannot get there twice.
+    this.handovers.delete(id)
+    this.deps.sessions.notify(id, {
+      text: 'The handover brief stands in this pane but was not sent, because you typed before Enter went out.',
+      brief: handover.brief
     })
   }
 

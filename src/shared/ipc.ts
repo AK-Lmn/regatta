@@ -42,6 +42,7 @@ import type {
   SshServer,
   LaunchSetOptions,
   MemorySample,
+  PaneNotice,
   Prefs,
   SearchQuery,
   SearchResult,
@@ -69,6 +70,8 @@ export interface InvokeChannels {
   'session:broadcast': (ids: string[], text: string) => number
   /** Restarts a pane with another sign-in. */
   'session:setAccount': (id: string, account: string) => SessionInfo
+  /** Shows a notice in the pane, or clears it with null (the pane's Close button). */
+  'session:notice': (id: string, notice: PaneNotice | null) => void
   'accounts:list': () => AccountInfo[]
   'accounts:add': (cli: AccountInfo['cli'], name: string) => AccountInfo
   'accounts:remove': (id: string) => AccountInfo[]
@@ -142,6 +145,8 @@ export interface InvokeChannels {
   'relay:resumeLater': (sessionId: string) => void
   'relay:cancel': (sessionId: string) => void
   'relay:continueIn': (sessionId: string, agent: AgentKind) => SessionInfo
+  /** Sends the handover brief that a pane's notice offers. */
+  'relay:sendBrief': (sessionId: string) => void
   'usage:summary': () => UsageSummary
   'night:state': () => NightState
   'night:addTask': (task: Omit<NightTask, 'id' | 'createdAt'>) => NightState
@@ -298,6 +303,7 @@ export interface EventChannels {
   'session:status': { id: string; status: SessionStatus }
   'session:draft': { id: string; draft: boolean }
   'session:saving': { id: string; saving: boolean }
+  'session:notice': { id: string; notice: PaneNotice | null }
   'session:exit': { id: string; exitCode: number | null }
   'session:removed': { id: string }
   'session:memory': MemorySample[]
@@ -342,6 +348,7 @@ export const INVOKE_CHANNELS = [
   'session:restart',
   'session:broadcast',
   'session:setAccount',
+  'session:notice',
   'accounts:list',
   'accounts:add',
   'accounts:remove',
@@ -405,6 +412,7 @@ export const INVOKE_CHANNELS = [
   'relay:resumeLater',
   'relay:cancel',
   'relay:continueIn',
+  'relay:sendBrief',
   'usage:summary',
   'night:state',
   'night:addTask',
@@ -504,6 +512,7 @@ export const EVENT_CHANNELS = [
   'session:status',
   'session:draft',
   'session:saving',
+  'session:notice',
   'session:exit',
   'session:removed',
   'session:memory',

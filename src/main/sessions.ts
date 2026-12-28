@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { spawn, type IPty } from '@lydell/node-pty'
 import { Terminal as HeadlessTerminal } from '@xterm/headless'
 import type { EventChannels } from '../shared/ipc'
-import type { AgentKind, CreateSessionOptions, DetectedAgent, ForegroundProgram, LaunchSetOptions, LimitInfo, SessionInfo, SessionState, SessionStatus, WorktreeInfo } from '../shared/types'
+import type { AgentKind, CreateSessionOptions, DetectedAgent, ForegroundProgram, LaunchSetOptions, LimitInfo, PaneNotice, SessionInfo, SessionState, SessionStatus, WorktreeInfo } from '../shared/types'
 import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { readRows } from './status/rows'
@@ -676,13 +676,28 @@ export class SessionManager {
   }
 
   /** Use the same paste mode the agent requested from the terminal. Keep the submit key separate. */
-  paste(id: string, text: string, fromUser = true): void {
+  paste(id: string, text: string, fromUser = true, control?: WriteControl): void {
     const s = this.sessions.get(id)
     if (s && s.info.agent !== 'shell' && s.screen.modes.bracketedPasteMode && /[\r\n]/.test(text)) {
       // A copied escape or interrupt must not close the paste or cancel pending input.
       text = '\x1b[200~' + text.replace(/[\x03\x1b\x9b]/g, '') + '\x1b[201~'
     }
-    this.write(id, text, fromUser)
+    this.write(id, text, fromUser, control)
+  }
+
+  /** True when the agent has switched bracketed paste on, so multi-line text reaches it as one paste. */
+  pasteReady(id: string): boolean {
+    const s = this.sessions.get(id)
+    return s !== undefined && s.info.agent !== 'shell' && s.screen.modes.bracketedPasteMode
+  }
+
+  /** Shows a notice in the pane (the same place the saving note appears), or clears it with null. */
+  notify(id: string, notice: PaneNotice | null): void {
+    const s = this.sessions.get(id)
+    if (!s) return
+    if (notice === null) delete s.info.notice
+    else s.info.notice = notice
+    this.deps.emit('session:notice', { id, notice })
   }
 
   /** Types `text` into each session, then presses Enter a moment later (so TUIs see a submit, not a paste). */
