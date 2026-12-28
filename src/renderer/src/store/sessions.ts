@@ -138,6 +138,14 @@ export const useSessions = create<SessionsState>((set, get) => ({
   },
 
   removeSession: async (id) => {
+    const session = get().sessions[id]
+    if (session) {
+      const state = session.status.state
+      // Idle and finished panes close at once. Anything else may still be working, so ask first.
+      if (state !== 'idle' && state !== 'done' && state !== 'failed') {
+        if (!window.confirm('Close this pane? The agent stops running.')) return
+      }
+    }
     await bridge.invoke('session:remove', id)
   },
 

@@ -142,10 +142,14 @@ function focusNeighbourPane(forward: boolean): void {
   focus(order[next]!)
 }
 
-/** Closes the focused pane, asking first when the user turned that preference on. */
+/** Closes the focused pane. The store asks when the agent is busy; the preference asks for every pane. */
 function closeFocusedPane(confirm: boolean): void {
-  const { focusedId, removeSession } = useSessions.getState()
+  const { focusedId, sessions, removeSession } = useSessions.getState()
   if (!focusedId) return
-  if (confirm && !window.confirm('Close this pane? The agent stops running.')) return
+  const session = sessions[focusedId]
+  // Busy panes are already asked about in the store. The preference adds a question for the rest.
+  if (confirm && session && (session.status.state === 'idle' || session.status.state === 'done' || session.status.state === 'failed')) {
+    if (!window.confirm('Close this pane? The agent stops running.')) return
+  }
   void removeSession(focusedId)
 }
