@@ -1920,7 +1920,7 @@ export class Checkpoints {
         const young = st !== undefined && Math.abs(Date.now() - st.mtimeMs) < LEFT_BEHIND_MS
         throw new CheckpointError(
           young
-            ? `the lock file ${lock} is there and less than a minute old, so another program may be using this store. Trying again in a minute helps`
+            ? `the lock file ${lock} is there and less than a minute old, so another program may be using this store. Try again in a minute`
             : `the lock file ${lock} is there, so another program may be using this store`
         )
       }
