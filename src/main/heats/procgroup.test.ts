@@ -264,6 +264,38 @@ describe('processesInside', () => {
     }
   }, 30000)
 
+  it.skipIf(process.platform === 'win32')('finds a script started by relative path from the parent folder', async () => {
+    const parent = mkdtempSync(join(tmpdir(), 'regatta-inside-rel-'))
+    const lane = join(parent, 'lane')
+    const outside = join(parent, 'outside')
+    mkdirSync(lane, { recursive: true })
+    mkdirSync(outside, { recursive: true })
+    made.push(parent)
+    const script = join(lane, 'server.js')
+    writeFileSync(script, 'setInterval(() => {}, 1000)\n')
+    // Started from the parent folder with a relative path into the lane: the script file is not held open.
+    const relative = spawn(process.execPath, ['lane/server.js'], { cwd: parent, stdio: 'ignore' })
+    const sibling = spawn(process.execPath, ['./../lane/server.js'], { cwd: outside, stdio: 'ignore' })
+    const option = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', '--config=lane/server.js'], { cwd: parent, stdio: 'ignore' })
+    // Programs that only talk about the lane, or use a neighbour with the same first letters.
+    const prose = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', 'look at lane and at my-lane/x and lane2/x'], { cwd: parent, stdio: 'ignore' })
+    const named = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', 'lane'], { cwd: parent, stdio: 'ignore' })
+    // Control: the same script by absolute path from a sibling folder.
+    const absolute = spawn(process.execPath, [script], { cwd: outside, stdio: 'ignore' })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      const pids = (await processesInside(lane)).map((p) => p.pid)
+      expect(pids).toContain(absolute.pid)
+      expect(pids).toContain(relative.pid)
+      expect(pids).toContain(sibling.pid)
+      expect(pids).toContain(option.pid)
+      expect(pids).not.toContain(prose.pid)
+      expect(pids).not.toContain(named.pid)
+    } finally {
+      for (const child of [relative, sibling, option, prose, named, absolute]) child.kill('SIGKILL')
+    }
+  }, 30000)
+
   it.skipIf(process.platform === 'win32' || realpathSync('/tmp') === '/tmp')('resolves /tmp and /private/tmp in both directions for command arguments', async () => {
     const real = mkdtempSync(join(realpathSync('/tmp'), 'regatta-inside-tmp-'))
     const alias = join('/tmp', basename(real))

@@ -5,7 +5,7 @@
 import { execFile } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 /** How long a group gets to stop after SIGTERM before it is killed with SIGKILL. */
 export const KILL_GRACE_MS = 3000
@@ -332,7 +332,8 @@ function decodeProcMapPath(raw: string): string {
 /**
  * Processes that use something inside `folder`: a working folder or open/mapped file at or below it,
  * or a command-line argument that names the folder or something below it. This includes a Python,
- * Node or shell script started by absolute path while its working folder is elsewhere. On Linux the
+ * Node or shell script started by absolute path, or by a relative path from
+ * the working folder it has now, while that folder is elsewhere. On Linux the
  * executable and memory maps are read as well as cwd, arguments and descriptors. On macOS complete
  * lsof and ps listings are combined; ps supplies the raw command line because it has no NUL-separated
  * argument format, so that comparison is deliberately conservative at whitespace and quote boundaries.
@@ -398,6 +399,28 @@ export async function processesInside(
     }
     return null
   }
+  // The lane as a program with this working folder would write it, with the slash of something below it:
+  // "lane/server.js" counts, a prompt that only names the lane does not.
+  const relativePrefixes = (cwd: string): string[] =>
+    aliases
+      .map((alias) => relative(cwd, alias))
+      .filter((path) => path !== '' && !isAbsolute(path) && !/^\.\.(\/\.\.)*$/.test(path))
+      .map((path) => fold(`${path}/`))
+  const relativeArgumentInside = (arg: string, cwd: string): string | null => {
+    const value = fold(arg.startsWith('-') ? arg.slice(arg.indexOf('=') + 1) : arg).replace(/^(\.\/)+/, '')
+    return relativePrefixes(cwd).some((prefix) => value.startsWith(prefix)) ? resolve(cwd, value) : null
+  }
+  const commandRelativeArgumentInside = (command: string, cwd: string): string | null => {
+    const foldedCommand = fold(command)
+    for (const prefix of relativePrefixes(cwd)) {
+      for (let at = foldedCommand.indexOf(prefix); at >= 0; at = foldedCommand.indexOf(prefix, at + 1)) {
+        let start = at
+        while (foldedCommand.startsWith('./', start - 2) && start >= 2) start -= 2
+        if (start === 0 || /[\s="'`]/.test(foldedCommand[start - 1]!)) return resolve(cwd, prefix)
+      }
+    }
+    return null
+  }
   // lsof writes some characters as escapes: the folder is compared both as it really is and as lsof would write it.
   const writtenPrefix = fold(encodeLsofName(real))
   const inside = (raw: string): boolean => {
@@ -426,7 +449,7 @@ export async function processesInside(
       try {
         // Bytes that are not UTF-8 cannot belong to the lane's path. One program with such a name must not keep every lane.
         for (const arg of readFileSync(`/proc/${name}/cmdline`, 'utf8').split('\0')) {
-          const path = argumentInside(arg)
+          const path = argumentInside(arg) ?? (cwd === null ? null : relativeArgumentInside(arg, cwd))
           if (path !== null) {
             found.push({ pid, path, kind: 'argument' })
             break
@@ -472,6 +495,7 @@ export async function processesInside(
 
   const lsof = await runListingTool('lsof', ['-nP', '-w', '-F', 'pfn'], limits)
   const excluded = new Set<number>([process.pid, lsof.pid])
+  const cwdByPid = new Map<number, string>()
   let pid = 0
   let fd = ''
   let listed = false
@@ -487,7 +511,10 @@ export async function processesInside(
     } else if (line.startsWith('n') && pid > 0 && !skip) {
       const name = line.slice(1)
       // Sockets, pipes and the like have names that are not paths.
-      if (name.startsWith('/') && inside(name)) found.push({ pid, path: decodeLsofName(name).text, kind: fd === 'cwd' ? 'cwd' : 'file' })
+      if (name.startsWith('/')) {
+        if (fd === 'cwd') cwdByPid.set(pid, decodeLsofName(name).text)
+        if (inside(name)) found.push({ pid, path: decodeLsofName(name).text, kind: fd === 'cwd' ? 'cwd' : 'file' })
+      }
     }
   }
   if (!listed || !lsof.out.endsWith('\n')) throw new Error('lsof listed no processes, or its output was cut off')
@@ -503,8 +530,18 @@ export async function processesInside(
     psListed = true
     pid = Number(match[1])
     if (psExcluded.has(pid)) continue
-    const path = commandArgumentInside(match[2]!)
-    if (path !== null) found.push({ pid, path, kind: 'argument' })
+    const command = match[2]!
+    const path = commandArgumentInside(command)
+    if (path !== null) {
+      found.push({ pid, path, kind: 'argument' })
+      continue
+    }
+    // A relative argument resolves against the working folder lsof reported for this process.
+    const cwd = cwdByPid.get(pid)
+    if (cwd !== undefined) {
+      const relative = commandRelativeArgumentInside(command, cwd)
+      if (relative !== null) found.push({ pid, path: relative, kind: 'argument' })
+    }
   }
   if (!psListed || !ps.out.endsWith('\n')) throw new Error('ps listed no processes, or its output was cut off')
   return found
