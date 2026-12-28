@@ -368,6 +368,8 @@ describe('download', () => {
   it('waits for the aborted fetch to clean up before returning', async () => {
     let rejectRead: (reason: Error) => void = () => {}
     let notifyReadStarted: () => void = () => {}
+    let cancelCalled = false
+    let cancelFinished = false
     const readStarted = new Promise<void>((resolve) => { notifyReadStarted = resolve })
     const fetchMock = (): Promise<Response> => Promise.resolve({
       ok: true,
@@ -377,7 +379,16 @@ describe('download', () => {
           read: () => new Promise<Uint8Array>((_, reject) => {
             rejectRead = reject
             notifyReadStarted()
-          })
+          }),
+          cancel: () => {
+            cancelCalled = true
+            return new Promise<void>((resolve) => {
+              setImmediate(() => {
+                cancelFinished = true
+                resolve()
+              })
+            })
+          }
         })
       }
     } as unknown as Response)
@@ -400,6 +411,8 @@ describe('download', () => {
       }
       const status = await pending
       expect(settledBeforeRelease).toBe(false)
+      expect(cancelCalled).toBe(true)
+      expect(cancelFinished).toBe(true)
       expect(status.error).toMatch(/cancelled/)
       expect(status.download).toBeNull()
     } finally {
