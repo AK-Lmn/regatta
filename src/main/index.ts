@@ -473,7 +473,7 @@ else if (!isFirst) {
   handle('session:restart', (id) => s.restart(id))
   handle('session:broadcast', (ids, text) => s.broadcast(ids, text))
   handle('session:setAccount', (id, account) => s.setAccount(id, account))
-  handle('session:notice', (id, notice) => s.notify(id, notice))
+  handle('session:notice', (id, notice) => (notice === null ? relay.closeNotice(id) : s.notify(id, notice)))
   handle('accounts:list', async () => accounts.list())
   handle('accounts:add', async (cli, name) => accounts.add(cli, name))
   handle('accounts:remove', async (id) => accounts.remove(id))

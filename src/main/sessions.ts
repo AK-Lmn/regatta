@@ -166,6 +166,8 @@ export class SessionManager {
   private ticker: NodeJS.Timeout
   /** Told when the user types into a pane. The relay service uses it to cancel a scheduled resume. */
   onUserInput: ((id: string) => void) | null = null
+  /** Told when a pane's process exits, once its status says so. The relay service uses it to finish a handover the dead pane cannot complete. */
+  onSessionExit: ((id: string) => void) | null = null
   /** Told when a pane goes away. */
   onSessionRemoved: ((id: string) => void) | null = null
 
@@ -288,6 +290,7 @@ export class SessionManager {
       info.exitCode = code
       this.applyStatus(session, session.tracker.onExit(code))
       this.deps.emit('session:exit', { id: info.id, exitCode: code })
+      this.onSessionExit?.(info.id)
     })
   }
 

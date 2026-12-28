@@ -196,47 +196,51 @@ export function Pane({ session, focused }: { session: SessionInfo; focused: bool
           Making an undo point before {AGENTS[session.agent].name} starts.
         </div>
       )}
-      {session.notice && !ended && (
-        <div
-          data-testid="pane-notice"
-          role="status"
-          className="absolute inset-x-3 bottom-3 max-h-1/3 overflow-y-auto rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up"
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="min-w-48 flex-1 text-muted">{session.notice.text}</span>
-            {session.notice.send && (
-              <Button variant="outline" size="sm" data-testid="pane-notice-send" onClick={() => void bridge.invoke('relay:sendBrief', id)}>
-                Send brief
-              </Button>
-            )}
-            {session.notice.brief !== undefined && (
-              <CopyButton text={session.notice.brief} label="Copy brief" testId="pane-notice-copy" />
-            )}
-            <button
-              type="button"
-              data-testid="pane-notice-close"
-              className="shrink-0 text-muted hover:text-fg"
-              onClick={() => void bridge.invoke('session:notice', id, null)}
+      {(session.notice || ended) && (
+        <div className="absolute inset-x-3 bottom-3 flex max-h-1/2 flex-col gap-2">
+          {session.notice && (
+            <div
+              data-testid="pane-notice"
+              role="status"
+              className="min-h-0 overflow-y-auto rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up"
             >
-              Close
-            </button>
-          </div>
-          {session.notice.brief !== undefined && (
-            <div className="mt-1 whitespace-pre-wrap text-muted">{session.notice.brief}</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="min-w-48 flex-1 text-muted">{session.notice.text}</span>
+                {session.notice.send && (
+                  <Button variant="outline" size="sm" data-testid="pane-notice-send" onClick={() => void bridge.invoke('relay:sendBrief', id)}>
+                    Send brief
+                  </Button>
+                )}
+                {session.notice.brief !== undefined && (
+                  <CopyButton text={session.notice.brief} label="Copy brief" testId="pane-notice-copy" />
+                )}
+                <button
+                  type="button"
+                  data-testid="pane-notice-close"
+                  className="shrink-0 text-muted hover:text-fg"
+                  onClick={() => void bridge.invoke('session:notice', id, null)}
+                >
+                  Close
+                </button>
+              </div>
+              {session.notice.brief !== undefined && (
+                <div className="mt-1 whitespace-pre-wrap text-muted">{session.notice.brief}</div>
+              )}
+            </div>
           )}
-        </div>
-      )}
-      {ended && (
-        <div className="absolute inset-x-3 bottom-3 flex items-center gap-2 rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up">
-          <span className="text-muted">
-            {AGENTS[session.agent].name} {status.state === 'done' ? 'finished' : 'stopped'} ({status.reason}).
-          </span>
-          <button type="button" className="ml-auto font-medium text-accent hover:text-accent-bright" onClick={() => void restartSession(id)}>
-            Restart
-          </button>
-          <button type="button" className="text-muted hover:text-fg" onClick={() => void removeSession(id)}>
-            Close
-          </button>
+          {ended && (
+            <div className="flex shrink-0 items-center gap-2 rounded-lg border border-line-strong bg-raised/95 px-3 py-2 text-[12px] shadow-xl backdrop-blur animate-fade-up">
+              <span className="text-muted">
+                {AGENTS[session.agent].name} {status.state === 'done' ? 'finished' : 'stopped'} ({status.reason}).
+              </span>
+              <button type="button" className="ml-auto font-medium text-accent hover:text-accent-bright" onClick={() => void restartSession(id)}>
+                Restart
+              </button>
+              <button type="button" className="text-muted hover:text-fg" onClick={() => void removeSession(id)}>
+                Close
+              </button>
+            </div>
+          )}
         </div>
       )}
     </section>

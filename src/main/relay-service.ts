@@ -73,6 +73,8 @@ export class RelayService {
       this.cancelPlan(id)
       this.interruptHandover(id)
     }
+    // A pane whose process ended can never finish its handover: say what happened instead of waiting forever.
+    this.deps.sessions.onSessionExit = (id) => this.handoverEnded(id)
     this.deps.sessions.onSessionRemoved = (id) => {
       this.cancelPlan(id)
       this.plans.delete(id)
@@ -249,7 +251,40 @@ export class RelayService {
   /** Leaves the brief to the person: a note in the pane with the text and a button that sends it. */
   private offerBrief(id: string, { fromId, brief }: Handover, text: string): void {
     this.handovers.set(id, { fromId, brief, phase: 'offered' })
-    this.deps.sessions.notify(id, { text, brief, send: true })
+    // A dead pane takes no input, so its note offers no button that could only refuse.
+    const info = this.deps.sessions.get(id)
+    this.deps.sessions.notify(id, { text, brief, send: !info || !ended(info) })
+  }
+
+  /**
+   * The pane's process ended while a handover was on. Enter never went out on a dead pane, so the brief
+   * was not sent in any phase: the note says what happened and keeps the brief to copy, without a button
+   * that could send it twice. The old pane keeps its card, so the handover can be started again from there.
+   */
+  private handoverEnded(id: string): void {
+    const handover = this.handovers.get(id)
+    if (!handover) return
+    this.handovers.delete(id)
+    const info = this.deps.sessions.get(id)
+    const name = info ? AGENTS[info.agent].name : 'The agent'
+    const again = 'Copy the brief and paste it into a restarted pane, or hand over again from the old pane.'
+    const text =
+      handover.phase === 'typed'
+        ? `${name} ended after the handover brief went in but before Enter was pressed, so it was not sent. ${again}`
+        : handover.phase === 'sending'
+          ? `${name} ended before the handover brief went in, so nothing was sent. ${again}`
+          : `${name} ended before it got the handover brief. ${again}`
+    this.deps.sessions.notify(id, { text, brief: handover.brief })
+  }
+
+  /**
+   * The person closed the note in the pane. An offer still open ends with it, so nothing waits for a
+   * button that is gone; the old pane keeps its card, which starts a fresh handover.
+   */
+  closeNotice(id: string): void {
+    this.deps.sessions.notify(id, null)
+    const handover = this.handovers.get(id)
+    if (handover?.phase === 'offered') this.handovers.delete(id)
   }
 
   /** The person pressed the button. A second click finds nothing left to send. */
@@ -281,7 +316,6 @@ export class RelayService {
     const { sessions } = this.deps
     const cancelled = (): boolean => this.handovers.get(id) !== handover
     const asking = (): boolean => sessions.get(id)?.status.state === 'waiting'
-    const askedBefore = asking()
     handover.phase = 'sending'
     sessions.paste(id, handover.brief, false, {
       cancelled,
@@ -289,11 +323,11 @@ export class RelayService {
         handover.phase = 'typed'
         setTimeout(() => {
           if (cancelled()) return
-          if (asking() && !askedBefore) {
-            // A question came up behind the paste. Enter would answer it.
+          if (asking()) {
+            // A question owns the keyboard, whenever it came up. Enter would answer it.
             this.handovers.delete(id)
             sessions.notify(id, {
-              text: 'The agent asked something while the handover brief went in, so Enter was not pressed. Answer it, then check that the brief is there.',
+              text: 'The agent asked something, so Enter was not pressed. Answer it, then check that the brief is there.',
               brief: handover.brief
             })
             return
