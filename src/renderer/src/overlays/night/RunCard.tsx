@@ -88,8 +88,10 @@ export function RunCard({ night, run }: { night: Night; run: NightTaskRun }): Re
   // A run that never got a folder (cancelled or missed before it started) has nothing to discard.
   const canDiscard = ((run.status === 'ready' || run.status === 'failed' || run.status === 'stopped') && run.worktree !== null) || hasLeftovers(run)
   const asking = ask && ask.id === run.id && (ask.kind === 'merge' || ask.kind === 'discard') ? ask.kind : null
-  // What a merge said just now, or what the run's note says about it after a restart.
-  const result = merged ?? (run.status === 'merged' ? run.note : null)
+  // A merged run shows its own note: the engine rebuilds it on every retry, so a reason that stopped
+  // being true is gone from it. The summary the merge returned is shown only while the run's new
+  // state has not arrived yet.
+  const result = run.status === 'merged' ? run.note : merged
   const command = gitCommandIn(run.note)
   // A merge the engine refused keeps the run ready; its sentence is what to read next.
   const refused = /Not merged:/.test(run.note)

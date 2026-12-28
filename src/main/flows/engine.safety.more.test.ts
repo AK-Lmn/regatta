@@ -73,6 +73,30 @@ describe('what a run keeps instead of removing', () => {
     expect(regattaBranches(h.repo)).toEqual([run.branch])
   }, LONG)
 
+  it('keeps the reason out of the merge summary when a program is in the worktree at the merge, and clears it from the notes when the retry works', async () => {
+    const h = writerHarness()
+    const run = await endedRun(h)
+    mkdirSync(join(run.worktree!, 'deep'))
+    leaveSleeper(join(run.worktree!, 'deep'))
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    // The merge brings the change home, but the program keeps the worktree where it is. The reason is
+    // on the run's notes; the summary the card keeps says only what the merge did.
+    const result = await h.engine.merge(run.id)
+    expect(readFileSync(join(h.repo, 'DONE.txt'), 'utf8')).toBe('done\n')
+    expect(result.summary).not.toContain('is in use by')
+    expect(notesOf(h, run.id)).toContain('is in use by')
+    expect(runOf(h, run.id).worktree).toBe(run.worktree)
+
+    // Once the program is gone, the retry moves the worktree to the trash and the old reason is gone.
+    killSleepers()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await h.engine.discard(run.id)
+    expect(existsSync(run.worktree!)).toBe(false)
+    expect(notesOf(h, run.id)).not.toContain('is in use by')
+    expect(notesOf(h, run.id)).toContain("Moved its worktree to Regatta's trash")
+  }, LONG)
+
   it('keeps the worktree and branch in place, and says why, when moving to the trash fails', async () => {
     const h = writerHarness()
     const run = await endedRun(h)
@@ -82,7 +106,8 @@ describe('what a run keeps instead of removing', () => {
     const result = await h.engine.merge(run.id)
     expect(readFileSync(join(h.repo, 'DONE.txt'), 'utf8')).toBe('done\n')
     expect(result.summary).toContain('Removed 0 worktrees and 0 branches.')
-    expect(result.summary).toMatch(/Kept: .*\.regatta-trash/)
+    // The reason the move failed is on the run's notes, not in the summary the card keeps.
+    expect(result.summary).not.toContain('.regatta-trash')
     expect(existsSync(run.worktree!)).toBe(true)
     expect(regattaBranches(h.repo)).toEqual([run.branch])
     const kept = runOf(h, run.id)
@@ -245,7 +270,8 @@ describe('what a run keeps instead of removing', () => {
     expect(readFileSync(join(h.repo, 'DONE.txt'), 'utf8')).toBe('done\n')
     expect(readFileSync(join(run.worktree!, 'MINE.txt'), 'utf8')).toBe('mine\n')
     expect(sh(['branch', '--list', 'users-branch'], h.repo).trim()).not.toBe('')
-    expect(result.summary).toContain('is not the worktree Regatta made any more')
+    expect(result.summary).not.toContain('is not the worktree Regatta made any more')
+    expect(notesOf(h, run.id)).toContain('is not the worktree Regatta made any more')
     // The folder is not forgotten: it stays on the run, so a later discard looks at it again.
     expect(runOf(h, run.id).worktree).toBe(run.worktree)
   }, LONG)

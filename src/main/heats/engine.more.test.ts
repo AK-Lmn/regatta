@@ -657,11 +657,13 @@ describe('what a heat keeps instead of removing (round 3)', () => {
     expect(pid).toBeGreaterThan(0)
 
     // The merge itself goes through, but retiring the lane's worktree does not: the descendant still
-    // runs inside it, so the worktree stays where it is and the summary says so.
+    // runs inside it, so the worktree stays where it is. The reason is on the heat's notes; the
+    // summary the card keeps says only what the merge did.
     const result = await harness.engine.merge(id, lane.id)
     expect(result.merged).toBe(true)
     expect(result.summary).toContain('Removed 1 worktree and 0 branches.')
-    expect(result.summary).toContain('is in use by')
+    expect(result.summary).not.toContain('is in use by')
+    expect(heat(harness, id).notes?.join(' ')).toContain('is in use by')
     expect(existsSync(lane.worktree!)).toBe(true)
     expect(existsSync(other.worktree!)).toBe(false)
     expect(readFileSync(join(harness.repo, 'DONE.txt'), 'utf8')).toBe('done\n')
@@ -688,9 +690,10 @@ describe('what a heat keeps instead of removing (round 3)', () => {
     const id = await decideHeat(harness, ['claude', 'codex'])
     const lane = laneOf(heat(harness, id), 'claude')
 
-    // The merge goes through, but the lane is kept: the sleeper still runs inside it.
+    // The merge goes through, but the lane is kept: the sleeper still runs inside it. The reason is
+    // on the heat's notes, not in the summary the card keeps.
     const result = await harness.engine.merge(id, lane.id)
-    expect(result.summary).toContain('is in use by')
+    expect(result.summary).not.toContain('is in use by')
     const merged = heat(harness, id)
     expect(merged.status).toBe('merged')
     // The heat says it still owns something, so the card can offer to try removing it again.

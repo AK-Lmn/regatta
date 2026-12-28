@@ -1159,7 +1159,8 @@ export class HeatEngine {
    * still points where we left it (deleteOwnedBranch). What is kept is noted on the heat; a later
    * call drops the keep-reasons of the previous look before adding its own, so a reason that stopped
    * being true is gone, and sets the heat's `leftovers` flag while anything is still owned, so the
-   * card can offer to try again. Returns how many of each went.
+   * card can offer to try again. Returns how many of each went, and the notes the merge summary may
+   * repeat: what moved where, without the reasons for keeping, which the notes carry and a retry replaces.
    */
   private async cleanup(runtime: Runtime): Promise<{ worktrees: number; branches: number; kept: string[] }> {
     const root = runtime.heat.root
@@ -1242,7 +1243,9 @@ export class HeatEngine {
     for (const text of kept) this.note(runtime, text)
     runtime.discarded = true
     this.touch(runtime)
-    return { worktrees, branches, kept }
+    // The merge summary is stored once and never rebuilt, so it may repeat what moved where but not
+    // why something was kept: the notes carry the reasons, and a retry replaces them.
+    return { worktrees, branches, kept: kept.filter((text) => !reasons.includes(text)) }
   }
 
   /** The proof of ownership trashOwnedWorktree / removeOwnedWorktree wants for one of this heat's worktrees. */

@@ -366,7 +366,7 @@ describe('trashOwnedWorktree, listTrash and emptyTrash', { timeout: 20000 }, () 
       expect(existsSync(path)).toBe(true)
       // What the steps before did is undone as the other kept exits undo it: no lock and no entry
       // folder left behind, and the parked commits stay (keepRef), which loses nothing.
-      expect(sh(['worktree', 'list', '--porcelain'], repo).split('\n')).not.toContain('locked')
+      expect(sh(['worktree', 'list', '--porcelain'], repo)).not.toContain('locked')
       expect(readdirSync(join(worktreesDir, TRASH_DIR_NAME))).toEqual([])
       expect(kept.keepRef).toMatch(/^refs\/regatta\//)
     } finally {

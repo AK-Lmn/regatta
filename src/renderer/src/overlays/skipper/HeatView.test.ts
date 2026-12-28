@@ -60,3 +60,25 @@ describe('HeatView discard offers', () => {
     expect(html).not.toContain('Try removing again')
   })
 })
+
+describe('the question the discard button asks', () => {
+  it('asks its own question on a heat that kept something: another try moves what was kept, it discards nothing', async () => {
+    const { discardQuestion } = await import('./HeatView')
+    expect(discardQuestion(heatOf({ status: 'merged', leftovers: true }))).toBe(
+      "Try to move what was kept to Regatta's trash? A copy of each lane's commits stays in the repository."
+    )
+    expect(discardQuestion(heatOf({ status: 'cancelled', leftovers: true }))).toBe(
+      "Try to move what was kept to Regatta's trash? A copy of each lane's commits stays in the repository."
+    )
+  })
+
+  it('keeps the discard question on a heat that kept nothing', async () => {
+    const { discardQuestion } = await import('./HeatView')
+    expect(discardQuestion(heatOf({ status: 'decided' }))).toBe(
+      "Discard this heat? Lanes with nothing new are removed; a copy of each lane's commits stays in the repository."
+    )
+    expect(discardQuestion(heatOf({ status: 'merged' }))).toBe(
+      "Discard this heat? Lanes with nothing new are removed; a copy of each lane's commits stays in the repository."
+    )
+  })
+})
