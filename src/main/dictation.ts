@@ -220,19 +220,21 @@ export class Dictation {
     signal: AbortSignal,
     onProgress: (received: number, total: number) => void
   ): Promise<void> {
+    const throwIfAborted = (): void => {
+      if (signal.aborted) throw new Error('The download was cancelled.')
+    }
     return new Promise<void>((resolve, reject) => {
       if (signal.aborted) {
         reject(new Error('The download was cancelled.'))
         return
       }
-      const onAbort = (): void => reject(new Error('The download was cancelled.'))
-      signal.addEventListener('abort', onAbort, { once: true })
       void (async () => {
         const file = createWriteStream(dest)
         // Opening and writing report failures as events; with no listener one would crash the app.
         file.on('error', (err) => reject(err))
         try {
           const res = await fetch(url, { signal, redirect: 'follow' })
+          throwIfAborted()
           if (!res.ok || !res.body) throw new Error(`The download failed (HTTP ${res.status}).`)
           const total = Number(res.headers.get('content-length') ?? 0)
           const reader = res.body.getReader()
@@ -240,6 +242,7 @@ export class Dictation {
           let lastEmit = 0
           for (;;) {
             const { done, value } = await reader.read()
+            throwIfAborted()
             if (done) break
             received += value.byteLength
             await new Promise<void>((resolveChunk, rejectChunk) => {
@@ -248,6 +251,7 @@ export class Dictation {
                 else resolveChunk()
               })
             })
+            throwIfAborted()
             const now = Date.now()
             if (now - lastEmit >= PROGRESS_EMIT_MS) {
               lastEmit = now
@@ -258,12 +262,16 @@ export class Dictation {
             file.on('error', rejectEnd)
             file.end(() => resolveEnd())
           })
-          signal.removeEventListener('abort', onAbort)
+          throwIfAborted()
           resolve()
         } catch (err) {
-          signal.removeEventListener('abort', onAbort)
           try {
-            file.destroy()
+            if (!file.closed) {
+              await new Promise<void>((resolveClose) => {
+                file.once('close', resolveClose)
+                file.destroy()
+              })
+            }
           } catch {
             // The stream is already gone.
           }
