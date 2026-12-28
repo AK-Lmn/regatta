@@ -519,7 +519,7 @@ describe('two windows of Regatta in the same folder', () => {
       }
     }
     if (process.env['REGATTA_ROUNDS']) console.log(`two windows: ${ROUNDS} rounds, protected turns ${protectedTurns.join(' and ')}`)
-    expect(protectedTurns[0]! + protectedTurns[1]!).toBeGreaterThanOrEqual(ROUNDS / 2)
+    expect(protectedTurns).toEqual([ROUNDS, ROUNDS])
     expect(readdirSync(shadowDirOf(base)).filter((n) => /tmp|lock/.test(n))).toEqual([])
   }, 1_800_000)
 
