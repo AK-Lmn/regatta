@@ -1,9 +1,9 @@
 // The files of a big project are stored before the `git add` of a snapshot: copied from the project's own repository, and by
 // several gits side by side. Whatever happens there, the snapshot must be the one that a single `git add` makes.
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -531,4 +531,194 @@ it.runIf(process.platform === 'darwin')('a file that only an access list keeps f
   expect(c.list('s1')[0]!.skipped).toEqual([{ path: 'part0/f1.txt', reason: 'cannot be read', kind: 'unreadable' }])
   expect(opening(base)).not.toContain('part0/f1.txt')
   execFileSync('chmod', ['-N', file])
+})
+
+describe('taking turns in one checkpoint store', () => {
+  /** A store that was used, then an edit, then a fresh `index.lock` that nobody has open. */
+  async function leftover(mark: string) {
+    const cwd = plain(3)
+    const { c, base } = make()
+    await c.prepare('s1', cwd)
+    const lock = join(storeOf(base), 'index.lock')
+    expect(readFileSync(join(storeOf(base), 'snapshot'), 'utf8')).toBe('0')
+    writeFileSync(join(storeOf(base), 'snapshot'), mark)
+    writeFileSync(lock, 'unfinished index')
+    writeFileSync(join(cwd, 'part0', 'f1.txt'), 'after restart\n')
+    return { cwd, base, lock }
+  }
+
+  it('removes a fresh lock at once when the snapshot before was cut off', async () => {
+    const { cwd, base, lock } = await leftover('1')
+    await make({}, base).c.stepStart('s2', 'fake', cwd, 'next')
+    expect(opening(base)).toBe(alone(cwd))
+    expect(existsSync(lock)).toBe(false)
+    expect(readFileSync(join(storeOf(base), 'snapshot'), 'utf8')).toBe('0')
+  })
+
+  it('keeps a fresh lock when the snapshot before was finished, until it is a minute old', async () => {
+    const { cwd, base, lock } = await leftover('0')
+    await expect(make({}, base).c.stepStart('s2', 'fake', cwd, 'next')).rejects.toThrow(lock)
+    expect(existsSync(lock)).toBe(true)
+    const old = new Date(Date.now() - 61_000)
+    utimesSync(lock, old, old)
+    await make({}, base).c.stepStart('s3', 'fake', cwd, 'later')
+    expect(opening(base)).toBe(alone(cwd))
+  })
+
+  it('keeps the closed lock of a git that waits in its editor', async () => {
+    const cwd = plain(3)
+    const { c, base } = make()
+    await c.prepare('s1', cwd)
+    const dir = storeOf(base)
+    const go = join(temp('regatta-editor-'), 'go')
+    const env = { ...process.env, GIT_DIR: join(dir, 'git'), GIT_WORK_TREE: cwd, GIT_INDEX_FILE: join(dir, 'index'), GIT_EDITOR: `sh -c 'until [ -e "${go}" ]; do sleep 0.05; done; echo message > "$1"' editor` }
+    const living = spawn(REAL_GIT, [...IDENTITY, 'commit', '-a'], { cwd, env, stdio: 'ignore' })
+    const ended = new Promise((done) => living.once('exit', done))
+    try {
+      await vi.waitUntil(() => existsSync(join(dir, 'git', 'COMMIT_EDITMSG')), { timeout: 10_000 })
+      await expect(make({}, base).c.stepStart('s2', 'fake', cwd, 'next')).rejects.toThrow(/index\.lock/)
+    } finally {
+      writeFileSync(go, '')
+    }
+    expect(await ended).toBe(0)
+  })
+
+  it.runIf(process.platform === 'darwin')('gives up a busy store once, and says what a finished turn loses', async () => {
+    const cwd = plain(3)
+    const { c, base } = make()
+    await c.stepStart('s1', 'fake', cwd, 'edit')
+    const held = openSync(join(storeOf(base), 'snapshot'), fsConstants.O_RDWR | 0x20)
+    const before = performance.now()
+    await expect(c.stepEnd('s1')).rejects.toThrow(/still recording this folder after 30 seconds/)
+    closeSync(held)
+    expect(performance.now() - before).toBeLessThan(45_000)
+    expect(c.list('s1')[0]!.blockedReason).toBe(
+      'Regatta could not record the end of this step (another program was still recording this folder after 30 seconds), so it cannot be rolled back.'
+    )
+  })
+
+  it.runIf(process.platform === 'darwin')('makes the store again when another copy retired it while this one waited', async () => {
+    const cwd = plain(3)
+    const { c, base } = make()
+    await c.prepare('s1', cwd)
+    const dir = storeOf(base)
+    const held = openSync(join(dir, 'snapshot'), fsConstants.O_RDWR | 0x20)
+    const step = make({}, base).c.stepStart('s2', 'fake', cwd, 'next')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    renameSync(dir, `${dir}.gone`)
+    rmSync(`${dir}.gone`, { recursive: true })
+    closeSync(held)
+    await step
+    expect(opening(base)).toBe(alone(cwd))
+  })
+
+  it('goes on after a git init that was killed and left its locks', async () => {
+    const cwd = plain(3)
+    const { c, base } = make()
+    const script = 'if [ "$cmd" = init ] && [ ! -e "$GIT_DIR/seen" ]; then : > "$GIT_DIR/seen"; : > "$GIT_DIR/config.lock"; : > "$GIT_DIR/HEAD.lock"; kill -9 $$; fi'
+    await withGit(script, () => c.stepStart('s1', 'fake', cwd, 'first'))
+    expect(opening(base)).toBe(alone(cwd))
+  })
+
+  it('finishes a store whose git init was cut short before it had objects', async () => {
+    const cwd = plain(3)
+    const { c, base } = make()
+    await c.prepare('s1', cwd)
+    rmSync(join(storeOf(base), 'git', 'objects'), { recursive: true })
+    rmSync(join(storeOf(base), 'index'))
+    await make({}, base).c.stepStart('s2', 'fake', cwd, 'next')
+    expect(opening(base)).toBe(alone(cwd))
+  })
+
+  it.each(['rm', 'add', 'write-tree'])('cleans up after a killed git %s', async (cmd) => {
+    const cwd = plain(3)
+    const { c, base } = make({ maxFileBytes: 100 })
+    await c.prepare('s1', cwd)
+    if (cmd === 'rm') writeFileSync(join(cwd, 'big'), 'x'.repeat(101))
+    await withGit(`if [ "$cmd" = ${cmd} ]; then : > "$GIT_INDEX_FILE.lock"; kill -9 $$; fi`, async () => {
+      await expect(c.stepStart('s1', 'fake', cwd, 'edit')).rejects.toThrow(/SIGKILL/)
+    })
+    expect(existsSync(join(storeOf(base), 'index.lock'))).toBe(false)
+    rmSync(join(cwd, 'big'), { force: true })
+    await make({}, base).c.stepStart('s2', 'fake', cwd, 'next')
+    expect(opening(base)).toBe(alone(cwd))
+  })
+
+  it('keeps the index until write-tree even while no git has index.lock open', async () => {
+    const cwd = plain(3)
+    const { c, base } = make()
+    const before = aloneTree(cwd).trim()
+    const gate = temp('regatta-turn-')
+    const script = `if [ "$cmd" = write-tree ] && mkdir '${gate}/first' 2>/dev/null; then
+      echo $$ > '${gate}/pid'
+      kill -STOP $$
+    fi`
+    await withGit(script, async (calls) => {
+      const first = c.stepStart('s1', 'fake', cwd, 'before')
+      const pid = join(gate, 'pid')
+      await vi.waitUntil(() => existsSync(pid) && Number(readFileSync(pid, 'utf8')) > 0, { timeout: 10_000 })
+      writeFileSync(join(cwd, 'part0', 'f1.txt'), 'a different file\n')
+      const second = make({}, base).c.stepStart('s2', 'fake', cwd, 'after')
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        expect(count(calls(), 'add')).toBe(1)
+      } finally {
+        process.kill(Number(readFileSync(pid, 'utf8')), 'SIGCONT')
+        await Promise.all([first, second])
+      }
+    })
+    const after = aloneTree(cwd).trim()
+    expect(store(base, 'for-each-ref', '--format=%(tree)', 'refs/regatta/s/').trim().split('\n').sort()).toEqual([before, after].sort())
+  })
+
+  /** A `git` that waits at the commands that match `when`, until the test lets it go. */
+  const holding = (when: string): { script: string; reached: () => Promise<void>; go: () => void } => {
+    const gate = temp('regatta-hold-')
+    return {
+      script: `case " $cmd $* " in ${when}) : > '${gate}/at'; while [ ! -e '${gate}/go' ]; do sleep 0.02; done;; esac`,
+      reached: async () => void (await vi.waitUntil(() => existsSync(join(gate, 'at')), { timeout: 10_000 })),
+      go: () => writeFileSync(join(gate, 'go'), '')
+    }
+  }
+
+  it('protects the next prompt when the limit of this one passes in the last calls of its snapshot', async () => {
+    const cwd = plain(3)
+    const { c } = make()
+    const hold = holding('*" -o -i "*')
+    await withGit(hold.script, async () => {
+      const first = c.stepStart('s1', 'fake', cwd, 'first').catch(() => undefined)
+      await hold.reached()
+      c.markUnprotected('s1', 'the opening snapshot was still running after 30 seconds')
+      hold.go()
+      await first
+    })
+    await c.stepEnd('s1')
+    await c.stepStart('s1', 'fake', cwd, 'second')
+    writeFileSync(join(cwd, 'second.txt'), 'second\n')
+    await c.stepEnd('s1')
+    const second = c.list('s1').find((s) => s.label === 'second')!
+    expect(second.unprotected).toBeUndefined()
+    expect(second.files.map((f) => f.path)).toEqual(['second.txt'])
+  })
+
+  it('offers no roll back of a turn when the next one began before its last snapshot was through', async () => {
+    const cwd = plain(3)
+    const { c } = make()
+    await c.stepStart('s1', 'fake', cwd, 'first')
+    writeFileSync(join(cwd, 'first.txt'), 'first\n')
+    const hold = holding('" add "*|" update-index "*|" write-tree "*')
+    await withGit(hold.script, async () => {
+      const end = c.stepEnd('s1')
+      await hold.reached()
+      const next = c.stepStart('s1', 'fake', cwd, 'second').catch(() => undefined)
+      c.markUnprotected('s1', 'the opening snapshot was still running after 30 seconds')
+      writeFileSync(join(cwd, 'second.txt'), 'second\n')
+      hold.go()
+      await Promise.all([end, next])
+    })
+    const first = c.list('s1').find((s) => s.label === 'first')!
+    expect(first.unprotected).toMatch(/next turn began/)
+    expect((await c.rollback(first.id)).refused).toMatch(/not protected/)
+    expect(readFileSync(join(cwd, 'second.txt'), 'utf8')).toBe('second\n')
+  })
 })

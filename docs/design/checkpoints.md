@@ -77,12 +77,11 @@ a filter, or a small file in large file storage, that can be something else of t
 
 **A `git add` that fails or is stopped** leaves its unfinished pack (`objects/pack/tmp_*`), as big as what it had written.
 Regatta removes it at once. One that a crash left goes before a later snapshot, once it is a minute old, no program has it
-open, no index lock is there and no other Regatta is storing in that folder. The gits of a big first snapshot take no lock, so
-each Regatta keeps a file `storing.<process id>-*.tmp` there meanwhile.
+open, no index lock is there and no other Regatta is storing in that folder. The gits of a big first snapshot take no index lock,
+so each Regatta keeps a file `storing.<process id>-*.tmp` there meanwhile.
 
-**A `git add` that is killed** leaves its `index.lock`, and every later snapshot would fail on it. Regatta removes the lock at once
-when its own git ended that way and no program has the lock open. A file of more than 32 KB that another program cuts short at
-that moment kills git too, since git has it mapped into memory. With `core.bigFileThreshold=0`, as at every big snapshot, git reads
+**A file cut short during a snapshot.** When another program cuts a file of more than 32 KB short while git has it mapped
+into memory, git can die. With `core.bigFileThreshold=0`, as at every big snapshot, git reads
 it piece by piece instead, and only that snapshot can fail.
 
 **Two copies of Regatta.** One app data folder belongs to one open copy: a second start brings the window that is open to the
@@ -95,8 +94,23 @@ another copy is open. An older version does not know the rule at all. Both can s
 store that a call needs for itself has a fixed name: the copy of the index, the ignore rules of one
 snapshot and the files of a roll back are called `<what>.<pid>-<random>.tmp`, and a snapshot removes those whose process no
 longer runs. Files that two copies read (`info/attributes`, `info/exclude`, the history) are replaced as a whole and only when
-they change. `git gc` keeps what is younger than an hour, since a snapshot has no ref until it is finished. The index has
-git's own lock: when two copies add at the same moment, one of the turns is recorded as not protected.
+they change. `git gc` keeps what is younger than an hour, since a snapshot has no ref until it is finished.
+
+**Snapshots of one store take turns.** Regatta keeps an exclusive lock on the file `snapshot` from before it reads the index
+until it has saved the tree and read the names of ignored files. On macOS it opens the file with `O_EXLOCK` and
+`O_NONBLOCK`. On Linux the system's `flock` command takes the lock on the open file. A second snapshot waits up to
+30 seconds, and the end of a turn does not try again after that. The file stays where it is, so both copies lock the same
+file. A disk without file locks is used without this one.
+
+Each git inherits a copy of the open descriptor. If Regatta dies first, even a paused git keeps the lock, including the
+moment between closing `index.lock` and renaming it. Once all the owners die, the system releases the lock.
+
+**An `index.lock` that was left behind.** The first byte of the file `snapshot` is 1 while a snapshot runs and 0 after it. If the
+next one finds the 1, the snapshot before was cut off and the leftover is its own, so it goes at once. So does the lock of a
+git that Regatta had to end by force. Any other lock has to be a minute old, since a git can close its lock and still need it
+(`git commit` waiting in its editor). That is also the rule when the mark could not be written, on a disk without file locks,
+and after a crash of a version that does not write it. A lock that a program has open always stays, and so does one that
+changes meanwhile or that `lsof` cannot check. `config.lock` and `HEAD.lock` of a store go by the same rules.
 
 **A tree that lost its files.** git takes a missing index for an empty one and writes an empty tree without an error, and
 rolling back to that would delete the project. So every tree is counted (from the header of the index it was written from,
@@ -136,8 +150,7 @@ When git reaches its time limit (120 seconds, not counting the time in line behi
 tries again if the folder was recorded in time before: then the computer was
 probably busy. The second time in a row, or in a folder that was never recorded, the panel says that Regatta could not
 record it in time, prompts no longer wait, and one more try runs in the background at a prompt 10 minutes or more later.
-Git is asked to stop (SIGTERM) and killed 5 seconds later, so it removes its own `index.lock`. A lock that is a minute
-old and that no program has open is removed before the next snapshot. If `lsof` cannot say, it stays.
+Git is asked to stop (SIGTERM) so it can remove its own `index.lock`. If it still runs 5 seconds later, Regatta sends SIGKILL.
 
 ## Steps
 

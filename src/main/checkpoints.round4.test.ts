@@ -3,9 +3,11 @@
 import { execFileSync, spawn } from 'node:child_process'
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -515,8 +517,9 @@ describe('P2-8: a step that cannot be registered is shown as not protected', () 
     const cwd = workspace()
     await turn(c, 's3', cwd, 'before', () => writeFileSync(join(cwd, 'a.txt'), '1\n'))
     const lock = join(shadowDirOf(base), 'index.lock')
-    writeFileSync(lock, '')
+    const held = openSync(lock, 'wx')
     await expect(c.stepStart('s3', 'fake', cwd, 'not sent')).rejects.toThrow()
+    closeSync(held)
     rmSync(lock)
     for (const id of ['s1', 's2', 's3']) c.relabelStep(id, 'the prompt')
     expect([labels('s1'), labels('s2'), labels('s3')]).toEqual([['the prompt'], ['the prompt'], ['the prompt', 'before']])
@@ -539,8 +542,9 @@ describe('P2-9: failed records are pruned as they are created', () => {
       await c.stepStart('s1', 'fake', cwd, `t${i}`)
       writeFileSync(join(cwd, 'a.txt'), `${i}\n`)
       const lock = join(shadowDirOf(base), 'index.lock')
-      writeFileSync(lock, '')
+      const held = openSync(lock, 'wx')
       await expect(c.stepEnd('s1')).rejects.toThrow()
+      closeSync(held)
       rmSync(lock)
     }
     expect(c.list('s1').filter((s) => s.failed)).toHaveLength(2)

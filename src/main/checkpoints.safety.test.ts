@@ -5,10 +5,12 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   readlinkSync,
@@ -522,7 +524,7 @@ describe('finding 9: lifecycle events are not lost', () => {
     await c.stepStart('s1', 'fake', cwd, 'locked')
     writeFileSync(join(cwd, 'a.txt'), 'a edited by agent\n')
     const lock = join(shadowDirOf(base), 'index.lock')
-    writeFileSync(lock, '')
+    const held = openSync(lock, 'wx')
 
     await expect(c.stepEnd('s1')).rejects.toThrow()
     expect(logs.length).toBeGreaterThan(0)
@@ -532,6 +534,7 @@ describe('finding 9: lifecycle events are not lost', () => {
 
     // The human works while the lock is still there, then it clears.
     writeFileSync(join(cwd, 'c.txt'), 'c edited by human\n')
+    closeSync(held)
     unlinkSync(lock)
     await c.stepEnd('s1') // nothing is open any more: a no-op, not a late completion
     expect(c.list('s1').filter((s) => !s.failed)).toHaveLength(0)
@@ -553,7 +556,7 @@ describe('finding 9: lifecycle events are not lost', () => {
     const { c, base, logs } = make()
     await turn(c, 's1', cwd, 'first', () => writeFileSync(join(cwd, 'a.txt'), 'one\n'))
     const lock = join(shadowDirOf(base), 'index.lock')
-    writeFileSync(lock, '')
+    const held = openSync(lock, 'wx')
 
     await expect(c.stepStart('s1', 'fake', cwd, 'second')).rejects.toThrow()
 
@@ -561,6 +564,7 @@ describe('finding 9: lifecycle events are not lost', () => {
     const rec = c.list('s1').find((s) => s.label === 'second')
     expect(rec?.unprotected).toBeTruthy()
     expect(rec?.blockedReason).toMatch(/not protected/)
+    closeSync(held)
     unlinkSync(lock)
 
     // The first agent is still running unprotected: another session's work in the folder cannot be rolled back.
