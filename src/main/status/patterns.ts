@@ -20,6 +20,16 @@ export const WAITING: Pattern[] = [
   { re: /approve\?|\bapprove (?:this|the) (?:command|change|edit)/i, label: 'asked for approval' }
 ]
 
+/** Short forms can also appear in ordinary output, so match only the agent's live prompt rows. */
+const SHORT_PERMISSION: Partial<Record<AgentKind, Pattern>> = {
+  aider: { re: /^\s*add file\? \(y\)es\/\(n\)o \[(?:yes|no)\]\s*$/i, label: 'asked a yes or no question' },
+  gemini: { re: /^\s*allow execution of \[[^\]\r\n]+\]\?\s*$/i, label: 'asked for permission' },
+  opencode: { re: /^\s*(?:△\s+)?permission required\s*$/iu, label: 'needs approval' },
+  qwen: { re: /^\s*waiting for user confirmation(?:\.{1,3}|…)?\s*$/iu, label: 'waiting for input' }
+}
+
+const GEMINI_ALLOW_ONCE = /^\s*[●›❯]?\s*(?:\d+\. )?allow once\s*$/iu
+
 /** The agent says it is busy right now. */
 export const WORKING: Pattern[] = [
   { re: /esc to (?:interrupt|cancel)/i, label: 'busy (shows esc to interrupt)' },
@@ -31,7 +41,11 @@ export const WORKING: Pattern[] = [
 /** A shell prompt at the end of the output: the shell is ready for a command. */
 const SHELL_PROMPT = /(?:[%$#❯➜>]\s*)$/u
 
-export function matchWaiting(text: string): Pattern | null {
+export function matchWaiting(text: string, agent?: AgentKind, lastChoice?: string): Pattern | null {
+  const shortPrompt = agent === undefined ? undefined : SHORT_PERMISSION[agent]
+  if (shortPrompt?.re.test(text) && (lastChoice === undefined || (agent === 'gemini' && GEMINI_ALLOW_ONCE.test(lastChoice)))) {
+    return shortPrompt
+  }
   return WAITING.find((p) => p.re.test(text)) ?? null
 }
 

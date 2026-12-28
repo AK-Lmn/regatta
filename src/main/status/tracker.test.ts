@@ -1,10 +1,53 @@
 import { describe, expect, it } from 'vitest'
+import type { AgentKind } from '../../shared/types'
 import { StatusTracker } from './tracker'
 
 function clock(start = 1_000_000) {
   let t = start
   return { now: () => t, advance: (ms: number) => (t += ms) }
 }
+
+describe('StatusTracker: short permission prompts', () => {
+  const prompts: Array<[AgentKind, string, string, string]> = [
+    ['aider', 'Add file? (Y)es/(N)o [Yes]', 'asked a yes or no question', 'The menu had (Y)es/(N)o [Yes]'],
+    ['gemini', 'Allow execution of [Shell]?\nAllow once', 'asked for permission', 'I would allow execution of [Shell] here.'],
+    ['opencode', 'Permission required', 'needs approval', 'Permission required for the deployment was already granted.'],
+    ['qwen', 'Waiting for user confirmation...', 'waiting for input', 'The previous message said waiting for user confirmation...']
+  ]
+
+  it.each(prompts)('%s recognizes its short prompt without matching prose', (agent, prompt, reason, prose) => {
+    const s = new StatusTracker(agent, 'output')
+    s.onInput('do the task\r')
+    s.onScreen(prose)
+    expect(s.get().state).toBe('working')
+    s.onScreen(prompt)
+    expect(s.get()).toMatchObject({ state: 'waiting', reason })
+  })
+
+  it.each(prompts)('%s ignores its short prompt in scrollback and in another agent', (agent, prompt) => {
+    const s = new StatusTracker(agent, 'output')
+    s.onInput('do the task\r')
+    s.onScreen(`${prompt}\nDone.\n> `)
+    expect(s.get().state).toBe('idle')
+
+    const other = new StatusTracker('codex', 'output')
+    other.onInput('do the task\r')
+    other.onScreen(prompt)
+    expect(other.get().state).toBe('working')
+  })
+
+  it('does not reopen an answered Gemini question when its choice is still visible', () => {
+    const s = new StatusTracker('gemini', 'output')
+    const prompt = 'Allow execution of [Shell]?\nAllow once'
+    s.onScreen(prompt, 1)
+    expect(s.get().state).toBe('waiting')
+    s.onInput('\r')
+    s.onScreen(prompt, 1)
+    expect(s.get().state).toBe('working')
+    s.onScreen('❯ Allow once', 0)
+    expect(s.get().state).toBe('working')
+  })
+})
 
 describe('StatusTracker: shell', () => {
   it('goes idle at a prompt and working while a command prints', () => {

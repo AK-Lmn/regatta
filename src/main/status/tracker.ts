@@ -139,7 +139,9 @@ export class StatusTracker {
     // and the agent has not started working again below it.
     for (let k = dialog ? -1 : recent.length - 1; k >= 0; k--) {
       const line = recent[k]!
-      const pattern = matchWaiting(line.text)
+      // A short permission prompt is only live at the bottom, possibly above a final Gemini choice.
+      const shortPromptAgent = k >= recent.length - 2 ? this.agent : undefined
+      const pattern = matchWaiting(line.text, shortPromptAgent, recent[k + 1]?.text)
       if (!pattern) continue
       const onCursor = line.row === cursorRow
       const resumed = matchWorking(recent.slice(k + 1).map((r) => r.text).join('\n')) !== null
