@@ -35,6 +35,13 @@ function revealPane(id: string): void {
   if (ui.maximizedId && ui.maximizedId !== id) ui.toggleMaximize(id)
 }
 
+/** Whether closing this pane could stop work. Quiet is never taken for finished, except in a plain Terminal at its prompt. */
+export function mayStillWork(session: SessionInfo): boolean {
+  const { state } = session.status
+  if (state === 'working' || state === 'waiting') return true
+  return session.agent !== 'shell' && (state === 'starting' || state === 'quiet')
+}
+
 export const useSessions = create<SessionsState>((set, get) => ({
   sessions: {},
   order: [],
@@ -139,13 +146,7 @@ export const useSessions = create<SessionsState>((set, get) => ({
 
   removeSession: async (id) => {
     const session = get().sessions[id]
-    if (session) {
-      const state = session.status.state
-      // Idle and finished panes close at once. Anything else may still be working, so ask first.
-      if (state !== 'idle' && state !== 'done' && state !== 'failed') {
-        if (!window.confirm('Close this pane? The agent stops running.')) return
-      }
-    }
+    if (session && mayStillWork(session) && !window.confirm('Close this pane? The agent stops running.')) return
     await bridge.invoke('session:remove', id)
   },
 

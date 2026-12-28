@@ -77,3 +77,17 @@ it('closes a pane the store does not know about without a question', async () =>
   expect(confirm).not.toHaveBeenCalled()
   expect(invoke).toHaveBeenCalledWith('session:remove', 'missing')
 })
+
+it.each(['quiet', 'starting'] as SessionState[])('closes a plain Terminal that is %s without a question', async (state) => {
+  useSessions.setState({ sessions: { a: { ...session('a', state), agent: 'shell' } } as never })
+  await useSessions.getState().removeSession('a')
+  expect(confirm).not.toHaveBeenCalled()
+  expect(invoke).toHaveBeenCalledWith('session:remove', 'a')
+})
+
+it('asks before closing a plain Terminal whose command is running', async () => {
+  useSessions.setState({ sessions: { a: { ...session('a', 'working'), agent: 'shell' } } as never })
+  confirm.mockReturnValue(false)
+  await useSessions.getState().removeSession('a')
+  expect(invoke).not.toHaveBeenCalled()
+})

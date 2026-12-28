@@ -4,7 +4,7 @@
 import { useEffect, useRef } from 'react'
 import type { AppCommand } from '@shared/ipc'
 import { useUi, type Mode } from '../store/ui'
-import { useSessions } from '../store/sessions'
+import { mayStillWork, useSessions } from '../store/sessions'
 import { bridge } from '../lib/bridge'
 import { toggleDictation } from '../dictation/controller'
 
@@ -148,8 +148,6 @@ function closeFocusedPane(confirm: boolean): void {
   if (!focusedId) return
   const session = sessions[focusedId]
   // Busy panes are already asked about in the store. The preference adds a question for the rest.
-  if (confirm && session && (session.status.state === 'idle' || session.status.state === 'done' || session.status.state === 'failed')) {
-    if (!window.confirm('Close this pane? The agent stops running.')) return
-  }
+  if (confirm && session && !mayStillWork(session) && !window.confirm('Close this pane? The agent stops running.')) return
   void removeSession(focusedId)
 }

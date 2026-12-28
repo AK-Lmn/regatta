@@ -42,6 +42,14 @@ function StatusStrip(): React.JSX.Element {
       alive = false
     }
   }, [workspace?.root])
+  // Someone can run git init in a pane, so a folder without git is asked again until it has one.
+  useEffect(() => {
+    if (isGit !== false) return
+    const timer = setInterval(() => {
+      void bridge.invoke('git:status').then((status) => status !== null && setIsGit(true)).catch(() => undefined)
+    }, 10_000)
+    return () => clearInterval(timer)
+  }, [isGit])
   return (
     <div className="flex h-[26px] shrink-0 items-center gap-3 border-b border-line px-4 text-[11.5px] text-muted" data-testid="status-strip">
       {items.length === 0 && <span className="text-faint">No agents running</span>}
