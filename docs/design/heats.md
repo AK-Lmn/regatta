@@ -31,8 +31,9 @@ project's own checks decide which change to keep. Nothing reaches the user's bra
    into. The user's folder only ever sees `git merge --ff-only --no-overwrite-ignore`, so git
    refuses rather than overwrite an untracked or ignored file. Then every lane worktree that no
    program is using is moved to Regatta's trash through `trashOwnedWorktree` (one a program is using
-   stays where it is, with the reason on the heat, and a later discard tries again; after its commits
-   are parked at
+   stays where it is, with the reason on the heat, and a later discard tries again: the card offers
+   Try removing again, a retry that works clears the old reason, and Settings > Storage lists the
+   kept lane; after its commits are parked at
    `refs/regatta/discarded/<heat id>/<lane>`; its branch stays checked out there until you empty the
    trash in Settings > Storage, which deletes the trashed folder and its worktree git folder, and
    deletes its branch through `deleteOwnedBranch` only when another branch or tag holds its latest

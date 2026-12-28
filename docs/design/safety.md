@@ -74,13 +74,16 @@ what the user chose after being shown it; that is the user's own action, like em
    - **Ownership.** The folder must be strictly inside `worktreesDir` and still be the worktree Regatta made
      (`sameWorktree` with the identity recorded when git created it). Another folder there is left alone
      (`foreign`); an unknown identity keeps the folder where it is (`kept`).
-   - **No lane moves while a program is using it.** Before anything is kept or moved, `trashOwnedWorktree` asks
-     `processesInside` (as in Empty trash) about the lane folder. A lane picked in Settings > Storage stays while a
+   - **No lane moves while a program is using it.** Before anything is kept or moved, and once more directly
+     before the move, `trashOwnedWorktree` asks `processesInside` (as in Empty trash) about the lane folder,
+     so a program that starts while the move is prepared still keeps the lane. A lane picked in Settings > Storage stays while a
      program uses something in it, or when that cannot be told: it can be the agent of another copy of Regatta,
      which has the same worktrees folder but app data of its own. An engine that retires its own lane asks the same
      question, so a lane whose agent left a detached background job or a server running inside it stays where it is,
      with one plain sentence naming the program; the engine keeps the lane on its card and a later discard tries
-     again. (Temporary worktrees are the documented exception below: they are never shown and are force-removed
+     again: the card offers Try removing again (on a merged heat too), a retry that works clears the old reason,
+     and Settings > Storage lists the kept lane, since the engine runs nothing in it any more. (Temporary worktrees
+     are the documented exception below: they are never shown and are force-removed
      once their identity is confirmed.)
    - **Commits are never asked about, they are kept.** `keepWorktreeHistory` makes one keep commit (Regatta's
      identity, hooks and signing off): an empty tree whose parents are the worktree's HEAD, the old and new id
