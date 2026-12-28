@@ -4,10 +4,23 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { availableParallelism, tmpdir } from 'node:os'
+import { availableParallelism, constants as osConstants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { Checkpoints, type CheckpointsDeps } from './checkpoints'
+
+// Which processes were asked to give way. The value a build machine reports for them afterwards was not always this one.
+const { lowered } = vi.hoisted(() => ({ lowered: new Map<number, number>() }))
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>()
+  return {
+    ...actual,
+    setPriority: (pid: number, priority: number) => {
+      lowered.set(pid, priority)
+      actual.setPriority(pid, priority)
+    }
+  }
+})
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -390,9 +403,12 @@ describe('storing ahead that does not work out', () => {
   })
 
   it('does not count the time a folder waits for the gits of others', async () => {
+    const slots = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)))
     const { c, logs } = make({ gitTimeoutMs: 6000 })
-    const folders = [1, 2, 3, 4].map(() => plain(4100))
-    await withGit('[ "$cmd" = update-index ] && sleep 1.5', () => Promise.all(folders.map((cwd, i) => c.stepStart(`s${i}`, 'fake', cwd, 'edit'))))
+    // One 1200-file part per folder leaves the six seconds for real work.
+    // Eight one-second waves still make the last folders wait longer than that.
+    const folders = Array.from({ length: slots * 8 }, () => plain())
+    await withGit('[ "$cmd" = update-index ] && sleep 1', () => Promise.all(folders.map((cwd, i) => c.stepStart(`s${i}`, 'fake', cwd, 'edit'))))
     expect(logs).toEqual([])
   })
 
@@ -506,16 +522,15 @@ describe('how busy storing ahead keeps the computer', () => {
   })
 
   it('gives way to other programs while nobody waits, and not once somebody pressed Enter', async () => {
-    const nice = (pid: string): number => Number(execFileSync('ps', ['-o', 'nice=', '-p', pid], { encoding: 'utf8' }))
-    const own = nice(String(process.pid))
-    const script = `[ "$cmd" = update-index ] && { sleep 0.3; echo "nice $(ps -o nice= -p $$)" >> "$(dirname "$0")/log"; }`
-    const levels = (calls: string[]): number[] => calls.filter((l) => l.startsWith('nice ')).map((l) => Number(l.slice(5)))
+    lowered.clear()
+    const script = `[ "$cmd" = update-index ] && echo "pid $$" >> "$(dirname "$0")/log"`
+    const priorities = (calls: string[]): (number | undefined)[] => calls.filter((l) => l.startsWith('pid ')).map((l) => lowered.get(Number(l.slice(4))))
     const { c } = make()
     await withGit(script, async (calls) => {
       await c.prepare('s1', plain())
-      expect(levels(calls())).toEqual([10])
+      expect(priorities(calls())).toEqual([osConstants.priority.PRIORITY_BELOW_NORMAL])
       await c.stepStart('s2', 'fake', plain(), 'edit')
-      expect(levels(calls())).toEqual([10, own])
+      expect(priorities(calls())).toEqual([osConstants.priority.PRIORITY_BELOW_NORMAL, undefined])
     })
   })
 })
