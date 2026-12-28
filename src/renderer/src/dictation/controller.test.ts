@@ -154,7 +154,7 @@ describe('the microphone-open time limit', () => {
 describe('dictation target', () => {
   const first = { id: 'first', agent: 'codex', exitCode: null, status: { state: 'idle' } } as SessionInfo
 
-  it.each(['closed', 'stopped'])('offers the transcript for copying when the pane is %s during transcription', async (reason) => {
+  it.each(['closed', 'stopped', 'asking before it closes'])('offers the transcript for copying when the pane is %s during transcription', async (reason) => {
     const mic = makeLateMic({ value: false })
     const { controller, win, bridge, useDictation } = await world(async () => 'Keep these words')
     const { useSessions } = await import('../store/sessions')
@@ -165,7 +165,10 @@ describe('dictation target', () => {
     await vi.advanceTimersByTimeAsync(0)
     controller.toggleDictation()
     const stopped = { ...first, status: { state: 'failed', source: 'process' } } as SessionInfo
-    useSessions.setState({ focusedId: null, sessions: reason === 'closed' ? {} : { first: stopped } })
+    if (reason === 'asking before it closes') {
+      const { useUi } = await import('../store/ui')
+      useUi.getState().setCloseConfirm({ sessionId: 'first', message: '', confirmLabel: '', resolve: () => undefined })
+    } else useSessions.setState({ focusedId: null, sessions: reason === 'closed' ? {} : { first: stopped } })
     await vi.advanceTimersByTimeAsync(0)
     expect(bridge.send).not.toHaveBeenCalled()
     expect(useDictation.getState().keptText).toBe('Keep these words')

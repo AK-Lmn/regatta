@@ -13,6 +13,8 @@ const MODES: Mode[] = ['agents', 'code', 'chat', 'flows', 'video']
 /** Runs one app command. Returns false when the command does not apply right now. */
 export function runAppCommand(command: AppCommand): boolean {
   const ui = useUi.getState()
+  // The question before a pane closes is answered first. Dictation may still be stopped.
+  if (ui.closeConfirm && command !== 'dictate') return false
   switch (command) {
     case 'settings':
       ui.openOverlay('settings')

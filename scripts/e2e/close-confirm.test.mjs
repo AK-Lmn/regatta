@@ -218,6 +218,25 @@ export default async function closeConfirm() {
       )
       await t.shot('06-menu-1440')
     }
+    // The panes move without a resize or a scroll: the menu goes along with its button.
+    const actions = firstPane.locator('[aria-label="Pane actions"]')
+    const rightEdges = async () => {
+      const [a, b] = [await actions.boundingBox(), await menu.boundingBox()]
+      return { button: a.x + a.width, menu: b.x + b.width, gap: b.y - a.y - a.height }
+    }
+    const besideButton = (e) => Math.abs(e.button - e.menu) < 2 && Math.abs(e.gap - 6) < 2
+    const before = await rightEdges()
+    await win.keyboard.press('Meta+Shift+f')
+    await win.waitForTimeout(600)
+    const beside = await rightEdges()
+    t.check('the side panel moves the button', Math.abs(beside.button - before.button) > 20, JSON.stringify({ before, beside }))
+    t.check('the menu follows its button when a side panel opens', besideButton(beside), JSON.stringify(beside))
+    await win.keyboard.press('Meta+Enter')
+    await win.waitForTimeout(600)
+    const whole = await rightEdges()
+    t.check('the menu follows its button when the pane is maximized', besideButton(whole), JSON.stringify(whole))
+    await win.keyboard.press('Meta+Enter')
+    await win.waitForTimeout(300)
     await win.keyboard.press('Meta+3')
     await menu.waitFor({ state: 'hidden', timeout: 5000 })
     t.check('an open menu goes away with its mode', true)

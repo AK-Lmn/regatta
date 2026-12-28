@@ -86,23 +86,22 @@ export function Popover({ button, children, align = 'start', width = 260, testId
       const below = rect.bottom + 6
       // Above the button when there is no room below.
       const top = below + menu.offsetHeight > window.innerHeight - margin ? rect.top - menu.offsetHeight - 6 : below
-      setPos({
+      const next = {
         top: Math.max(margin, top),
         left: Math.max(margin, Math.min(left, window.innerWidth - menu.offsetWidth - margin))
-      })
+      }
+      setPos((now) => (now.top === next.top && now.left === next.left ? now : next))
+    }
+    // No event tells that the button moved: a side panel opens, a pane is maximized, the list in
+    // the menu arrives late. So look once per frame while the menu is open.
+    let frame = 0
+    const follow = (): void => {
+      place()
+      frame = requestAnimationFrame(follow)
     }
     menu.showPopover()
-    place()
-    // The list in a menu can arrive after it opened, and the button can move under it.
-    const resized = new ResizeObserver(place)
-    resized.observe(menu)
-    window.addEventListener('resize', place)
-    window.addEventListener('scroll', place, true)
-    return () => {
-      resized.disconnect()
-      window.removeEventListener('resize', place)
-      window.removeEventListener('scroll', place, true)
-    }
+    follow()
+    return () => cancelAnimationFrame(frame)
   }, [open, align])
 
   useEffect(() => {
