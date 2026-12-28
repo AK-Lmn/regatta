@@ -65,6 +65,15 @@ it('does not know a program that took the place of the shell as a shell', async 
   expect(await manager.foreground(id)).toEqual({ name: 'sleep', isShell: false })
 })
 
+it('names a program that is paused behind the prompt', async () => {
+  const { manager, id } = await pane()
+  manager.write(id, 'sleep 60\r')
+  await vi.waitUntil(async () => (await manager.foreground(id))?.name === 'sleep', { timeout: 15_000 })
+  manager.write(id, '\x1a')
+  await vi.waitUntil(async () => (await manager.foreground(id))?.paused, { timeout: 15_000 })
+  expect(await manager.foreground(id)).toEqual({ name: 'sleep', isShell: false, paused: true })
+})
+
 it('says nothing about a pane that is gone', async () => {
   const { manager, id } = await pane()
   manager.remove(id)

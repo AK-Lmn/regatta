@@ -41,9 +41,9 @@ function revealPane(id: string): void {
  * Decides whether closing this pane needs a question, and what the question says.
  * This is the one place that decides for every way to close a pane.
  *
- * For a shell pane whose state is not surely a prompt (quiet or starting), the foreground
- * process of the terminal says what runs in front. Only the shell itself in front means
- * nothing is lost. Unknown means ask.
+ * For a shell pane the foreground process of the terminal says what runs in front, also when the
+ * last line looks like a prompt: python and node have one too. Only the shell itself in front
+ * means nothing is lost. Unknown means ask.
  */
 export async function shouldAskBeforeClose(
   session: SessionInfo,
@@ -66,12 +66,6 @@ export async function shouldAskBeforeClose(
   }
 
   if (session.agent === 'shell') {
-    if (state === 'idle') {
-      // The shell is at its prompt. Only the preference asks.
-      return { ask: confirmPref, message: 'Close this pane?' }
-    }
-    // quiet or starting: the state does not say whether a command is still running.
-    // Look at what runs in front of the shell.
     const front = await bridge.invoke('session:foreground', session.id).catch(() => null)
     if (!front) {
       // Unknown means ask.
@@ -81,8 +75,7 @@ export async function shouldAskBeforeClose(
       // Only the shell itself in front: nothing is lost. Only the preference asks.
       return { ask: confirmPref, message: 'Close this pane?' }
     }
-    // A command is running in front of the shell.
-    return { ask: true, message: `Close this pane? ${front.name} is still running.` }
+    return { ask: true, message: `Close this pane? ${front.name} is ${front.paused ? 'paused in it' : 'still running'}.` }
   }
 
   // Non-shell agent in starting or quiet: never taken for finished.
@@ -93,6 +86,9 @@ export async function shouldAskBeforeClose(
   // Non-shell agent at idle: only the preference asks.
   return { ask: confirmPref, message: 'Close this pane?' }
 }
+
+/** Panes a close was asked for and not yet decided. */
+const closing = new Set<string>()
 
 export const useSessions = create<SessionsState>((set, get) => ({
   sessions: {},
@@ -204,24 +200,30 @@ export const useSessions = create<SessionsState>((set, get) => ({
   },
 
   removeSession: async (id, opts) => {
-    const session = get().sessions[id]
-    if (session && !opts?.force) {
-      const { ask, message } = await shouldAskBeforeClose(session, get().confirmClosePane)
-      if (ask) {
+    if (opts?.force) return bridge.invoke('session:remove', id)
+    // The same pane is already being asked about.
+    if (closing.has(id)) return
+    closing.add(id)
+    try {
+      let answered = ''
+      for (;;) {
+        const session = get().sessions[id]
+        if (!session) break
+        const { ask, message } = await shouldAskBeforeClose(session, get().confirmClosePane)
+        // A yes counts for what the question said. If the pane has more to lose by now, ask about that.
+        if (!ask || message === answered) break
         // Only one question at a time: a new one answers the old one with no.
         useUi.getState().closeConfirm?.resolve(false)
         const confirmed = await new Promise<boolean>((resolve) => {
-          useUi.getState().setCloseConfirm({
-            sessionId: id,
-            message,
-            confirmLabel: 'Close pane',
-            resolve
-          })
+          useUi.getState().setCloseConfirm({ sessionId: id, message, confirmLabel: 'Close pane', resolve })
         })
         if (!confirmed) return
+        answered = message
       }
+      await bridge.invoke('session:remove', id)
+    } finally {
+      closing.delete(id)
     }
-    await bridge.invoke('session:remove', id)
   },
 
   restartSession: async (id) => {

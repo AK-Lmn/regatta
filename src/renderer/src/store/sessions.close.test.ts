@@ -129,18 +129,23 @@ it('asks before closing a starting shell when a command runs in front', async ()
   expect(message).toContain('node')
 })
 
-it('closes an idle shell at once without asking the foreground process', async () => {
-  const s = session('a', 'idle', { agent: 'shell' })
-  const { ask } = await shouldAskBeforeClose(s, false)
-  expect(ask).toBe(false)
-  // The foreground IPC is not called for an idle shell.
-  expect(invoke).not.toHaveBeenCalledWith('session:foreground', 'a')
+it('asks for python, whose prompt looks like the prompt of a shell', async () => {
+  invoke.mockResolvedValueOnce({ name: 'python3', isShell: false })
+  const { ask, message } = await shouldAskBeforeClose(session('a', 'idle', { agent: 'shell' }), false)
+  expect(ask).toBe(true)
+  expect(message).toContain('python3 is still running')
 })
 
-it('closes an idle shell with an unusual prompt at once', async () => {
-  // An unusual prompt still reads as idle; the state alone decides.
-  const s = session('a', 'idle', { agent: 'shell' })
-  const { ask } = await shouldAskBeforeClose(s, false)
+it('asks for a program that is paused behind the prompt', async () => {
+  invoke.mockResolvedValueOnce({ name: 'vim', isShell: false, paused: true })
+  const { ask, message } = await shouldAskBeforeClose(session('a', 'idle', { agent: 'shell' }), false)
+  expect(ask).toBe(true)
+  expect(message).toContain('vim is paused')
+})
+
+it('closes a shell at its prompt at once', async () => {
+  invoke.mockResolvedValueOnce({ name: 'zsh', isShell: true })
+  const { ask } = await shouldAskBeforeClose(session('a', 'idle', { agent: 'shell' }), false)
   expect(ask).toBe(false)
 })
 
@@ -209,6 +214,33 @@ it('removeSession does not close when the user cancels the dialog', async () => 
   await useSessions.getState().removeSession('a')
   expect(setCloseConfirm).toHaveBeenCalled()
   expect(invoke).not.toHaveBeenCalledWith('session:remove', 'a')
+})
+
+it('removeSession asks again when text was typed while the question was open', async () => {
+  useSessions.setState({ sessions: { a: session('a', 'working') } as never, confirmClosePane: false })
+  const asked: string[] = []
+  setCloseConfirm.mockImplementation((state: { message: string; resolve: (v: boolean) => void }) => {
+    asked.push(state.message)
+    if (asked.length === 1) useSessions.setState({ sessions: { a: session('a', 'working', { draft: true }) } as never })
+    state.resolve(asked.length === 1)
+  })
+  await useSessions.getState().removeSession('a')
+  expect(asked).toHaveLength(2)
+  expect(asked[1]).toContain('not been sent')
+  expect(invoke).not.toHaveBeenCalledWith('session:remove', 'a')
+})
+
+it('removeSession asks once for two clicks', async () => {
+  useSessions.setState({ sessions: { a: session('a', 'working') } as never, confirmClosePane: false })
+  let answer = (_yes: boolean): void => undefined
+  setCloseConfirm.mockImplementation((state: { resolve: (v: boolean) => void }) => { answer = state.resolve })
+  const first = useSessions.getState().removeSession('a')
+  await useSessions.getState().removeSession('a')
+  await vi.waitUntil(() => setCloseConfirm.mock.calls.length > 0)
+  answer(true)
+  await first
+  expect(setCloseConfirm).toHaveBeenCalledTimes(1)
+  expect(invoke.mock.calls.filter(([channel]) => channel === 'session:remove')).toHaveLength(1)
 })
 
 it('removeSession with force skips the question entirely', async () => {

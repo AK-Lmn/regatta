@@ -56,6 +56,27 @@ export default async function closeConfirm() {
     t.check('Enter closes the pane', (await win.locator('[data-testid=pane]').count()) === 0)
   })
 
+  await t.step('a program with a prompt of its own asks too, and no key reaches the pane behind the question', async () => {
+    await t.startAgent('Terminal')
+    await t.typeInto(0, "sh -c 'printf \"> \"; read answer; echo got $answer; sleep 1000'")
+    await t.waitForState(0, 'idle', 15000)
+    await t.pane(0).locator('.xterm').click()
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.waitForSelector('[data-testid=close-confirm-dialog]', { timeout: 5000 })
+    t.check('a prompt that is not the shell asks', true)
+    let behind = false
+    for (let i = 0; i < 8; i++) {
+      await win.keyboard.press('Tab')
+      behind ||= await win.evaluate(() => Boolean(document.activeElement?.closest('[data-testid=pane]')))
+    }
+    t.check('Tab never leaves the question for the pane', !behind)
+    await win.keyboard.press('Escape')
+    await win.waitForSelector('[data-testid=close-confirm-dialog]', { state: 'detached', timeout: 5000 })
+    await t.pane(0).locator('[aria-label="Close pane"]').click()
+    await win.click('[data-testid=close-confirm-ok]')
+    await win.waitForSelector('[data-testid=pane]', { state: 'detached', timeout: 5000 })
+  })
+
   // Typed but unsent text is asked about.
 
   await t.step('unsent text asks before closing', async () => {
@@ -197,6 +218,10 @@ export default async function closeConfirm() {
       )
       await t.shot('06-menu-1440')
     }
+    await win.keyboard.press('Meta+3')
+    await menu.waitFor({ state: 'hidden', timeout: 5000 })
+    t.check('an open menu goes away with its mode', true)
+    await win.keyboard.press('Meta+2')
     await win.keyboard.press('Escape')
   })
 

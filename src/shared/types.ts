@@ -68,6 +68,8 @@ export interface ForegroundProgram {
   name: string
   /** The pane's own shell, so no command runs in front of it. */
   isShell: boolean
+  /** Paused with Ctrl+Z behind the shell's prompt. */
+  paused?: boolean
 }
 
 export interface SessionInfo {

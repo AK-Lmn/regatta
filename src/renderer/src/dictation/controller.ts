@@ -253,7 +253,8 @@ function deliver(text: string): void {
 function captureTarget(): Target {
   const box = focusedBox()
   if (box) return { kind: 'box', el: box }
-  if (useUi.getState().mode === 'code') {
+  // The question before a pane closes covers the panes: words spoken now belong to none of them.
+  if (useUi.getState().mode === 'code' && !useUi.getState().closeConfirm) {
     const focusedId = useSessions.getState().focusedId
     if (focusedId) return { kind: 'pane', id: focusedId }
   }

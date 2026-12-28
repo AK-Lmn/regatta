@@ -704,17 +704,22 @@ export class SessionManager {
 
   /**
    * What runs in front in the pane's terminal, or null when that is unknown. The name alone does not tell:
-   * a script runs under a shell's name too, but in a process group of its own.
+   * a script runs under a shell's name too, but in a process group of its own. Behind the prompt a program
+   * can be paused with Ctrl+Z, such as an editor with text that is not saved.
    */
   async foreground(id: string): Promise<ForegroundProgram | null> {
     const s = this.sessions.get(id)
     if (!s?.pty) return null
     try {
-      const { stdout } = await execFile('ps', ['-o', 'pgid=', '-o', 'tpgid=', '-p', String(s.pty.pid)], { timeout: 1500 })
-      const [own, front] = stdout.trim().split(/\s+/).map(Number)
+      const { stdout } = await execFile('ps', ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,comm='], { timeout: 1500, maxBuffer: 16 << 20 })
+      const rows = stdout.split('\n').map((line) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line))
+      const pid = String(s.pty.pid)
+      const shell = rows.find((row) => row?.[1] === pid)
       const name = basename(s.pty.process)
-      if (!own || !front || !name) return null
-      return { name, isShell: own === front && (SHELLS.has(name) || name === basename(s.info.command)) }
+      if (!shell || Number(shell[4]) <= 0 || !name) return null
+      if (shell[3] !== shell[4] || !(SHELLS.has(name) || name === basename(s.info.command))) return { name, isShell: false }
+      const paused = rows.find((row) => row?.[2] === pid && row[5]!.startsWith('T'))
+      return paused ? { name: basename(paused[6]!), isShell: false, paused: true } : { name, isShell: true }
     } catch {
       return null
     }
