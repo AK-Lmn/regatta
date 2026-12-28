@@ -181,5 +181,70 @@ export default async function closeConfirm() {
     await win.keyboard.press('Escape')
   })
 
+  // --- Screenshots at 960 and 1440px, light and dark ---
+
+  await t.step('screenshots at 960px dark', async () => {
+    await win.setViewportSize({ width: 960, height: 700 })
+    await win.waitForTimeout(500)
+    // Open the pane menu for the screenshot.
+    const firstPane = t.pane(0)
+    await firstPane.locator('[aria-label="Pane actions"]').click()
+    await win.waitForTimeout(300)
+    await t.shot('07-960-dark-menu')
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(200)
+    await t.shot('08-960-dark')
+  })
+
+  await t.step('screenshots at 960px light', async () => {
+    // Switch to a light theme through Settings > Appearance.
+    await win.keyboard.press('Meta+,')
+    await win.waitForSelector('[data-testid=settings-screen]', { timeout: 8000 })
+    await win.click('[data-testid=settings-nav-appearance]')
+    await win.waitForSelector('[data-testid=theme-daylight]', { timeout: 5000 })
+    await win.click('[data-testid=theme-daylight]')
+    await win.waitForTimeout(300)
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(500)
+    const firstPane = t.pane(0)
+    await firstPane.locator('[aria-label="Pane actions"]').click()
+    await win.waitForTimeout(300)
+    await t.shot('09-960-light-menu')
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(200)
+    await t.shot('10-960-light')
+  })
+
+  await t.step('screenshots at 1440px light', async () => {
+    await win.setViewportSize({ width: 1440, height: 900 })
+    await win.waitForTimeout(500)
+    const firstPane = t.pane(0)
+    await firstPane.locator('[aria-label="Pane actions"]').click()
+    await win.waitForTimeout(300)
+    await t.shot('11-1440-light-menu')
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(200)
+    await t.shot('12-1440-light')
+  })
+
+  await t.step('screenshots at 1440px dark', async () => {
+    // Switch back to a dark theme.
+    await win.keyboard.press('Meta+,')
+    await win.waitForSelector('[data-testid=settings-screen]', { timeout: 8000 })
+    await win.click('[data-testid=settings-nav-appearance]')
+    await win.waitForSelector('[data-testid=theme-dusk]', { timeout: 5000 })
+    await win.click('[data-testid=theme-dusk]')
+    await win.waitForTimeout(300)
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(500)
+    const firstPane = t.pane(0)
+    await firstPane.locator('[aria-label="Pane actions"]').click()
+    await win.waitForTimeout(300)
+    await t.shot('13-1440-dark-menu')
+    await win.keyboard.press('Escape')
+    await win.waitForTimeout(200)
+    await t.shot('14-1440-dark')
+  })
+
   return t.close()
 }
