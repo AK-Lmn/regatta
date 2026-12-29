@@ -2106,7 +2106,11 @@ export class Checkpoints {
   /** Resolves `work` only while the extra look has time left. The work itself may finish later; nobody waits for that. */
   private async within<T>(work: Promise<T>, until: number): Promise<T | null> {
     const left = until - performance.now()
-    if (left <= 0) return null
+    if (left <= 0) {
+      // It has begun, so its error must not go unhandled.
+      work.catch(() => undefined)
+      return null
+    }
     let timer: NodeJS.Timeout | undefined
     try {
       return await Promise.race([
