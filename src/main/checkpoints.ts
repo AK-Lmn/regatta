@@ -69,6 +69,8 @@ export interface CheckpointsDeps {
   gcAfterDrops?: number
   /** Failed and unprotected records kept per workspace (default 20). */
   maxFailedRecords?: number
+  /** The longest one look for changes in repositories inside the folder takes, all of them together (default 2 s). */
+  innerLookMs?: number
 }
 
 /** A problem the user can act on; the message is plain English. */
@@ -126,11 +128,18 @@ const TOO_BIG_REASON =
 /** Marks a store made for a pane that has had no step yet. The time it was changed is when a pane was last opened there. */
 const UNUSED_MARK = 'unused.txt'
 const UNUSED_MS = 7 * 24 * 60 * 60_000
-/** Folders that hold dependencies or build output; they are never snapshotted. */
-const SKIP_FOLDERS = ['node_modules', 'dist', 'build', '.next', 'target']
+/** Folders that hold dependencies or build output. They are snapshotted only when the project's git tracks files in them. */
+const DEPENDENCIES = 'node_modules'
+const OUTPUT_FOLDERS = ['dist', 'build', '.next', 'target']
+const SKIP_FOLDERS = [DEPENDENCIES, ...OUTPUT_FOLDERS]
 /** The id git gives a tree without files. */
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const MAX_SKIPPED_RECORDED = 100
+const OWN_REPOSITORY = 'a git repository of its own'
+/** A prompt waits for it. In this time a Mac gets through about 150,000 files. */
+const DEFAULT_INNER_LOOK_MS = 2000
+/** How `git ls-files -s` begins the line of such a repository. */
+const GITLINK = '160000 '
 const SKIPPED_KINDS: unknown[] = ['size', 'unreadable', 'repository', 'folder']
 /** Shadow repository attributes: store raw bytes whatever the project's .gitattributes asks for. */
 const RAW_ATTRIBUTES = '* -text -eol -filter -ident -working-tree-encoding\n'
@@ -155,6 +164,20 @@ const SHARED_REASON =
 interface LeftOut extends SkippedItem {
   kind: NonNullable<SkippedItem['kind']>
   state?: string
+  /** The commit a repository is at, as git records it. */
+  commit?: string
+}
+
+/** How long, and until what, to look for changes in the repositories inside a folder. */
+interface Look {
+  until: number
+  signal: AbortSignal
+}
+
+/** What git tracks in folders named like build output, and those folders. */
+interface Source {
+  folders: Set<string>
+  files: string[]
 }
 
 interface Tree {
@@ -917,6 +940,16 @@ async function writersOf(files: string[]): Promise<Set<string>> {
   return writers
 }
 
+/** What a look into a repository found: null is that it took too long. */
+const looked = (state: string | null): Pick<LeftOut, 'state' | 'unseen'> => (state === null ? { unseen: true } : { state })
+
+/** For a git that works on a repository of the project and not on the store. */
+function projectEnv(ctx: Ctx): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...ctx.env, GIT_NO_LAZY_FETCH: '1' }
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
+  return env
+}
+
 /** Escapes a path so it matches exactly one entry in an ignore file. */
 function excludePattern(p: string): string {
   let out = ''
@@ -1131,6 +1164,8 @@ export class Checkpoints {
   private packsTogether: Promise<boolean> | null = null
   /** Stores whose snapshot took too long, and when (on the clock that never jumps) to try again. Infinity while a try runs. */
   private readonly tooBig = new Map<string, number>()
+  /** Repositories inside a folder that took too long to look into, and when to try again. */
+  private readonly slowInner = new Map<string, number>()
   /** Stores of folders with a file that its mode lets the user read and an access list does not. */
   private readonly careful = new Set<string>()
   /** Folders that are normally recorded in time and whose last snapshot was not. */
@@ -1160,6 +1195,7 @@ export class Checkpoints {
   private readonly retryDelayMs: number
   private readonly gcAfterDrops: number
   private readonly maxFailedRecords: number
+  private readonly innerLookMs: number
 
   constructor(private readonly deps: CheckpointsDeps) {
     this.maxSteps = deps.maxSteps ?? DEFAULT_MAX_STEPS
@@ -1168,6 +1204,7 @@ export class Checkpoints {
     this.retryDelayMs = deps.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS
     this.gcAfterDrops = deps.gcAfterDrops ?? DEFAULT_GC_AFTER_DROPS
     this.maxFailedRecords = deps.maxFailedRecords ?? MAX_FAILED_RECORDS
+    this.innerLookMs = deps.innerLookMs ?? DEFAULT_INNER_LOOK_MS
   }
 
   // ---- plumbing ----
@@ -1322,14 +1359,123 @@ export class Checkpoints {
     return (await this.git(ctx, args, extra)).toString('utf8')
   }
 
-  /** The ignore rules that are the same for every snapshot. What one snapshot leaves out besides is not written here. */
-  private writeExclude(ctx: Ctx): void {
-    const lines = ['# Regatta checkpoint rules', ...SKIP_FOLDERS.map((n) => `${n}/`)]
+  /** The ignore rules. What one snapshot leaves out besides is not written here. */
+  private writeExclude(ctx: Ctx, source: Set<string>): void {
+    const lines = ['# Regatta checkpoint rules', ...SKIP_FOLDERS.map((n) => `${n}/`), ...[...source].map((path) => `!${excludePattern(path)}`)]
     if (isInside(ctx.root, ctx.base)) {
       const rel = relative(ctx.root, ctx.base).split(sep).join('/')
       if (rel) lines.push(`/${rel}/`)
     }
     writeShared(join(ctx.gitDir, 'info', 'exclude'), `${lines.join('\n')}\n`)
+  }
+
+  /** Asks `git rev-parse` of the project's own repository. No lines without a repository, or without what was asked for. */
+  private async askProject(ctx: Ctx, ...args: string[]): Promise<string[]> {
+    try {
+      const out = await runGit(['-c', 'core.fsmonitor=false', 'rev-parse', ...args], 'rev-parse', { cwd: ctx.root, env: projectEnv(ctx), timeoutMs: this.gitTimeoutMs })
+      return out.toString('utf8').split('\n')
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * The folders named like build output in which the project's git tracks files, so they hold source: `src/build/`, or the
+   * `dist/` of a GitHub Action. As in `packedInProject` its index is only read as a list of names. A sparse one only its own
+   * repository can read, and `--sparse` keeps git from making a full one of it.
+   */
+  private async sourceFolders(ctx: Ctx): Promise<Source> {
+    const source: Source = { folders: new Set(), files: [] }
+    const [prefix, path] = await this.askProject(ctx, '--show-prefix', '--git-path', 'index')
+    const index = resolve(ctx.root, path ?? '')
+    if (!path || !existsSync(index)) return source
+    const list = ['ls-files', '-z', '-c', '-i', '--full-name', ...OUTPUT_FOLDERS.flatMap((name) => ['-x', `${name}/`])]
+    let listing: Buffer
+    try {
+      listing = isSparseIndex(index)
+        ? await runGit(['-c', 'core.fsmonitor=false', ...list, '--sparse'], 'ls-files', { cwd: ctx.root, env: projectEnv(ctx), timeoutMs: this.gitTimeoutMs })
+        : await this.git(ctx, list, { env: { GIT_INDEX_FILE: index } })
+    } catch (err) {
+      if (err instanceof GitTimeoutError || err instanceof GitStoppedError) throw err
+      this.log(`Could not read which files the repository of ${ctx.root} tracks`, err)
+      return source
+    }
+    for (const file of listing.toString('utf8').split('\0')) {
+      if (!file.startsWith(prefix!)) continue
+      const names = file.slice(prefix!.length).split('/').slice(0, -1)
+      // An ignore file has one rule on each line.
+      if (file.includes('\n') || names.includes(DEPENDENCIES)) continue
+      source.files.push(file.slice(prefix!.length))
+      names.forEach((name, i) => {
+        if (OUTPUT_FOLDERS.includes(name)) source.folders.add(`${names.slice(0, i + 1).join('/')}/`)
+      })
+    }
+    return source
+  }
+
+  /**
+   * Tracked source goes in by name as well, since the project's ignore files come before the rules of the store: many list
+   * `dist/` or `build/` and track a few files there all the same.
+   */
+  private async addSource(ctx: Ctx, source: Source, careful: boolean, skipped: LeftOut[]): Promise<void> {
+    const out = new Set(skipped.map((s) => s.path))
+    const names: string[] = []
+    // Git takes none of the names when one of them is behind a link, for example `dist/lib/a.js` where `lib` is a link now.
+    const links = new Map<string, boolean>([['.', false]])
+    const behindLink = (path: string): boolean => {
+      const dir = dirname(path)
+      const known = links.get(dir) ?? (behindLink(dir) || lstatSync(join(ctx.root, dir)).isSymbolicLink())
+      links.set(dir, known)
+      return known
+    }
+    let turn = performance.now()
+    for (const path of source.files) {
+      if (out.has(path)) continue
+      if (performance.now() - turn > TURN_MS) {
+        await new Promise((resolve) => setImmediate(resolve))
+        turn = performance.now()
+      }
+      const file = join(ctx.root, path)
+      let st: Stats
+      try {
+        st = lstatSync(file)
+        if (behindLink(path)) continue
+      } catch {
+        continue // gone, or in a folder that cannot be opened
+      }
+      if (st.isSymbolicLink()) names.push(path)
+      if (!st.isFile()) continue
+      if (st.size > this.maxFileBytes) skipped.push({ path, reason: this.tooLarge(), kind: 'size', state: stateOf(st) })
+      else if (!this.canRead(file, st, careful)) skipped.push({ path, reason: 'cannot be read', kind: 'unreadable', state: stateOf(st) })
+      else names.push(path)
+    }
+    if (names.length === 0) return
+    try {
+      // One that is in the index and did not change is not read again.
+      const cfg = names.length >= PACK_FROM_FILES ? PACK_CFG : []
+      await this.git(ctx, ['update-index', '--add', '--remove', '--replace', '-z', '--stdin'], { cfg, input: `${names.join('\0')}\0` })
+    } catch (err) {
+      if (err instanceof GitTimeoutError || err instanceof GitStoppedError || err instanceof GitKilledError) throw err
+      // For example a folder that became a link just now. It changed nothing, and the rest of the snapshot is complete.
+      this.log(`Could not add the source in the build folders of ${ctx.root}`, err)
+    }
+  }
+
+  private tooLarge(): string {
+    const mb = Math.max(1, Math.round(this.maxFileBytes / (1024 * 1024)))
+    return this.maxFileBytes >= 1024 * 1024 ? `larger than ${mb} MB` : `larger than ${this.maxFileBytes} bytes`
+  }
+
+  /** Without `careful` a file of the user counts as readable when its mode says so. An access list can still forbid it. */
+  private canRead(file: string, st: Stats, careful: boolean): boolean {
+    // Asking the system takes 40 microseconds a file on a Mac, five times as long as the `lstat`.
+    if (!careful && st.uid === process.getuid?.() && (st.mode & 0o400) !== 0) return true
+    try {
+      accessSync(file, fsConstants.R_OK)
+      return true
+    } catch {
+      return false
+    }
   }
 
   /** A second window of Regatta can be setting up the same store at this moment; git then fails on what is half there. */
@@ -1359,7 +1505,6 @@ export class Checkpoints {
     }
     mkdirSync(join(ctx.gitDir, 'info'), { recursive: true })
     writeShared(join(ctx.gitDir, 'info', 'attributes'), RAW_ATTRIBUTES)
-    this.writeExclude(ctx)
     // Objects, refs and the index are flushed to disk as git writes them (survives power loss).
     let config = ''
     try {
@@ -1672,17 +1817,7 @@ export class Checkpoints {
    */
   private async packedInProject(ctx: Ctx, files: Map<string, number>, git: StoreGit): Promise<Packed> {
     const none: Packed = { files: new Map(), folders: [], env: {} }
-    const env = { ...ctx.env }
-    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
-    const ask = async (...args: string[]): Promise<string[]> => {
-      try {
-        const out = await runGit(['-c', 'core.fsmonitor=false', 'rev-parse', ...args], 'rev-parse', { cwd: ctx.root, env, timeoutMs: this.gitTimeoutMs })
-        return out.toString('utf8').split('\n')
-      } catch {
-        return [] // no repository, or no commit
-      }
-    }
-    const where = await ask('--show-prefix', '--git-path', 'index', '--git-path', 'objects')
+    const where = await this.askProject(ctx, '--show-prefix', '--git-path', 'index', '--git-path', 'objects')
     if (where.length !== 4) return none
     const [prefix, index, objects] = [where[0]!, resolve(ctx.root, where[1]!), resolve(ctx.root, where[2]!)]
     // The list of object folders is separated by colons.
@@ -1701,7 +1836,7 @@ export class Checkpoints {
         if (files.has(path)) found.files.set(path, id)
       }
       if (found.files.size < PACK_FROM_FILES) return none
-      const [commit] = await ask('--verify', '--quiet', 'HEAD')
+      const [commit] = await this.askProject(ctx, '--verify', '--quiet', 'HEAD')
       const tree = commit && HEX.test(commit) ? await this.treeAt(git, `${commit}:${prefix.replace(/\/$/, '')}`, theirs) : null
       if (tree) {
         const folders = await git(['ls-tree', '-r', '-d', '-z', tree], { env: theirs })
@@ -1775,33 +1910,87 @@ export class Checkpoints {
   private async isEmptyRepository(ctx: Ctx, dir: string): Promise<boolean> {
     const at = join(ctx.root, dir)
     if (!existsSync(join(at, '.git'))) return false
-    const env = { ...ctx.env }
-    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
+    const env = projectEnv(ctx)
     return runGit(['-C', at, 'rev-parse', '--verify', '--quiet', 'HEAD'], 'rev-parse', { cwd: at, env, timeoutMs: this.gitTimeoutMs }).then(
       () => false,
       () => true
     )
   }
 
-  /** The files of a repository without a commit, as one value that changes when one of them does. */
-  private async repositoryState(ctx: Ctx, dir: string): Promise<string> {
+  /**
+   * Of a repository inside the folder git records which commit it is at, and none of its files. So it counts as left out,
+   * with that commit and the state of its files, which tell later whether a step changed something in it.
+   */
+  private async innerRepositories(ctx: Ctx, stop?: AbortSignal): Promise<LeftOut[]> {
+    const index = await this.git(ctx, ['ls-files', '-s', '-z'])
+    const found: { path: string; commit: string }[] = []
+    for (let at = index.indexOf(GITLINK); at >= 0; at = index.indexOf(GITLINK, at + 1)) {
+      if (at > 0 && index[at - 1] !== 0) continue
+      const [info, path] = index.toString('utf8', at + GITLINK.length, index.indexOf(0, at)).split(/\t(.*)/s) as [string, string]
+      found.push({ path: `${path}/`, commit: info })
+    }
+    return this.lookInto(ctx, found, stop)
+  }
+
+  /** Their time begins here: how long the project's own files took says nothing about them. */
+  private lookInto(ctx: Ctx, dirs: { path: string; commit?: string; reason?: string }[], stop?: AbortSignal): Promise<LeftOut[]> {
+    const look = this.look(stop)
+    const slots = new Slots(STORE_JOBS)
+    return Promise.all(
+      dirs.map(async (dir): Promise<LeftOut> => {
+        const state = await slots.run(() => false, () => this.repositoryState(ctx, dir.path, look))
+        return { reason: OWN_REPOSITORY, ...dir, kind: 'repository', ...looked(state) }
+      })
+    )
+  }
+
+  private look(stop?: AbortSignal): Look {
+    return { until: performance.now() + this.innerLookMs, signal: this.stopSignal(stop) }
+  }
+
+  /** The files of a repository inside the folder, as one value that changes when one of them does. Null when that takes too long. */
+  private async repositoryState(ctx: Ctx, dir: string, look: Look): Promise<string | null> {
     const at = join(ctx.root, dir)
-    const env = { ...ctx.env }
-    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
+    const began = performance.now()
+    if (began >= look.until || began < (this.slowInner.get(at) ?? 0)) return null
+    const giveUp = (): null => {
+      // Not one that only came behind another. The next prompts do not wait for it again.
+      if (performance.now() - began >= this.innerLookMs / 2) this.slowInner.set(at, performance.now() + TOO_BIG_RETRY_MS)
+      return null
+    }
+    const env = projectEnv(ctx)
     const args = ['-c', 'core.fsmonitor=false', '-C', at, 'ls-files', '-z', '-c', '-o', '--exclude-standard']
     let listing: string
     try {
-      listing = (await runGit(args, 'ls-files', { cwd: at, env, timeoutMs: this.gitTimeoutMs })).toString('utf8')
-    } catch {
-      // Not known, so it counts as changed: better one note too many.
-      return randomBytes(8).toString('hex')
+      listing = (await runGit(args, 'ls-files', { cwd: at, env, timeoutMs: Math.max(1, look.until - began), signal: look.signal })).toString('utf8')
+    } catch (err) {
+      if (err instanceof GitStoppedError) throw err
+      if (err instanceof GitTimeoutError) return giveUp()
+      // For example a link to a repository that was removed. The same at every turn, or each one would count as a change.
+      return `unreadable ${this.fileState(at)}`
     }
     const hash = createHash('sha1')
-    let n = 0
+    let turn = performance.now()
     for (const name of listing.split('\0')) {
       if (!name) continue
-      if (++n % 2000 === 0) await new Promise((resolve) => setImmediate(resolve))
-      hash.update(`${name}\0${this.fileState(join(at, name))}\0`)
+      const now = performance.now()
+      if (now >= look.until) return giveUp()
+      if (now - turn > TURN_MS) {
+        await new Promise((resolve) => setImmediate(resolve))
+        if (look.signal.aborted) throw new GitStoppedError('looking for changes was stopped')
+        turn = performance.now()
+      }
+      let st: Stats | undefined
+      try {
+        st = lstatSync(join(at, name))
+      } catch {
+        // gone, or in a folder that cannot be opened
+      }
+      // A repository inside this one, for example a submodule of a submodule.
+      const inner = st?.isDirectory() && existsSync(join(at, name, '.git'))
+      const state = inner ? await this.repositoryState(ctx, join(dir, name), look) : st ? stateOf(st) : 'gone'
+      if (state === null) return giveUp()
+      hash.update(`${name}\0${state}\0`)
     }
     return hash.digest('hex')
   }
@@ -1818,17 +2007,19 @@ export class Checkpoints {
   private async leftOutBy(ctx: Ctx, before: LeftOut[], after: LeftOut[]): Promise<{ skipped: SkippedItem[]; changed: number }> {
     const start = new Map(before.map((s) => [s.path, s]))
     const items = new Map<string, SkippedItem>()
-    const add = (item: LeftOut, changed: boolean): void => {
-      items.set(item.path, { path: item.path, reason: item.reason, kind: item.kind, ...(changed ? { changed } : {}) })
+    const add = (item: LeftOut, was: Pick<LeftOut, 'state' | 'commit' | 'unseen'> | undefined): void => {
+      const unseen = item.unseen || was?.unseen
+      const changed = item.kind !== 'folder' && (!was || item.commit !== was.commit || (!unseen && item.state !== was.state))
+      items.set(item.path, { path: item.path, reason: item.reason, kind: item.kind, ...(changed ? { changed } : unseen ? { unseen } : {}) })
     }
-    for (const item of after) add(item, item.kind !== 'folder' && item.state !== start.get(item.path)?.state)
+    for (const item of after) add(item, start.get(item.path))
+    const look = this.look()
     for (const item of before) {
       if (items.has(item.path)) continue
-      if (item.kind === 'folder') add(item, false)
-      else add(item, item.state !== (item.kind === 'repository' ? await this.repositoryState(ctx, item.path) : this.fileState(join(ctx.root, item.path))))
+      add(item, item.kind === 'repository' ? looked(await this.repositoryState(ctx, item.path, look)) : { state: this.fileState(join(ctx.root, item.path)) })
     }
     const order: SkippedItem['kind'][] = ['unreadable', 'repository', 'size', 'folder']
-    const rank = (s: SkippedItem): number => (s.changed ? 0 : order.length) + order.indexOf(s.kind)
+    const rank = (s: SkippedItem): number => (s.changed ? 0 : s.unseen ? 1 : 2) * order.length + order.indexOf(s.kind)
     const skipped = [...items.values()].sort((a, b) => rank(a) - rank(b))
     return { skipped, changed: skipped.filter((s) => s.changed).length }
   }
@@ -1837,19 +2028,16 @@ export class Checkpoints {
    * What git could not or should not store leaves the index and the snapshot: files over the size limit, files that
    * cannot be read, repositories without a commit. Returns what was skipped, how many files are new or changed, and how
    * many the folder holds at the least: those that are new or changed, or those the index knows and git found unchanged.
-   * `files` has the new or changed ones with their sizes. Without `careful` a file of the user counts as readable when its
-   * mode says so. An access list can still forbid it.
+   * `files` has the new or changed ones with their sizes.
    */
-  private async skipOversize(ctx: Ctx, careful: boolean): Promise<{ skipped: LeftOut[]; excludes: string[]; changed: number; atLeast: number; files: Map<string, number> }> {
+  private async skipOversize(ctx: Ctx, careful: boolean, stop?: AbortSignal): Promise<{ skipped: LeftOut[]; excludes: string[]; changed: number; atLeast: number; files: Map<string, number> }> {
     const known = indexEntries(join(ctx.shadowDir, 'index'))
     let there = 0
     const listing = await this.gitText(ctx, ['ls-files', '-z', '-m', '-o', '--exclude-standard'])
     const seen = new Set<string>()
-    const mb = Math.max(1, Math.round(this.maxFileBytes / (1024 * 1024)))
-    const tooLarge = this.maxFileBytes >= 1024 * 1024 ? `larger than ${mb} MB` : `larger than ${this.maxFileBytes} bytes`
     const big: LeftOut[] = []
     const unreadable: LeftOut[] = []
-    const empty: LeftOut[] = []
+    const empty: { path: string; reason: string }[] = []
     const files = new Map<string, number>()
     let turn = performance.now()
     for (const p of listing.split('\0')) {
@@ -1862,7 +2050,7 @@ export class Checkpoints {
       // The only folders git lists are repositories of their own.
       if (p.endsWith('/')) {
         if (!p.includes('\n') && (await this.isEmptyRepository(ctx, p))) {
-          empty.push({ path: p, reason: 'a git repository without a commit', kind: 'repository', state: await this.repositoryState(ctx, p) })
+          empty.push({ path: p, reason: 'a git repository without a commit' })
         } else there++
         continue
       }
@@ -1875,23 +2063,16 @@ export class Checkpoints {
       there++
       // A path with a newline cannot be written into an ignore file, so it is snapshotted as usual.
       if (!st.isFile() || p.includes('\n')) continue
-      if (st.size > this.maxFileBytes) big.push({ path: p, reason: tooLarge, kind: 'size', state: stateOf(st) })
-      else {
-        try {
-          // Asking the system takes 40 microseconds a file on a Mac, five times as long as the `lstat`.
-          if (careful || st.uid !== process.getuid?.() || (st.mode & 0o400) === 0) accessSync(join(ctx.root, p), fsConstants.R_OK)
-          files.set(p, st.size)
-        } catch {
-          unreadable.push({ path: p, reason: 'cannot be read', kind: 'unreadable', state: stateOf(st) })
-        }
-      }
+      if (st.size > this.maxFileBytes) big.push({ path: p, reason: this.tooLarge(), kind: 'size', state: stateOf(st) })
+      else if (this.canRead(join(ctx.root, p), st, careful)) files.set(p, st.size)
+      else unreadable.push({ path: p, reason: 'cannot be read', kind: 'unreadable', state: stateOf(st) })
     }
     const out = [...big, ...unreadable].map((s) => s.path)
     for (let i = 0; i < out.length; i += LS_TREE_CHUNK) {
       await this.git(ctx, ['rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', ...out.slice(i, i + LS_TREE_CHUNK)])
     }
     return {
-      skipped: [...big, ...unreadable, ...empty],
+      skipped: [...big, ...unreadable, ...(await this.lookInto(ctx, empty, stop))],
       excludes: [...out, ...empty.map((s) => s.path)].map(excludePattern),
       changed: seen.size - out.length - empty.length,
       atLeast: Math.max(there - out.length, known - seen.size),
@@ -1970,10 +2151,13 @@ export class Checkpoints {
 
   private async tryFolder(ctx: Ctx, careful: boolean, stop?: AbortSignal): Promise<Tree & { skipped: LeftOut[] }> {
     await this.ensureInit(ctx)
+    const source = await this.sourceFolders(ctx)
+    this.writeExclude(ctx, source.folders)
     await this.sweepPacks(ctx)
     this.sweepScratch(ctx)
-    const { skipped, excludes, changed, atLeast, files } = await this.skipOversize(ctx, careful)
+    const { skipped, excludes, changed, atLeast, files } = await this.skipOversize(ctx, careful, stop)
     for (const name of SKIP_FOLDERS) {
+      if (source.folders.has(`${name}/`)) continue
       try {
         if (lstatSync(join(ctx.root, name)).isDirectory()) skipped.push({ path: `${name}/`, reason: 'dependency or build folder, not checkpointed', kind: 'folder' })
       } catch {
@@ -1999,7 +2183,16 @@ export class Checkpoints {
       if (rules) rmSync(rules, { force: true })
     }
     if (stored) this.markTouched(ctx, since)
-    const done = many ? await this.writeManyTrees(ctx) : await this.writeTree(ctx, join(ctx.shadowDir, 'index'), [])
+    await this.addSource(ctx, source, careful, skipped)
+    // Side by side, since a prompt waits for both. Neither is left running when the other fails.
+    const [tree, inner] = await Promise.allSettled([
+      many ? this.writeManyTrees(ctx) : this.writeTree(ctx, join(ctx.shadowDir, 'index'), []),
+      this.innerRepositories(ctx, stop)
+    ])
+    if (tree.status === 'rejected') throw tree.reason
+    if (inner.status === 'rejected') throw inner.reason
+    const done = tree.value
+    skipped.push(...inner.value)
     // Rolling back to a snapshot that lost its files would delete them from the project. A file or two can go while
     // this runs, so only a tree that holds less than half of what is there counts as damaged.
     if (done.files * 2 < atLeast) {
@@ -2018,7 +2211,11 @@ export class Checkpoints {
       if (opening) {
         // Use the same index for ignored names, so rollback never deletes a file that was already there.
         const listing = await this.gitText(locked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'])
-        opening.unrecorded = new Set([...listing.split('\0').filter(Boolean), ...skipped.map((s) => s.path)])
+        const ignored = listing.split('\0').filter(Boolean)
+        opening.unrecorded = new Set([...ignored, ...skipped.map((s) => s.path)])
+        // A folder of several repositories often ignores each of them. Work in one counts all the same.
+        const own = ignored.filter((path) => path.endsWith('/') && existsSync(join(ctx.root, path, '.git')))
+        skipped.push(...(await this.lookInto(ctx, own.map((path) => ({ path })))))
       }
       return { sha, files, skipped }
     })
@@ -2111,8 +2308,9 @@ export class Checkpoints {
     if (Array.isArray(r['skipped'])) {
       for (const s of r['skipped'].slice(0, MAX_SKIPPED_RECORDED)) {
         if (typeof s === 'object' && s !== null && typeof (s as SkippedItem).path === 'string' && typeof (s as SkippedItem).reason === 'string') {
-          const { path, reason, kind, changed } = s as SkippedItem
-          skipped.push({ path, reason, ...(SKIPPED_KINDS.includes(kind) ? { kind } : {}), ...(changed === true ? { changed } : {}) })
+          const { path, reason, kind, changed, unseen } = s as SkippedItem
+          const known = changed === true ? { changed } : unseen === true ? { unseen } : {}
+          skipped.push({ path, reason, ...(SKIPPED_KINDS.includes(kind) ? { kind } : {}), ...known })
         }
       }
     }

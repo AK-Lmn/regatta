@@ -65,6 +65,15 @@ function FileRow({ file }: { file: RollbackFile | { path: string; added: number;
   )
 }
 
+/** What the checkpoint does not hold. Beside the question and the result too, or a roll back looks as if it took back everything. */
+function LeftOutLine({ note, testId, className }: { note: NonNullable<ReturnType<typeof leftOutNote>>; testId: string; className: string }): React.JSX.Element {
+  return (
+    <p data-testid={testId} className={cx('leading-relaxed [overflow-wrap:anywhere]', className, note.quiet ? 'text-muted' : 'text-st-waiting')}>
+      {note.text}
+    </p>
+  )
+}
+
 function StepRow({
   step,
   whole,
@@ -92,6 +101,7 @@ function StepRow({
 }): React.JSX.Element {
   const view = viewStep(step)
   const leftOut = leftOutNote(step)
+  const asking = confirming && (view.canRollback || view.canRetry)
   const [open, setOpen] = useState(false)
   const ask = useRef<HTMLButtonElement>(null)
   const planned = plan && !plan.refused ? planText(plan.files) : null
@@ -148,14 +158,7 @@ function StepRow({
           {view.partialNote}
         </p>
       )}
-      {leftOut && (
-        <p
-          data-testid="checkpoint-left-out"
-          className={cx('mt-2 text-[11.5px] leading-relaxed [overflow-wrap:anywhere]', leftOut.quiet ? 'text-muted' : 'text-st-waiting')}
-        >
-          {leftOut.text}
-        </p>
-      )}
+      {leftOut && !asking && <LeftOutLine note={leftOut} testId="checkpoint-left-out" className="mt-2 text-[11.5px]" />}
       {step.unsaved && (
         <p data-testid="checkpoint-unsaved" className="mt-2 text-[11.5px] leading-relaxed text-st-waiting">
           Not saved. Regatta keeps this step only until it closes.
@@ -193,7 +196,7 @@ function StepRow({
         </div>
       )}
 
-      {confirming && (view.canRollback || view.canRetry) && (
+      {asking && (
         <div role="group" aria-label="Roll back" className="mt-2 rounded-lg border border-line-strong bg-panel/60 p-2.5">
           <p role="status" data-testid="checkpoint-plan" className={cx('text-[12px] leading-relaxed [overflow-wrap:anywhere]', plan?.refused ? 'text-st-waiting' : 'text-muted')}>
             {plan?.refused ?? planned?.text ?? 'Checking the files…'}
@@ -203,6 +206,7 @@ function StepRow({
               {plan.unrecorded}
             </p>
           )}
+          {leftOut && <LeftOutLine note={leftOut} testId="checkpoint-plan-left-out" className="mt-1 text-[12px]" />}
           {planned && (
             <div className="mt-2 border-t border-line pt-1.5">
               {plan!.files.map((f) => (
@@ -234,12 +238,15 @@ function StepRow({
 
 function ResultCard({
   result,
+  leftOut,
   busy,
   onRedo,
   onRetry,
   onDeleteAll
 }: {
   result: RollbackResult
+  /** What the step changed that a roll back does not bring back. */
+  leftOut: ReturnType<typeof leftOutNote>
   busy: boolean
   onRedo: () => void
   onRetry: () => void
@@ -265,7 +272,7 @@ function ResultCard({
     )
   }
   return (
-    <div ref={card} tabIndex={-1} role="group" aria-label={[result.summary, result.unrecorded].filter(Boolean).join('. ')} data-testid="checkpoint-result" className="mb-1 outline-none rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
+    <div ref={card} tabIndex={-1} role="group" aria-label={[result.summary, result.unrecorded, leftOut?.text].filter(Boolean).join('. ')} data-testid="checkpoint-result" className="mb-1 outline-none rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
       <p className="text-[12.5px] font-medium text-fg">{result.summary}</p>
       {result.verified && <p className="mt-0.5 text-[11px] text-st-idle">Every rewound file was read back and matched.</p>}
       {result.unrecorded && (
@@ -273,6 +280,7 @@ function ResultCard({
           {result.unrecorded}
         </p>
       )}
+      {leftOut && <LeftOutLine note={leftOut} testId="checkpoint-result-left-out" className="mt-0.5 text-[11.5px]" />}
       <div className="mt-2 border-t border-line pt-1.5">
         {result.files.map((f) => (
           <FileRow key={f.path} file={f} />
@@ -382,6 +390,7 @@ export function CheckpointsPanel({ onClose }: { onClose: () => void }): React.JS
     }
   }
 
+  const undone = result && result.direction !== 'redo' ? steps.find((s) => s.id === result.stepId) : undefined
   const subtitle = session ? `${AGENTS[session.agent].name} in ${basename(session.cwd)}` : cwd && basename(cwd)
 
   return (
@@ -421,6 +430,7 @@ export function CheckpointsPanel({ onClose }: { onClose: () => void }): React.JS
           {result && (
             <ResultCard
               result={result}
+              leftOut={undone ? leftOutNote(undone) : null}
               busy={busy}
               onRedo={() => void doRedo(result.stepId)}
               onRetry={() => void (result.direction === 'redo' ? doRedo(result.stepId) : doRollback(result.stepId))}
