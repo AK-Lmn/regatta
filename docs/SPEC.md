@@ -67,7 +67,8 @@ accounts and subscriptions.
   live diff size, tokens where reported, and check results. Gates decide the winner: finished,
   changed something, required checks pass, no regressions against the baseline, and integrity (a
   lane that deletes or weakens tests is disqualified). Ties go to the faster lane. One click merges
-  the winner and cleans up the other worktrees and branches.
+  the winner and moves the worktrees to Regatta's trash. One that a program still uses stays, and so does a branch that
+  alone holds its last commit.
 - **Checkpoints:** before every agent step Regatta records the files the step will touch. Rolling
   back a step restores exactly those files, keeps anything the user edited since, and never moves
   HEAD, the index or branches. Redo is available right after. A project is recorded when its first

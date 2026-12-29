@@ -3002,7 +3002,7 @@ export class Checkpoints {
     return this.queueFor(this.newStoreOf(step)).enqueue(() => this.restore(step, dir, how))
   }
 
-  /** Up to 0.1.5 a folder had a store for each name it was opened with. Work in it waits for one queue, that of the store it has now. */
+  /** Up to 0.1.6 a folder had a store for each name it was opened with. Work in it waits for one queue, that of the store it has now. */
   private newStoreOf(step: StoredStep): string {
     try {
       return this.shadowDirFor(this.realBase(), onDisk(step.cwd))

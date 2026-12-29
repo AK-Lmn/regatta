@@ -177,7 +177,8 @@ function readSkillFile(file: string): FrontMatter | null {
         const idx = line.indexOf(':')
         if (idx === -1) continue
         const key = line.slice(0, idx).trim()
-        let value = line.slice(idx + 1).trim()
+        const rawValue = line.slice(idx + 1)
+        let value = rawValue.trim()
         const blockMatch = /^([>|])(?:[-+]?[1-9]?|[1-9]?[-+]?)$/.exec(value)
         if (blockMatch) {
           const style = blockMatch[1]
@@ -206,6 +207,10 @@ function readSkillFile(file: string): FrontMatter | null {
               value = value.slice(1, -1)
             }
           }
+        } else if ((key === 'name' || key === 'description') && !/^["']/.test(value)) {
+          const plain = parsePlainScalar(frontLines, i, stripPlainComment(rawValue))
+          value = plain.value
+          i = plain.end
         }
         if (key === 'name' || key === 'description') meta[key] = value
       }
@@ -216,6 +221,33 @@ function readSkillFile(file: string): FrontMatter | null {
   } catch {
     return null
   }
+}
+
+function stripPlainComment(text: string): string {
+  return text.replace(/[ \t]#.*$/, '').trim()
+}
+
+function parsePlainScalar(lines: string[], start: number, value: string): { value: string; end: number } {
+  let end = start
+  let blankLines = 0
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i]!
+    if (line.trim() === '') {
+      blankLines += 1
+      continue
+    }
+    if (!/^[ \t]/.test(line)) break
+    const text = stripPlainComment(line)
+    if (text === '') continue
+    // An empty key can introduce a nested value or a scalar with an explicit style.
+    if (value === '' && (/^["'|>]/.test(text) || /:(?:[ \t]|$)/.test(text) || /^-(?:[ \t]|$)/.test(text))) break
+
+    if (value !== '') value += blankLines === 0 ? ' ' : '\n'.repeat(blankLines)
+    value += text
+    end = i
+    blankLines = 0
+  }
+  return { value, end }
 }
 
 function parseBlockScalar(lines: string[], folded: boolean): string {
