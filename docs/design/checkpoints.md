@@ -135,18 +135,20 @@ Dependency and build folders (`node_modules`, `dist`, `build`, `.next`, `target`
 of a GitHub Action), it holds source and is recorded like any other, new files in it too. When the project also ignores the
 folder in a `.gitignore`, the files that git tracks are recorded, and others in it are not. `node_modules` stays out,
 tracked or not. Regatta asks for this at each snapshot, with a `git ls-files` that only reads the index of the project.
+Rules in the project's `.git/info/exclude` are not read, so what only they ignore there is recorded.
 
 **A git repository inside the folder.** Git records which commit it is at and none of its files. So a submodule, a clone or
 a linked worktree is in `skipped` as `inner/ (a git repository of its own)`, and marked when the step changed a file in it
 or its commit. Regatta lists its files with `git ls-files` and looks at their size and time; it never writes to its index,
 refs or stash, and never opens a file. A repository inside that one counts as part of it. Files that the inner repository
-ignores are not looked at. All of them together get 2 seconds, since a prompt waits for this: about 150,000 files on a Mac.
-One that takes longer is `unseen`: the step says that Regatta did not look for changes in it, only a new commit there still
-counts, and the next prompts do not try it again for 10 minutes. A turn that only worked in such a repository leaves no
-step. One that git cannot read, such as a link to a repository that is gone, counts as changed only when the link itself
-did. If the folder ignores the whole inner repository, it counts when it was there as the step began. One further down in an
-ignored folder is not looked for. A roll back leaves all of it as it is, and the panel says so on the step, in the question
-before the roll back and on the result.
+ignores are not looked at. All of them together get 2 seconds, and those that the folder ignores 2 more, since a prompt
+waits for this. In 2 seconds a Mac gets through about 150,000 files. One that takes longer is `unseen`: the step says that
+Regatta did not look for changes in it, only a new commit there still counts, and the next prompts do not try it again for
+10 minutes. A turn that only worked in such a repository leaves no step. One that git cannot read, such as a link to a
+repository that is gone, counts as changed only when the link itself did. If the folder ignores the whole inner repository,
+it counts when it was there as the step began. One further down in an ignored folder, in `node_modules` or in a build folder
+is not looked for, and neither is an ignored one that was made during the step. A roll back leaves all of it as it is, and
+the panel says so on the step, in the question before the roll back and on the result.
 
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
 in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
