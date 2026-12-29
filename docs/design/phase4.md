@@ -7,7 +7,8 @@ each CLI already records on this computer and never calls a provider's API itsel
 
 - **Detect:** the status engine watches each pane's screen for usage limit messages, for example
   "usage limit reached", "You've hit your session limit", "rate limit exceeded", with an optional reset
-  time ("resets 6:30pm", "try again in 2h 10m"). The session goes to `waiting` with the reason
+  time ("resets 6:30pm", "try again in 2h 10m"). When Gemini CLI's tall limit frame ends the screen,
+  the whole frame is read. The session goes to `waiting` with the reason
   "Hit its usage limit (resets 6:30 PM)".
 - **Card** in the pane: "Claude Code hit its usage limit. It resets at 6:30 PM." with two choices:
   - "Resume at 6:30 PM": when the time comes, type `continue` and Enter into the pane (a timer that
