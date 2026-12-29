@@ -202,13 +202,15 @@ export class SessionManager {
     return this.sessions.get(id)?.info
   }
 
-  async create(opts: CreateSessionOptions, root = this.deps.workspaceRoot()): Promise<SessionInfo> {
+  async create(opts: CreateSessionOptions, project?: string): Promise<SessionInfo> {
     if (this.disposed) throw new Error('Regatta is quitting, so no new pane was started.')
     const agent = this.deps.agents().find((a) => a.kind === opts.agent)
     if (!agent) throw new Error(`Unknown agent: ${opts.agent}`)
     if (!agent.installed || !agent.path) throw new Error(`${agent.name} is not installed (could not find "${agent.command}" on PATH)`)
 
     const id = randomUUID().slice(0, 8)
+    // A pane with a folder of its own does not need the project, which may be gone.
+    const root = opts.cwd && !opts.isolate ? opts.cwd : (project ?? this.deps.workspaceRoot())
     let cwd = opts.cwd || root
     let worktree: WorktreeInfo | null = null
     if (opts.isolate) {

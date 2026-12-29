@@ -220,7 +220,7 @@ else if (!isFirst) {
   const settings = new SettingsStore(app.getPath('userData'))
   const defaultRoot = process.env['REGATTA_CWD'] || app.getPath('home')
   if (process.env['REGATTA_CWD']) settings.setWorkspace(process.env['REGATTA_CWD'])
-  const root = (): string => settings.workspace(defaultRoot).root
+  const root = (): string => settings.root(defaultRoot)
 
   // The theme is known already: without it a light window would open dark.
   handle('prefs:get', () => settings.prefs())
@@ -508,7 +508,7 @@ else if (!isFirst) {
   const gitCwd = (cwd: string | null): string => {
     if (!cwd) return root()
     const target = resolve(cwd)
-    if (target === resolve(root()) || s.list().some((x) => resolve(x.cwd) === target)) return target
+    if (s.list().some((x) => resolve(x.cwd) === target) || target === resolve(root())) return target
     throw new Error('The Git panel only opens the project folder or a folder a pane runs in')
   }
   // The Git panel and git-ops run git with this empty folder as its hooks folder, so a hook added
@@ -722,6 +722,7 @@ else if (!isFirst) {
   const schedules = new ScheduleEngine({
     dataDir: app.getPath('userData'),
     runCrew: async (teammateId, prompt) => {
+      settings.root(defaultRoot, true)
       const mate = chat.teammates().find((t) => t.id === teammateId)
       if (!mate) throw new Error('That crew member no longer exists.')
       const conversation = chat.create({ agent: mate.agent, teammateId })
@@ -729,7 +730,10 @@ else if (!isFirst) {
       void chat.send(conversation.id, prompt).catch(() => undefined)
       return { conversationId: conversation.id }
     },
-    runFlow: async (flowId) => ({ flowRunId: (await flows.run(flowId)).id }),
+    runFlow: async (flowId) => {
+      settings.root(defaultRoot, true)
+      return { flowRunId: (await flows.run(flowId)).id }
+    },
     emit: (list) => send('schedules:changed', list)
   })
   schedules.start()
