@@ -407,12 +407,26 @@ function parseResetsAt(text: string, now: number): number | null {
   return parseDelay(text, now)
 }
 
+/** The last row of a dialog in a round frame, and the first. */
+const FRAME_END = /^\s*╰─+╯\s*$/u
+const FRAME_START = /^\s*╭─+╮\s*$/u
+
+/**
+ * The rows a limit message is looked for in: the last ones, or the whole dialog when one in a frame ends the screen.
+ * The usage limit choice of Gemini CLI 0.74.1 (components/ProQuotaDialog.tsx) is taller than the tail, and its message
+ * stands at the top. Rows above the dialog are not read, so an older message does not count again.
+ */
+function limitRows(screen: string): string[] {
+  const filled = screen.split('\n').filter((line) => line.trim().length > 0)
+  const end = filled.findLastIndex((line) => FRAME_END.test(line))
+  const start = filled.slice(0, end + 1).findLastIndex((line) => FRAME_START.test(line))
+  const ends = end !== -1 && start !== -1 && end >= filled.length - 3
+  return filled.slice(ends ? Math.max(0, Math.min(start, filled.length - TAIL_LINES)) : -TAIL_LINES)
+}
+
 /** Finds a usage limit message in the visible screen text. Pure, unit tested. */
 export function detectLimit(screen: string, now: number): LimitInfo | null {
-  const tail = screen
-    .split('\n')
-    .filter((line) => line.trim().length > 0)
-    .slice(-TAIL_LINES)
+  const tail = limitRows(screen)
   for (let i = tail.length - 1; i >= 0; i--) {
     const line = tail[i]!
     if (!isLimitLine(line)) continue
