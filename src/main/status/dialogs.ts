@@ -13,6 +13,7 @@
 //   Aider 0.86.2         aider/io.py, confirm_ask
 
 import type { AgentKind } from '../../shared/types'
+import { inputBoxOpen } from './input-box'
 
 export interface Dialog {
   /** Short reason shown to the user. */
@@ -71,6 +72,27 @@ function geminiQuestion(rows: string[]): boolean {
 /** Qwen shows this frame of its spinner, standing still, while it waits. A narrow pane cuts the words. */
 const QWEN_WAITS = /^\s*⠏ (Waiting for user c[a-z]*)(?:\.{1,3}|…)?\s*$/u
 const qwenWaits = (row: string): boolean => 'Waiting for user confirmation'.startsWith(QWEN_WAITS.exec(row)?.[1] ?? '-')
+const QWEN_QUEUE_HINT = /^\s*Ctrl\+Q to queue · ↑ to edit queued messages\s*$/u
+const QWEN_QUEUE_OVERFLOW = /^\s*\.\.\. \(\+\d+ more\)\s*$/u
+const QWEN_MCP_QUESTION = /^\s*Allow execution of MCP tool .+ from server .+\?\s*$/u
+
+/** Qwen can draw up to three queued messages and two queue markers after the waiting row. */
+function qwenQueuedDialog(rows: string[]): string[] | null {
+  let end = rows.length
+  if (QWEN_QUEUE_HINT.test(rows[end - 1] ?? '')) end--
+  if (QWEN_QUEUE_OVERFLOW.test(rows[end - 1] ?? '')) end--
+  for (let i = end - 2; i >= Math.max(0, end - 4); i--) {
+    if (!qwenWaits(rows[i]!)) continue
+    const below = rows.slice(i + 1, end)
+    if (below.some((row) => FRAME.test(row) || /^\s*>\s*$/.test(row)) || inputBoxOpen('qwen', below)) return null
+    // The choices identify an open confirmation even when the composer is hidden.
+    const above = rows.slice(0, i)
+    if (above.some((row) => QWEN_MCP_QUESTION.test(row)) && confirmation(above)) {
+      return rows.slice(0, i + 1).slice(-8)
+    }
+  }
+  return null
+}
 
 const CODEX_CONFIRM = /^\s*Press \S+ to confirm or \S+ to (?:cancel|go back)(?: or \S+ to open thread)?\s*$/
 const CODEX_TIP =
@@ -141,9 +163,13 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
       if (confirmation(rows)) label = PERMISSION
       else if (geminiQuestion(rows)) label = QUESTION
       break
-    case 'qwen':
-      if (qwenWaits(last) || confirmation(rows)) label = PERMISSION
+    case 'qwen': {
+      const queued = qwenQueuedDialog(rows)
+      if (queued) rows = queued
+      else rows = rows.slice(-8)
+      if (queued || qwenWaits(last) || confirmation(rows)) label = PERMISSION
       break
+    }
     case 'opencode': {
       // Only this one row: its input box has more of them, before its lower edge is drawn.
       // The caller gives a fixed number of rows, so the same question has the same rows with and without it.
