@@ -192,7 +192,7 @@ async function interactiveWork(task) {
       await sleep(120)
     }
   }
-  out(`\r\x1b[2K\x1b[32m✓\x1b[0m Finished "${task}". 21 tests pass.\r\n\r\n> `)
+  out(`\r\x1b[2K\x1b[32m✓\x1b[0m Finished "${task}". 21 tests pass.\r\n\r\n`)
   busy = false
 }
 
@@ -209,7 +209,7 @@ if (parsed.headless) {
   })
 } else {
   out('\x1b[1;36mTest Agent\x1b[0m 1.0  \x1b[2m(no AI, for trying Regatta)\x1b[0m\r\n')
-  out('Type a task. Try \x1b[1mask\x1b[0m for a question, \x1b[1mquit\x1b[0m to exit.\r\n\r\n> ')
+  out('Type a task. Try \x1b[1mask\x1b[0m for a question, \x1b[1mquit\x1b[0m to exit.\r\n\r\n')
 
   // Real agent TUIs take a multi-line input as one piece, keep it on screen, and switch bracketed
   // paste on when their input is ready; Regatta waits for that switch before sending a brief into
@@ -220,6 +220,13 @@ if (parsed.headless) {
   process.stdin.setRawMode(true)
   process.stdin.on('data', (chunk) => flattened.write(chunk.toString().replace(/\n/g, ' ')))
   const rl = readline.createInterface({ input: flattened, output: process.stdout, terminal: true, prompt: '' })
+
+  // Readline redraws the current prompt on resize. A prompt printed by hand would disappear.
+  function prompt(text = '> ') {
+    rl.setPrompt(text)
+    rl.prompt()
+  }
+  prompt()
   out('\x1b[?2004h')
 
   rl.on('line', async (line) => {
@@ -230,25 +237,26 @@ if (parsed.headless) {
       process.exit(3)
     }
     if (text === 'limit') {
-      out("\r\nYou've hit your usage limit. It resets 11:58pm\r\n\r\n> ")
+      out("\r\nYou've hit your usage limit. It resets 11:58pm\r\n\r\n")
+      prompt()
       return
     }
     if (busy) return
+    let task = text
     if (awaitingAnswer) {
       awaitingAnswer = false
       out(text.toLowerCase().startsWith('y') ? 'Overwriting package.json.\r\n' : 'Leaving package.json alone.\r\n')
-      await interactiveWork('update package.json')
-      return
-    }
-    if (text === 'ask') {
+      task = 'update package.json'
+    } else if (text === 'ask') {
       awaitingAnswer = true
-      out('Overwrite package.json? (y/n) ')
+      prompt('Overwrite package.json? (y/n) ')
+      return
+    } else if (!text) {
+      prompt()
       return
     }
-    if (!text) {
-      out('> ')
-      return
-    }
-    await interactiveWork(text)
+    rl.setPrompt('')
+    await interactiveWork(task)
+    prompt()
   })
 }
