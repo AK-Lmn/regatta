@@ -20,6 +20,11 @@ const execFile = promisify(execFileCb)
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'nu', 'pwsh'])
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
+/**
+ * macOS hands over long output in reads of 1024 bytes, less up to 3 bytes of a split character. More follows such a
+ * read, so it keeps to the timer: sent alone, it would show a half drawn screen.
+ */
+const PART_BYTES = 1021
 const SCREEN_MS = 120
 /** The most of the last prompt that is kept, for the brief an agent gets when it takes the work over. */
 const MAX_PROMPT = 16 * 1024
@@ -67,6 +72,8 @@ interface Session {
   outputEnd: number
   pending: string
   flushTimer: NodeJS.Timeout | null
+  /** The user sent input, so what the agent prints next goes to the window without waiting for the timer. */
+  awaitingEcho: boolean
   screenTimer: NodeJS.Timeout | null
   /** What the user is typing on the current line, and the last line they submitted that reached the agent. */
   typed: string
@@ -242,6 +249,7 @@ export class SessionManager {
       outputEnd: 0,
       pending: '',
       flushTimer: null,
+      awaitingEcho: false,
       screenTimer: null,
       typed: '',
       heldKey: { text: '', at: 0 },
@@ -330,7 +338,10 @@ export class SessionManager {
       }, SCREEN_MS)
     }
     session.pending += data
-    if (!session.flushTimer) session.flushTimer = setTimeout(() => this.flush(session), FLUSH_MS)
+    if (session.awaitingEcho && Buffer.byteLength(data) < PART_BYTES) {
+      session.awaitingEcho = false
+      this.flush(session)
+    } else if (!session.flushTimer) session.flushTimer = setTimeout(() => this.flush(session), FLUSH_MS)
   }
 
   private analyzeScreen(session: Session): void {
@@ -581,6 +592,7 @@ export class SessionManager {
       }
       s.stepFor = null
     }
+    if (job.fromUser && !isTerminalReport(job.data)) s.awaitingEcho = true
     s.pty.write(job.data)
     if (job.fromUser && job.submit) this.onUserSubmit?.(s.info.id, job.submitted, job.edited)
     this.applyStatus(s, s.tracker.onInput(job.data, job.submit))

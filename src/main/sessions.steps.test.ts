@@ -1,7 +1,7 @@
 // Tests for how SessionManager drives checkpoint steps: the opening snapshot comes before submitted input
 // reaches the agent (finding 8), and Claude Code steps follow hook events, not status changes (finding 16).
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { DetectedAgent } from '../shared/types'
 
 interface FakePty {
@@ -72,6 +72,7 @@ const managers: InstanceType<typeof SessionManager>[] = []
 function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | void, stepCeilingMs?: number, quietAfterSec = 60) {
   const calls: string[] = []
   const drafts: boolean[] = []
+  const output: unknown[] = []
   const steps = {
     prepare: vi.fn(),
     release: vi.fn(),
@@ -91,6 +92,7 @@ function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | 
     hooks: { claudeSettings: () => '{}', codexArgs: () => [] } as never,
     workspaceRoot: () => '/tmp',
     emit: (channel, payload) => {
+      if (channel === 'session:data') output.push(payload)
       if (channel === 'session:draft') drafts.push((payload as { draft: boolean }).draft)
     },
     quietAfterSec: () => quietAfterSec,
@@ -101,7 +103,7 @@ function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | 
     ...(stepCeilingMs ? { stepCeilingMs } : {})
   })
   managers.push(manager)
-  return { manager, steps, calls, drafts }
+  return { manager, steps, calls, drafts, output }
 }
 
 afterEach(() => {
@@ -205,6 +207,96 @@ describe('multiline paste', () => {
     expect(manager.lastPrompt(id)).toBe('prefix one\ntwo\nthree!')
     expect(steps.start).toHaveBeenCalledTimes(1)
     expect(ptys[0]!.write).toHaveBeenCalledWith(data)
+  })
+})
+
+describe('output for the window', () => {
+  beforeEach(() => void vi.useFakeTimers())
+  afterEach(() => void vi.useRealTimers())
+
+  async function pane(manager: ReturnType<typeof setup>['manager']) {
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    return { id, pty: ptys.at(-1)! }
+  }
+
+  it('sends what follows a key at once, with the output before it, and then collects again', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    pty.data('log\r\n')
+    manager.write(id, 'a')
+    expect(output).toEqual([])
+    pty.data('a')
+    expect(output).toEqual([{ id, data: 'log\r\na', end: 6 }])
+    pty.data('b')
+    pty.data('c')
+    expect(output).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(8)
+    expect(output.slice(1)).toEqual([{ id, data: 'bc', end: 8 }])
+    expect(manager.snapshot(id)).toEqual({ data: 'log\r\nabc', end: 8 })
+  })
+
+  it('keeps a long redraw after a key in one piece and sends it at its end', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    // Reads of 1024 bytes, the first without the start of a character that was split.
+    pty.data('─'.repeat(341))
+    pty.data('─'.repeat(341) + 'xx')
+    expect(output).toEqual([])
+    pty.data('> a')
+    expect(output).toEqual([{ id, data: '─'.repeat(682) + 'xx> a', end: 687 }])
+    await vi.advanceTimersByTimeAsync(50)
+    expect(output).toHaveLength(1)
+  })
+
+  it('does not wait past the timer when a long redraw ends with a full read', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    pty.data('x'.repeat(1024))
+    await vi.advanceTimersByTimeAsync(8)
+    expect(output).toEqual([{ id, data: 'x'.repeat(1024), end: 1024 }])
+  })
+
+  it('leaves the timer of other panes and of the replies of a terminal alone', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const a = await pane(manager)
+    const b = await pane(manager)
+    b.pty.data('b')
+    await vi.advanceTimersByTimeAsync(5)
+    manager.write(a.id, 'x')
+    b.pty.data('b')
+    a.pty.data('x')
+    expect(output).toEqual([{ id: a.id, data: 'x', end: 1 }])
+    manager.write(a.id, '\x1b[1;1R')
+    a.pty.data('y')
+    expect(output).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(3)
+    expect(output.slice(1)).toEqual([{ id: b.id, data: 'bb', end: 2 }])
+    await vi.advanceTimersByTimeAsync(5)
+    expect(output.slice(2)).toEqual([{ id: a.id, data: 'y', end: 2 }])
+  })
+
+  it('sends the last output before the exit', async () => {
+    const { manager, output, calls } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'q')
+    pty.data('q')
+    pty.data('bye')
+    pty.exit()
+    expect(output).toEqual([{ id, data: 'q', end: 1 }, { id, data: 'bye', end: 4 }])
+    expect(calls).toEqual([])
+    await vi.advanceTimersByTimeAsync(50)
+    expect(output).toHaveLength(2)
+  })
+
+  it('sees the question that an answered key brings up', async () => {
+    const { manager } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    pty.data('Apply patch? [y/N]')
+    await vi.advanceTimersByTimeAsync(121)
+    expect(manager.list()[0]!.status.state).toBe('waiting')
   })
 })
 
