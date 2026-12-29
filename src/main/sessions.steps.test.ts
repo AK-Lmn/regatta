@@ -1114,3 +1114,46 @@ describe('an answer without Enter to a question of the agent', () => {
     expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([1, 0])
   })
 })
+
+describe('the question Claude Code asks before its hooks run', () => {
+  it('leaves no step open: what the user changes before the first prompt is no part of that turn', async () => {
+    const { manager, steps, calls } = setup(agent('claude', 'hooks'), () => {})
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    // Whether to trust the folder. Nobody can tell from outside that this Enter starts no work.
+    ptys[0]!.data('Do you want to proceed? ')
+    await vi.waitUntil(() => manager.get(id)!.status.state === 'waiting')
+    manager.write(id, '\r')
+    await flush()
+    expect(calls).toEqual(['start'])
+    await manager.onHook(id, 'SessionStart', { source: 'startup' })
+    await flush()
+    expect(calls).toEqual(['start', 'end'])
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'build it' })
+    expect(calls).toEqual(['start', 'end', 'start'])
+    expect(steps.start.mock.calls[1]?.[3]).toBe('build it')
+  })
+
+  it('does not end a turn when the session starts again in the middle of it, as after a compact', async () => {
+    const { manager, calls } = setup(agent('claude', 'hooks'), () => {})
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    await manager.onHook(id, 'SessionStart', { source: 'startup' })
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'build it' })
+    await manager.onHook(id, 'SessionStart', { source: 'compact' })
+    await flush()
+    expect(calls).toEqual(['start'])
+  })
+
+  it('makes a prompt that waits for its snapshot at that moment wait for a new one', async () => {
+    const gate = deferred()
+    const { manager, calls } = setup(agent('claude', 'hooks'), () => gate.promise)
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    manager.write(id, 'build it\r')
+    await flush()
+    await manager.onHook(id, 'SessionStart', { source: 'startup' })
+    gate.resolve()
+    await flush()
+    expect(ptys[0]!.write.mock.calls).toEqual([['build it\r']])
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'build it' })
+    expect(calls).toEqual(['start', 'end', 'start'])
+  })
+})

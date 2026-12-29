@@ -157,7 +157,8 @@ Git is asked to stop (SIGTERM) so it can remove its own `index.lock`. If it stil
 A step is one turn of one session.
 
 - Agents with hooks (Claude Code): start on `UserPromptSubmit` (the payload's prompt becomes the step
-  label), end on `Stop`.
+  label), end on `Stop`. No hook runs before the user has answered whether to trust the folder. That answer starts a step like one
+  to any other agent, and the first `SessionStart` ends it, so what the user changes before the first prompt is not in that turn.
 - Other agents: start when the user presses Enter in the pane or answers a question, end when the status leaves `working`.
 - A key without Enter can be the whole answer to a question of the agent ("1", "y", Escape, Shift+Tab, a click in OpenCode). While
   the pane is waiting it starts a step like Enter and waits for the snapshot in the same way: Regatta passes it on once, also when the

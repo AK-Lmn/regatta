@@ -840,6 +840,7 @@ export class SessionManager {
       if (typeof prompt === 'string' && prompt.trim()) s.lastPrompt = prompt.trim().slice(0, MAX_PROMPT)
     }
     // The first hook proves the hooks work; from then on they, not status changes, mark the steps.
+    const firstHook = s.hookCapable && !s.hookSeen
     if (s.hookCapable) {
       s.hookSeen = true
       s.stepAsked = false
@@ -854,6 +855,9 @@ export class SessionManager {
       if (wasOpen && s.lastPrompt) this.deps.steps.relabel?.(s.info.id, s.lastPrompt.slice(0, STEP_LABEL))
       return ready
     } else if (event === 'Stop' || event === 'SessionEnd') return this.endStep(s)
+    // Claude Code is only ready now, so a step from before is of its question whether to trust the folder. Left open, it would
+    // take in what the user changes until the first prompt. Later ones come in the middle of a turn too, after a compact.
+    else if (event === 'SessionStart' && firstHook) void this.endStep(s)
   }
 
   private tickAll(): void {
