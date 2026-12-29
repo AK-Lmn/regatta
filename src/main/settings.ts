@@ -19,7 +19,11 @@ export class SettingsStore {
   /** The folder the window shows as its project. It stays that also when the folder is not there any more. */
   private opened: string | null = null
 
-  constructor(userDataDir: string) {
+  /** `cameBack` is called when the last project could not be opened, and is the project again since its folder is there. */
+  constructor(
+    userDataDir: string,
+    private readonly cameBack: () => void = () => undefined
+  ) {
     this.file = join(userDataDir, 'regatta-settings.json')
     try {
       if (existsSync(this.file)) {
@@ -38,7 +42,11 @@ export class SettingsStore {
   }
 
   workspace(fallbackRoot: string): WorkspaceInfo {
-    const root = (this.opened ??= this.data.workspaceRoot && existsSync(this.data.workspaceRoot) ? this.data.workspaceRoot : fallbackRoot)
+    const last = this.data.workspaceRoot
+    const before = this.opened
+    if (last && before !== last && existsSync(last)) this.opened = last
+    const root = (this.opened ??= fallbackRoot)
+    if (before && before !== root) this.cameBack()
     return { root, name: basename(root) || root, recent: this.data.recent.filter((r) => r !== root) }
   }
 
@@ -50,7 +58,7 @@ export class SettingsStore {
   root(fallbackRoot: string, unattended = false): string {
     const { root } = this.workspace(fallbackRoot)
     const last = this.data.workspaceRoot
-    if (unattended && last && last !== root) throw new Error(`The project ${last} is not open: its folder was not there when Regatta started. Open it, then this can run.`)
+    if (unattended && last && last !== root) throw new Error(`The project ${last} is not open: its folder was not there when Regatta started. Connect its disk or put it back, then this can run.`)
     if (!existsSync(root)) throw new Error(`The project folder ${root} is not there. Connect its disk or put it back, or open the project where it is now.`)
     return root
   }

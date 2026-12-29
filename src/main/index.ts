@@ -217,7 +217,7 @@ else if (!isFirst) {
   app.exit(0)
 } else app.whenReady().then(async () => {
   if (!app.hasSingleInstanceLock()) console.error('The app data folder cannot be locked, so nothing keeps a second Regatta from opening beside this one.')
-  const settings = new SettingsStore(app.getPath('userData'))
+  const settings: SettingsStore = new SettingsStore(app.getPath('userData'), () => send('workspace:changed', settings.workspace(defaultRoot)))
   const defaultRoot = process.env['REGATTA_CWD'] || app.getPath('home')
   if (process.env['REGATTA_CWD']) settings.setWorkspace(process.env['REGATTA_CWD'])
   const root = (): string => settings.root(defaultRoot)

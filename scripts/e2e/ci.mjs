@@ -27,7 +27,7 @@ export const SECONDS = {
   gaps: 22,
   git: 33,
   'git-diff-view': 5,
-  'gone-project': 5,
+  'gone-project': 10,
   handoff: 12,
   'handover-note': 10,
   heats: 9,

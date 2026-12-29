@@ -1,7 +1,7 @@
 // The project folder is renamed while Regatta is open. Nothing may start in the home folder instead: not a schedule, not a
-// new pane. With its old name back, everything goes on.
+// new pane. With its old name back, everything goes on, also when it was not there at the start.
 
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { launch } from './lib.mjs'
@@ -60,6 +60,29 @@ export default async function goneProject() {
   })
 
   const results = await t.close()
+
+  // Now the folder is away already when Regatta starts, as on a disk that is connected later.
+  rmSync(join(project, 'DONE.txt'))
+  renameSync(project, `${project}-away`)
+  const later = await launch('gone-project', { profile, env: { REGATTA_CWD: '', REGATTA_FAKE_DELAY_MS: '200' } })
+  const ask = (channel, ...args) => later.win.evaluate(([c, a]) => window.regatta.invoke(c, ...a), [channel, args])
+  await later.step('the disk of the project is connected after the start', async () => {
+    later.check('the home folder stands in for it', realpathSync((await ask('workspace:get')).root) === realpathSync(later.home))
+    const old = await ask('session:create', { agent: 'fake', cols: 80, rows: 24 })
+    const [schedule] = await ask('schedules:list')
+    await ask('schedules:runNow', schedule.id)
+    const refused = (await ask('schedules:list'))[0].runs[0]
+    later.check('the schedule does not run in the home folder', !refused.ok && !existsSync(join(later.home, 'DONE.txt')), refused.note)
+    await later.win.evaluate(() => window.regatta.on('workspace:changed', (ws) => (window.cameBackTo = ws.root)))
+    renameSync(`${project}-away`, project)
+    await ask('schedules:runNow', schedule.id)
+    for (let i = 0; i < 100 && !existsSync(join(project, 'DONE.txt')); i++) await later.win.waitForTimeout(100)
+    later.check('the schedule works in the project', existsSync(join(project, 'DONE.txt')))
+    later.check('the window is told', (await later.win.evaluate(() => window.cameBackTo)) === project)
+    const [pane, next] = [(await ask('session:list')).find((s) => s.id === old.id), await ask('session:create', { agent: 'fake', cols: 80, rows: 24 })]
+    later.check('the open pane stays where it is, and a new one opens in the project', realpathSync(pane.cwd) === realpathSync(later.home) && next.cwd === project, `${pane.cwd} ${next.cwd}`)
+  })
+  results.push(...(await later.close()))
   rmSync(dir, { recursive: true, force: true })
   return results
 }

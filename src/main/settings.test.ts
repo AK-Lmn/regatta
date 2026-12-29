@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { SettingsStore } from './settings'
 
 let dir: string
@@ -35,16 +35,31 @@ it('never takes the home folder for a project that goes away while it is open', 
 
 it('opens the home folder when the project is not there at the start, and starts nothing unattended in it', () => {
   renameSync(project, `${project}-old`)
-  const settings = new SettingsStore(dir)
+  const cameBack = vi.fn()
+  const settings = new SettingsStore(dir, cameBack)
   expect(settings.workspace(home)).toMatchObject({ root: home, recent: [project] })
   expect(settings.root(home)).toBe(home)
   expect(() => settings.root(home, true)).toThrow(`The project ${project} is not open`)
-  // The window goes on to show the home folder, so that stays the project until the person opens the other one.
+  expect(cameBack).not.toHaveBeenCalled()
+  // Its disk is connected: it is the project again, and the window hears of it.
   renameSync(`${project}-old`, project)
-  expect(settings.root(home)).toBe(home)
-  expect(() => settings.root(home, true)).toThrow('is not open')
-  settings.setWorkspace(project)
   expect(settings.root(home, true)).toBe(project)
+  expect(settings.workspace(home).root).toBe(project)
+  expect(cameBack).toHaveBeenCalledOnce()
+  // From then on it stays, also when it goes away again.
+  renameSync(project, `${project}-old`)
+  expect(settings.workspace(home).root).toBe(project)
+})
+
+it('stays with the folder the person opened instead', () => {
+  renameSync(project, `${project}-old`)
+  const cameBack = vi.fn()
+  const settings = new SettingsStore(dir, cameBack)
+  expect(settings.workspace(home).root).toBe(home)
+  settings.setWorkspace(home)
+  renameSync(`${project}-old`, project)
+  expect(settings.root(home, true)).toBe(home)
+  expect(cameBack).not.toHaveBeenCalled()
 })
 
 it('lets unattended work run in the home folder when no project was ever opened', () => {
