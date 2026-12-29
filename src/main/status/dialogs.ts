@@ -91,6 +91,12 @@ const OPENCODE_PERMISSION =
   /^[\s\u2500-\u257f]*(?:(?:Allow once|Always allow|Reject|Confirm|Cancel)\s{2,})*(?:\S+ (?:fullscreen|minimize)\s+)?⇆ select\s+enter confirm\s*$/u
 /** OpenCode draws its questions beside a line and leaves one row below the key hints empty but for that line. */
 const OPENCODE_EDGE = /^\s*┃\s*$/u
+/** At docked widths the sidebar starts beyond column 80, after the dialog's own key hints. */
+function openCodeMainRow(row: string): string {
+  const gutter = [...row.matchAll(/(?<=\S) {8,}(?=\S)/gu)]
+    .find((gap) => gap.index + gap[0].length >= 80)
+  return gutter ? row.slice(0, gutter.index).trimEnd() : row
+}
 /** The key hints where OpenCode asks why a permission was rejected. In a wide pane they stand behind the answer. */
 const OPENCODE_REASON = /^(?:[\s\u2500-\u257f]*|\s*┃.*\s{2,})enter confirm\s+esc cancel\s*$/u
 /** The key hints under the forms of OpenCode. An error may stand behind them. */
@@ -147,7 +153,11 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
     case 'opencode': {
       // Only this one row: its input box has more of them, before its lower edge is drawn.
       // The caller gives a fixed number of rows, so the same question has the same rows with and without it.
-      rows = OPENCODE_EDGE.test(last) ? rows.slice(0, -1) : rows.slice(-7)
+      const mainLast = openCodeMainRow(last)
+      if (mainLast !== last && OPENCODE_EDGE.test(mainLast)) {
+        rows = rows.map(openCodeMainRow)
+      }
+      rows = OPENCODE_EDGE.test(mainLast) ? rows.slice(0, -1) : rows.slice(-7)
       const hints = rows[rows.length - 1] ?? ''
       if (OPENCODE_PERMISSION.test(hints) || OPENCODE_REASON.test(hints)) label = PERMISSION
       else if (OPENCODE_FORM.test(hints)) label = QUESTION

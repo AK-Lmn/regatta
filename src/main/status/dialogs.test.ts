@@ -200,6 +200,31 @@ function read(agent: AgentKind, screen: string): string {
 }
 
 describe('open dialogs', () => {
+  it.each([
+    ['permission', beside(OPENCODE_WIDE.replace('   Always allow', '')), 'asked for permission'],
+    ['rejection reason', beside(OPENCODE_REASON), 'asked for permission'],
+    ['form', beside(OPENCODE_FORM), 'asked a question'],
+  ])('reads an OpenCode %s beside its docked sidebar', (_name, screen, reason) => {
+    const rows = screen.split('\n')
+    for (const alongsideHints of [false, true]) {
+      const docked = rows.map((row, i) => i === rows.length - 1
+        ? row.padEnd(104) + '/tmp/opencode/packages/tui:main'
+        : alongsideHints && i === rows.length - 2 ? row.padEnd(104) + 'Connect provider' : row).join('\n')
+      const s = tracker('opencode')
+      s.onInput('do the task\r')
+      s.onScreen(docked)
+      expect(s.get()).toMatchObject({ state: 'waiting', reason })
+      s.onInput('\r')
+      s.onScreen(docked)
+      expect(s.get().state).toBe('working')
+    }
+  })
+
+  it('ignores an answered OpenCode permission above an input box and sidebar', () => {
+    const screen = [beside(OPENCODE_WIDE), OPENCODE_INPUT].join('\n').split('\n')
+      .map((row) => row.padEnd(104) + 'sidebar').join('\n')
+    expect(read('opencode', screen)).toBe('working')
+  })
   const open: Array<[AgentKind, string, string]> = [
     ['codex', 'a command', CODEX_COMMAND],
     ['codex', 'a command of another thread', CODEX_OTHER_THREAD],
