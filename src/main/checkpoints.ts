@@ -217,9 +217,10 @@ interface OpenStep {
   skipped: LeftOut[]
   /** What was on disk but left out of the start snapshot (ignored files, `dir/` for ignored folders). */
   unrecorded?: Set<string>
-  /** Device and inode of the workspace folder when the step registered. */
+  /** Device and inode of the workspace folder when the step registered, and when it was made. */
   rootId: string
-  /** Set when the opening snapshot failed or was too slow: the step is recorded but never restorable. */
+  rootMade?: number
+  /** Set when a snapshot failed, took too long, or missed a turn boundary. Rollback is unsafe. */
   unprotected: string | null
   /** The turn is over: its end is being recorded, or the next step has begun. */
   over?: boolean
@@ -232,6 +233,8 @@ interface OpenStep {
 interface StoredStep extends CheckpointStep {
   cwd: string
   shadowDir: string
+  /** It was not known yet whether another agent worked here at the same time. When Regatta ends before that, it counts as shared. */
+  unsettled?: boolean
   rewoundPaths?: string[]
   /** Completed redo writes, distinct from files that were never rewound. */
   restoredPaths?: string[]
@@ -260,6 +263,8 @@ interface StoredStep extends CheckpointStep {
   rootId?: string
   /** Only tells of changes to hand-written ignored files: no real or failed step may make room for it. */
   noticeOnly?: boolean
+  /** When that folder was made. With the inode it says that this is the folder, whatever number its disk has now. */
+  rootMade?: number
 }
 
 class ShadowQueue {
@@ -790,6 +795,25 @@ function isRunning(pid: number): boolean {
   }
 }
 
+/** A PID can belong to somebody else after a restart. A failed lookup must never take a live turn away. */
+function processStart(pid: number): string | undefined {
+  try {
+    if (process.platform === 'linux') {
+      // Field 22 counts ticks from boot. The command in parentheses can contain spaces and parentheses.
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]
+      return ticks ? `${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}:${ticks}` : undefined
+    }
+    return execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+      encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC' }, timeout: 1000, stdio: ['ignore', 'pipe', 'ignore']
+    }).trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+let ownStart: string | undefined
+
 /** The git blob id of some bytes, computed here (the shadow repository always uses SHA-1 objects). */
 function blobOid(content: Buffer): string {
   return createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex')
@@ -1015,6 +1039,7 @@ function excludePattern(p: string): string {
 }
 
 const refOf = (id: string, role: string): string => `refs/regatta/s/${id}/${role}`
+const brokenReason = (text: string): string => `Regatta could not record the end of this step (${text}), so it cannot be rolled back.`
 /** Failed and unprotected records kept per workspace; they carry no snapshots worth keeping. */
 const MAX_FAILED_RECORDS = 20
 /** Turns that only changed hand-written ignored files carry no undo either; their few records are only there so the loss is visible. */
@@ -1026,6 +1051,17 @@ class ChangedWhileReading extends Error {}
 function rootIdOf(root: string): string {
   const st = statSync(root)
   return `${st.dev}:${st.ino}`
+}
+
+/**
+ * The id of the folder if it is the one this step was recorded in, or null. The system gives a disk another number when it is
+ * connected again and others were there first, so with another number the inode and the time the folder was made decide.
+ */
+function sameRoot(step: StoredStep, root: string): string | null {
+  const st = statSync(root)
+  const id = `${st.dev}:${st.ino}`
+  const back = step.rootMade !== undefined && st.birthtimeMs === step.rootMade && step.rootId?.split(':')[1] === String(st.ino)
+  return id === step.rootId || back ? id : null
 }
 
 interface Journal {
@@ -1182,7 +1218,14 @@ const isUnrecorded = (step: StoredStep): boolean =>
 const canComeOff = (step: StoredStep): boolean =>
   !step.shared && !step.blockedReason && step.failed === undefined && step.unprotected === undefined && step.rootId !== undefined
 
-interface Registration extends OpenStep {}
+interface Registration extends OpenStep {
+  /** Opened because a key might be the answer to a question. Until that is known it shares its folder with nobody. */
+  maybe: boolean
+  /** The key was no answer after all. */
+  unanswered?: boolean
+  /** The steps of other sessions it would share the folder with, or that would share it with them. */
+  met: Set<Registration>
+}
 
 /** A line in op.applied: a rollback is about to write this path or, with `refused`, did not write it after all. */
 function writeRecord(opId: string | undefined, path: string, refused = false): string {
@@ -1247,6 +1290,10 @@ export class Checkpoints {
   private hadStorage = false
   /** Stores with an operation record of this run. Only that of an earlier run tells of a crash. */
   private readonly ownJournals = new Set<string>()
+  /** Stores whose recovered steps still need a save. Retry at the next look, even if the list has not changed. */
+  private readonly retryRecovery = new Set<string>()
+  /** Notes this run wrote or validated for recovery. Never remove an unreadable note on a later save. */
+  private readonly noted = new Set<string>()
 
   private readonly maxSteps: number
   private readonly maxFileBytes: number
@@ -2550,12 +2597,13 @@ export class Checkpoints {
     if (isOrder(r['rolledBackOrder'])) step.rolledBackOrder = r['rolledBackOrder']
     if (Array.isArray(r['laterPaths'])) step.laterPaths = r['laterPaths'].filter(isSafeRelativePath)
     if (existedPaths.length > 0) step.existedPaths = existedPaths
-    if (r['shared'] === true) step.shared = true
+    if (r['shared'] === true || r['unsettled'] === true) step.shared = true
     if (r['partial'] === true) step.partial = true
     if (r['partialDirection'] === 'rollback' || r['partialDirection'] === 'redo') step.partialDirection = r['partialDirection']
     if (failed !== undefined) step.failed = failed
     if (unprotected !== undefined) step.unprotected = unprotected
     if (typeof r['rootId'] === 'string' && /^\d+:\d+$/.test(r['rootId'])) step.rootId = r['rootId']
+    if (typeof r['rootMade'] === 'number' && r['rootMade'] > 0) step.rootMade = r['rootMade']
     if (typeof r['blockedReason'] === 'string') step.blockedReason = r['blockedReason']
     else if (step.shared) step.blockedReason = SHARED_REASON
     if (skipped.length > 0) step.skipped = skipped
@@ -2629,7 +2677,10 @@ export class Checkpoints {
     }
     this.hadStorage = true
     for (const path of this.unread.keys()) if (!this.stores.has(path)) this.unread.delete(path)
-    for (const shadowDir of this.stores) this.readStore(shadowDir)
+    for (const shadowDir of this.stores) {
+      if (this.retryRecovery.has(shadowDir)) this.saveSteps(shadowDir)
+      else this.readStore(shadowDir)
+    }
   }
 
   /** Reads the list of one store if this run does not know what is there. False when it cannot be read: then nothing may replace it. */
@@ -2686,6 +2737,7 @@ export class Checkpoints {
       })
     }
     if (first && !this.ownJournals.has(shadowDir)) this.reconcileJournal(shadowDir)
+    if (first) this.listCutOff(shadowDir)
     return true
   }
 
@@ -2741,10 +2793,13 @@ export class Checkpoints {
       const mark = markOf(tmp)
       renameSync(tmp, stepsFile)
       this.read.set(shadowDir, mark)
+      this.retryRecovery.delete(shadowDir)
       for (const [id, from] of this.dropped) if (from === shadowDir) this.dropped.delete(id)
       if (this.finishedOps.delete(shadowDir)) this.clearJournal(shadowDir)
       for (const step of this.allSteps.values()) {
-        if (step.shadowDir === shadowDir && this.unsaved.delete(step.id)) this.deps.emitChanged(step.sessionId)
+        if (step.shadowDir !== shadowDir || !this.unsaved.delete(step.id)) continue
+        if (this.noted.delete(step.id)) this.dropNote(this.openNote(shadowDir, step.id))
+        this.deps.emitChanged(step.sessionId)
       }
       fsyncDir(shadowDir)
       return true
@@ -2796,7 +2851,8 @@ export class Checkpoints {
   }
 
   /** Synchronous: registers a step before any await so overlapping steps always see each other. Never throws. */
-  private register(sessionId: string, agent: AgentKind, cwd: string, label: string): Registration {
+  private register(sessionId: string, agent: AgentKind, cwd: string, label: string, maybe: boolean): Registration {
+    let made: number | undefined
     const make = (root: string, shadowDir: string, rootId: string, refusal?: CheckpointError): Registration => ({
       id: randomUUID(),
       sessionId,
@@ -2809,18 +2865,18 @@ export class Checkpoints {
       shared: false,
       skipped: [],
       rootId,
+      ...(made ? { rootMade: made } : {}),
       unprotected: refusal ? refusal.message : null,
-      refusal
+      refusal,
+      maybe,
+      met: new Set()
     })
     // The folder is still registered when it can be identified, so restores that could touch what the
     // unprotected agent changes stay blocked until its step ends.
     const track = (reg: Registration): Registration => {
       if (!reg.root) return reg
       for (const other of this.regs) {
-        if (other.sessionId !== sessionId && related(other.root, reg.root)) {
-          other.shared = true
-          reg.shared = true
-        }
+        if (other.sessionId !== sessionId && related(other.root, reg.root)) this.overlap(other, reg)
       }
       this.regs.add(reg)
       return reg
@@ -2855,12 +2911,51 @@ export class Checkpoints {
     let rootId: string
     try {
       rootId = rootIdOf(root)
+      // 0 where the disk does not keep that time.
+      made = statSync(root).birthtimeMs
     } catch (err) {
       return track(make(root, '', '', new CheckpointError(`Checkpoints are off: the folder ${root} cannot be read (${errText(err)})`)))
     }
     const shadowDir = this.shadowDirFor(base, root)
     if (this.isTooBig(root, shadowDir, base)) return track(make(root, '', '', new CheckpointError(TOO_BIG_REASON)))
     return track(make(root, shadowDir, rootId))
+  }
+
+  /** Two steps ran in related folders at the same time. Once both are known to be steps, nobody can tell whose changes are whose. */
+  private overlap(a: Registration, b: Registration): void {
+    if (a.maybe || b.maybe) {
+      a.met.add(b)
+      b.met.add(a)
+      return
+    }
+    for (const reg of [a, b]) {
+      reg.shared = true
+      // One that ended while the other was not known to be a step yet.
+      const step = this.allSteps.get(reg.id)
+      if (!step || step.shared) continue
+      delete step.unsettled
+      step.shared = true
+      step.blockedReason ??= SHARED_REASON
+      if (!this.saveSteps(step.shadowDir)) this.unsaved.add(step.id)
+      this.deps.emitChanged(step.sessionId)
+    }
+  }
+
+  /** It is known now whether this was a step. If so, it shared its folder all along. */
+  private settle(reg: Registration, answered: boolean): void {
+    if (!reg.maybe) return
+    reg.maybe = false
+    const met = [...reg.met]
+    reg.met.clear()
+    for (const other of met) {
+      other.met.delete(reg)
+      const step = this.allSteps.get(other.id)
+      if (answered) this.overlap(reg, other)
+      else if (step?.unsettled && other.met.size === 0) {
+        delete step.unsettled
+        if (!this.saveSteps(step.shadowDir)) this.unsaved.add(step.id)
+      }
+    }
   }
 
   /**
@@ -2877,6 +2972,75 @@ export class Checkpoints {
         .catch((err) => this.log(`Could not record ${root} in the background`, err))
     }
     return true
+  }
+
+  /** The note that a step is open. Found at the next start, it tells of a turn that Regatta did not see the end of. */
+  private openNote(shadowDir: string, id: string): string {
+    return join(shadowDir, `open-${id}.json`)
+  }
+
+  private dropNote(file: string): void {
+    try {
+      rmSync(file, { force: true })
+    } catch (err) {
+      this.log(`Could not remove ${file}`, err)
+    }
+  }
+
+  private noteOpen(reg: Registration): void {
+    const { id, sessionId, agent, label, startedAt, start, root, rootId, rootMade } = reg
+    const owner = ownStart ??= processStart(process.pid)
+    try {
+      writeShared(this.openNote(reg.shadowDir, id), JSON.stringify({ pid: process.pid, owner, id, sessionId, agent, label, startedAt, start, cwd: root, rootId, rootMade }))
+      this.noted.add(id)
+    } catch (err) {
+      this.log(`Could not note that a step is open in ${reg.shadowDir}`, err)
+    }
+  }
+
+  /** A snapshot after a crash could include the person's own work. Keep a warning instead. */
+  private listCutOff(shadowDir: string): void {
+    let found: string[]
+    try {
+      found = readdirSync(shadowDir).filter((name) => /^open-.+\.json$/.test(name) && !this.noted.has(name.slice(5, -5)))
+    } catch (err) {
+      this.log(`Could not look for open steps in ${shadowDir}`, err)
+      return
+    }
+    const cutOff: StoredStep[] = []
+    for (const name of found) {
+      const file = join(shadowDir, name)
+      try {
+        const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<OpenStep> & { pid?: number; owner?: string }
+        const { pid, owner } = raw
+        const text = 'Regatta ended before this turn was saved'
+        const failed = `Checkpoint end failed: ${text}`
+        const checked = this.validateStep({ ...raw, end: '', files: [], endedAt: raw.startedAt, failed, blockedReason: brokenReason(text) }, shadowDir, '')
+        if ('reason' in checked || !checked.step.start || !checked.step.rootId ||
+            (raw.rootMade !== undefined && !checked.step.rootMade) || file !== this.openNote(shadowDir, checked.step.id) ||
+            (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 0)) ||
+            (owner !== undefined && (!pid || typeof owner !== 'string' || !owner.trim()))) {
+          this.log(`Left an invalid open step in ${file}`)
+          continue
+        }
+        if (pid && pid !== process.pid && isRunning(pid)) {
+          const current = owner && processStart(pid)
+          if (!current || current === owner) continue
+        }
+        const known = this.allSteps.get(checked.step.id)
+        if (!known) cutOff.push(checked.step)
+        else if (known.shadowDir === shadowDir && !this.unsaved.has(known.id)) this.dropNote(file)
+      } catch (err) {
+        this.log(`Could not read ${file}`, err)
+      }
+    }
+    if (!cutOff.length) return
+    for (const step of cutOff.sort((x, y) => x.startedAt - y.startedAt)) {
+      this.allSteps.set(step.id, { ...step, order: this.nextOrder() })
+      this.noted.add(step.id)
+      this.unsaved.add(step.id)
+    }
+    if (!this.saveSteps(shadowDir)) this.retryRecovery.add(shadowDir)
   }
 
   /** Records a step that can never be restored, so the panel can say why. Replaces any earlier record with the same id. */
@@ -2902,9 +3066,10 @@ export class Checkpoints {
       cwd: open.root,
       shadowDir: open.shadowDir,
       rootId: open.rootId,
+      ...(open.rootMade ? { rootMade: open.rootMade } : {}),
       blockedReason:
         kind === 'failed'
-          ? `Regatta could not record the end of this step (${text}), so it cannot be rolled back.`
+          ? brokenReason(text)
           : `This turn is not protected: ${text}`,
       ...leftOut
     }
@@ -3034,10 +3199,13 @@ export class Checkpoints {
     }
   }
 
-  /** A session started a step (the agent began working). Resolves once the start snapshot exists. */
-  async stepStart(sessionId: string, agent: AgentKind, cwd: string, label: string): Promise<void> {
+  /**
+   * A session started a step (the agent began working). Resolves once the start snapshot exists. With `maybe` only a key was
+   * pressed that can be the answer to a question: see `stepAnswered` and `stepEnd`.
+   */
+  async stepStart(sessionId: string, agent: AgentKind, cwd: string, label: string, maybe = false): Promise<void> {
     this.turnIsOver(sessionId)
-    const reg = this.register(sessionId, agent, cwd, label)
+    const reg = this.register(sessionId, agent, cwd, label, maybe)
     return this.sessionOp(sessionId, async () => {
       const prev = this.openSteps.get(sessionId)
       if (prev) {
@@ -3066,6 +3234,7 @@ export class Checkpoints {
           reg.skipped = snap.skipped
           reg.ignoredComplete = snap.ignoredComplete
           reg.startedAt = Date.now()
+          if (!reg.unprotected) this.noteOpen(reg)
         })
         this.openSteps.set(sessionId, reg)
       } catch (err) {
@@ -3080,12 +3249,22 @@ export class Checkpoints {
     })
   }
 
-  /** The session's current step ended. */
-  async stepEnd(sessionId: string): Promise<void> {
+  /** The question is gone, so the key the step was opened for was the answer. */
+  stepAnswered(sessionId: string): void {
+    for (const reg of this.stepsOf(sessionId)) if (!reg.over) this.settle(reg, true)
+  }
+
+  /**
+   * The session's current step ended. `unanswered`: the key it was opened for was no answer, so it leaves nothing. If that is
+   * not known, it was a step when any file changed meanwhile, whoever did that: rather one roll back too few than work lost.
+   */
+  async stepEnd(sessionId: string, unanswered = false, missedEnd = false): Promise<void> {
+    if (unanswered) for (const reg of this.stepsOf(sessionId)) if (!reg.over) reg.unanswered = reg.maybe
     this.turnIsOver(sessionId)
     return this.sessionOp(sessionId, async () => {
       const open = this.openSteps.get(sessionId)
       if (!open) return
+      if (missedEnd) open.unprotected ??= 'two prompts shared this step, so rolling it back could remove your edits between them'
       await this.finishOpen(open)
     })
   }
@@ -3113,7 +3292,7 @@ export class Checkpoints {
       if (record) {
         record.label = label
         this.saveSteps(record.shadowDir)
-      }
+      } else if (reg.start !== null) this.noteOpen(reg)
       if (notice || record) this.deps.emitChanged(sessionId)
     }
   }
@@ -3148,7 +3327,20 @@ export class Checkpoints {
   }
 
   private async finishOpen(open: Registration): Promise<void> {
+    try {
+      await this.recordEnd(open)
+    } finally {
+      this.settle(open, true)
+      this.regs.delete(open)
+    }
+  }
+
+  private async recordEnd(open: Registration): Promise<void> {
     if (!open.shadowDir) {
+      if (open.unanswered) {
+        this.settle(open, false)
+        if (this.notices.delete(open.sessionId)) this.deps.emitChanged(open.sessionId)
+      }
       // A step that could not be registered has no snapshots and no record besides the on-screen notice.
       if (this.openSteps.get(open.sessionId) === open) this.openSteps.delete(open.sessionId)
       this.regs.delete(open)
@@ -3159,7 +3351,26 @@ export class Checkpoints {
       // Whatever happens below, this step is over: the next one starts from its own new baseline.
       const close = (): void => {
         if (this.openSteps.get(open.sessionId) === open) this.openSteps.delete(open.sessionId)
-        this.regs.delete(open)
+        // Nothing is rolled back in the folder before it is known whether this was a step.
+        if (!open.maybe) this.regs.delete(open)
+      }
+      /** What the list shows already, because the step could not be protected. */
+      const unlist = (): void => {
+        const record = this.allSteps.get(open.id)
+        if (!record) return
+        this.drop(record)
+        this.saveSteps(open.shadowDir)
+      }
+      if (open.unanswered) {
+        close()
+        this.settle(open, false)
+        if (this.allSteps.has(open.id)) {
+          unlist()
+          this.deps.emitChanged(open.sessionId)
+        }
+        // Without its files a store has no refs either.
+        if (open.start) await this.dropRefs(this.ctxFor(open.root, open.shadowDir, this.realBase()), [open.id])
+        return
       }
       let ctx: Ctx
       try {
@@ -3228,11 +3439,8 @@ export class Checkpoints {
         return
       }
       if (files.length === 0) {
-        const record = this.allSteps.get(open.id)
-        if (record) {
-          this.drop(record)
-          this.saveSteps(open.shadowDir)
-        }
+        this.settle(open, false)
+        unlist()
         await this.dropRefs(ctx, [open.id])
         return
       }
@@ -3250,12 +3458,13 @@ export class Checkpoints {
         cwd: open.root,
         shadowDir: open.shadowDir,
         rootId: open.rootId,
+        ...(open.rootMade ? { rootMade: open.rootMade } : {}),
         ...leftOut
       }
       if (open.shared) {
         step.shared = true
         step.blockedReason = SHARED_REASON
-      }
+      } else if (open.met.size > 0) step.unsettled = true
       const names = new Set(all.skipped.map((s) => s.path))
       const leftOutPaths = files.map((f) => f.path).filter((p) => names.has(p))
       if (leftOutPaths.length > 0) step.leftOutPaths = leftOutPaths
@@ -3265,6 +3474,9 @@ export class Checkpoints {
       await this.trim(ctx)
       if (!this.saveSteps(open.shadowDir)) this.unsaved.add(step.id)
       this.deps.emitChanged(open.sessionId)
+    }).finally(() => {
+      // Without its record the note stays: if that never gets saved, the next start knows of this turn.
+      if (!this.unsaved.has(open.id) && this.noted.delete(open.id)) this.dropNote(this.openNote(open.shadowDir, open.id))
     })
   }
 
@@ -3891,7 +4103,7 @@ export class Checkpoints {
     try {
       const root = realpathSync(step.cwd)
       const base = this.realBase()
-      if (!step.rootId || root !== step.cwd || rootIdOf(root) !== step.rootId) return
+      if (!step.rootId || root !== step.cwd || !sameRoot(step, root)) return
       for (const dir of new Set(paths.map((path) => path.slice(0, path.lastIndexOf('/') + 1)))) {
         if (dir) {
           const folder = this.gate(root, base, dir.slice(0, -1))
@@ -4036,11 +4248,13 @@ export class Checkpoints {
     let root: string
     let folder: string
     let base: string
+    let rootId: string | null
     try {
       root = realpathSync(step.cwd)
       folder = onDisk(root)
       base = this.realBase()
-      if (step.rootId && (root !== step.cwd || rootIdOf(root) !== step.rootId)) {
+      rootId = sameRoot(step, root)
+      if (root !== step.cwd || !rootId) {
         return refuse('Nothing was changed: the project folder is not the one this step was recorded in (it was moved, replaced or is now a link).')
       }
     } catch (err) {
@@ -4051,7 +4265,7 @@ export class Checkpoints {
     if (this.anyActive(folder)) return refuse(ACTIVE_REASON)
 
     const ctx = this.ctxFor(root, step.shadowDir, base)
-    ctx.rootId = step.rootId
+    ctx.rootId = rootId
     const fromSha = dir === 'rollback' ? step.end : step.start
     const toSha = dir === 'rollback' ? step.start : step.end
     const outcome = new Map<string, RollbackFile>()

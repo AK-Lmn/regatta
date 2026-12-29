@@ -33,7 +33,8 @@ beforeAll(() => {
   )
   execFileSync('cc', [join(dir, 'sx.c'), '-o', join(dir, 'sx')])
   setxattrTool = join(dir, 'sx')
-})
+  // The first run of cc on a fresh Mac can take longer than the usual 10 seconds.
+}, 60_000)
 const setAttribute = (file: string, name: string, value = 'v'): void => void execFileSync(setxattrTool, [file, name, value])
 
 /** Puts a fake `xattr` first on PATH for the duration of `fn`. */

@@ -81,6 +81,17 @@ export class StatusTracker {
     return this.echo ? { ...this.status, state: 'quiet', reason: 'answers what you type' } : this.status
   }
 
+  /** The rows of the question that stands on the screen, if it is one of those in dialogs.ts. */
+  dialog(): string | null {
+    return this.liveDialog
+  }
+
+  /** It still asks, and neither a key nor output came for so long that the last key is taken for no answer. */
+  stillAsks(): boolean {
+    const t = this.now()
+    return this.status.state === 'waiting' && t - Math.max(this.touchedAt, this.lastOutputAt, this.status.since) >= this.quietAfterMs
+  }
+
   /** The screen, as last read, ends with a prompt and nothing behind it. */
   atBarePrompt(): boolean {
     return this.bare
@@ -133,7 +144,7 @@ export class StatusTracker {
     // A dialog can stay on screen for a moment after the answer. Once it is gone, the same words are a new question.
     const dialog = openDialog(
       this.agent,
-      recent.map((r) => r.text)
+      (this.agent === 'qwen' ? filled.slice(-13) : recent).map((r) => r.text)
     )
     this.liveDialog = dialog?.text ?? null
     if (!dialog) this.answeredDialog = null
@@ -244,6 +255,14 @@ export class StatusTracker {
       }
       case 'Stop':
         return this.set('idle', 'turn finished', 'hook')
+      case 'Interrupt':
+        return this.set('idle', 'interrupted', 'hook')
+      case 'StopFailure': {
+        // It does not go on by itself. At its usage limit the screen has said so already, with the time it ends.
+        if (this.status.state === 'waiting') return null
+        const said = String(p['last_assistant_message'] ?? '').trim().split('\n')[0]!.slice(0, 200)
+        return this.set('waiting', said || 'stopped by an error', 'hook')
+      }
       case 'SessionEnd':
         return this.set('idle', 'session ended', 'hook')
       case 'notify':

@@ -19,6 +19,23 @@ const CLAUDE_EVENTS = [
   'SessionEnd'
 ] as const
 
+/**
+ * A turn that is interrupted or ends with an error of the server has no Stop, but one of these. A Claude Code from before
+ * an event warns about its name at every start, so it is only asked for it from the version on that has it.
+ */
+const NEWER_CLAUDE_EVENTS: [event: string, since: [number, number, number]][] = [
+  ['StopFailure', [2, 1, 78]],
+  ['Interrupt', [2, 1, 335]]
+]
+
+/** Whether `version`, as in "2.1.358 (Claude Code)", is this one or newer. Not when it is not known. */
+function isSince(version: string | null, since: [number, number, number]): boolean {
+  const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '')?.slice(1).map(Number)
+  if (!parts) return false
+  const at = since.findIndex((n, i) => parts[i] !== n)
+  return at === -1 || parts[at]! > since[at]!
+}
+
 const TOOL_EVENTS = new Set(['PreToolUse', 'PostToolUse'])
 
 /**
@@ -96,10 +113,11 @@ export class HookServer {
     return `http://127.0.0.1:${this.port}/hook/${sessionId}/${event}?t=${this.token}`
   }
 
-  /** JSON for `claude --settings` that reports every hook event to this server. */
-  claudeSettings(sessionId: string): string {
+  /** JSON for `claude --settings` that reports every hook event this version has to this server. */
+  claudeSettings(sessionId: string, version: string | null): string {
     const hooks: Record<string, unknown[]> = {}
-    for (const event of CLAUDE_EVENTS) {
+    const newer = NEWER_CLAUDE_EVENTS.filter(([, since]) => isSince(version, since)).map(([event]) => event)
+    for (const event of [...CLAUDE_EVENTS, ...newer]) {
       const seconds = AWAITED_EVENTS.has(event) ? AWAITED_CURL_SECONDS : DEFAULT_CURL_SECONDS
       const command = `curl -s -m ${seconds} -X POST -H 'Content-Type: application/json' --data-binary @- '${this.url(sessionId, event)}' >/dev/null 2>&1 || true`
       const hook: Record<string, unknown> = { type: 'command', command }

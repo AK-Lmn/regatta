@@ -1,8 +1,8 @@
 # Design: Checkpoints (roll back one agent step)
 
-Every agent step leaves a checkpoint. Rolling a step back restores exactly the files that step
-changed, keeps anything the user edited since, and never touches the project's own HEAD, index or
-branches. Redo puts the step's version back.
+Regatta tries to record each agent turn. Rollback compares the files on disk with the end of the step
+and keeps later edits. Redo puts back the step's version of the files that were rolled back. Neither
+operation moves the project's HEAD or writes to its index or branches.
 
 ## Storage
 
@@ -10,11 +10,10 @@ A private shadow repository per workspace at `~/.regatta/checkpoints/<sha1(works
 the app data folder when `REGATTA_USER_DATA` names one.
 The path is the one the folder has on disk (`realpathSync.native`), so a project opened with other capitals has the same
 store. Up to 0.1.6 it got one for each spelling. Those stay where they are, and their steps can still be rolled back.
-All commands run with `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
-`GIT_INDEX_FILE=<shadow>/index`, so the project's `.git` is never written, and read only to copy content (see "A big first
-snapshot"). The project's
-`.gitignore` rules still apply. `snapshot(label)` is `git add -A` then
-`git commit --allow-empty --no-verify -m <label>` and returns the commit sha.
+Snapshot writes use `GIT_DIR=<shadow>/git`, `GIT_WORK_TREE=<session cwd>` and
+`GIT_INDEX_FILE=<shadow>/index`. Some reads use the project's own repository. Its `.gitignore`
+rules still apply. Regatta stages the files, writes the tree, creates a parentless commit with
+`git commit-tree` and pins it with `git update-ref`.
 
 **The lists** (`steps.json`) are what a roll back needs after a restart, so a save never replaces one this run has not read.
 Regatta remembers which version of each it read or wrote last. When another one is there, it reads that first and adds its
@@ -119,11 +118,12 @@ listed as new or changed, or those in the index that it found unchanged. Less th
 not protected. A roll back that would leave less than a tenth of the files in the folder asks a second time, whatever the
 record says.
 
-**What git cannot record.** One file that cannot be read, or a git repository without a commit in a subfolder, makes
-`git add -A` give up on everything. Both are left out of the snapshot like files over the size limit (50 MB). What a
-snapshot leaves out is never deleted or replaced by a roll back; the other files of the step are rolled back as usual.
-An ignored file can still be recorded when the shadow repository already tracks it, or when only the project's
-`.git/info/exclude` ignores it (that file is not read).
+**What git cannot record.** An unreadable file or a repository without a commit in a subfolder
+can make `git add -A` fail. Regatta tries to exclude these and files over 50 MB before staging.
+Names with newlines cannot go in the temporary ignore file and bypass the size and access checks.
+Rollback leaves excluded files alone.
+An ignored file can still be recorded when the shadow repository already tracks it, or when only the
+project's `.git/info/exclude` ignores it (that file is not read).
 
 **What a step says about them.** `skipped` names what was left out, `changed` marks what the step made, changed or
 removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
@@ -131,7 +131,7 @@ mode, size or time of the last change differ between the two snapshots; for a re
 files. The panel names only those: a large video that is there at every turn says nothing. A turn that changed nothing else
 is recorded as not protected, since otherwise it would leave no step at all. If git says it could not open a folder at
 either end of the step, its contents stay out of the file list. A change in access is reported under the folder's name.
-Dependency and build folders (`node_modules`, `dist`, `build`, `.next`, `target`) are not recorded at any depth, and never marked as changed.
+By default Regatta skips dependency and build folders (`node_modules`, `dist`, `build`, `.next`, `target`) at any depth.
 
 **Source in a folder named like output.** When the project's git tracks a file in such a folder (`src/build/`, the `dist/`
 of a GitHub Action), it holds source and is recorded like any other, new files in it too. When the project also ignores the
@@ -186,8 +186,20 @@ is there when the user presses Enter, and only has to store what changed since. 
 quitting stops it. What it has stored by then stays, and the first step goes on from there. Until the first step the store holds `unused.txt`; when no pane was opened there for a week and no step
 came, the store is removed the next time a pane opens anywhere.
 
-**Quitting in the middle of a turn.** The panes close, so their turns end there. Quitting waits for their closing snapshots,
-as part of the 6 seconds it gives everything at most. Cut short, the turn would be a failed checkpoint after the restart.
+**Quitting during a turn.** Closing the panes ends their turns. The closing snapshots share the six
+seconds allowed for quitting. An unfinished save can leave an opening note for the next start.
+
+**A crash during a turn.** After a protected opening snapshot succeeds, Regatta tries to write
+`open-<id>.json` in the store. A crash before that write can leave no record. The note includes
+the process number and, when available, its start time. On first reading the store Regatta leaves
+another live owner's note alone. If it cannot verify the start time, it treats a live number as
+the same owner. It leaves unreadable or invalid notes for a later start.
+
+When the owner appears to have exited and the history lacks the step, Regatta lists the turn as
+failed. It offers no rollback because a snapshot taken now could include the user's work. If the
+history cannot be saved, the note stays. Regatta retries a failed recovery save the next time it
+loads the list. A normal end with no changes or a confirmed non-answer needs no history entry
+and removes the note.
 
 **A snapshot that takes too long.** After a second the pane says what the prompt waits for, also when Claude Code has the prompt
 already and waits for the answer to its hook. It is only a line. Keys go on as always: they reach the agent in order after the
@@ -202,11 +214,38 @@ Git is asked to stop (SIGTERM) so it can remove its own `index.lock`. If it stil
 
 ## Steps
 
-A step is one turn of one session.
+A step normally covers one turn of one session. A missing end hook can leave several prompts
+in one step, including edits made between them.
 
-- Agents with hooks (Claude Code): start on `UserPromptSubmit` (the payload's prompt becomes the step
-  label), end on `Stop`.
-- Other agents: start when the user presses Enter in the pane, end when the status leaves `working`.
+- For Claude Code, `UserPromptSubmit` opens or labels the step and `Stop` ends it. Regatta also
+  asks for `Interrupt` from version 2.1.335 and `StopFailure` from 2.1.78. It requests neither
+  when it cannot read the version. Without the matching hook, Escape or a server error can leave
+  the step open until a later end hook or the pane closes.
+  A helper's `agent_id` or a different known prompt ID keeps either event from ending the current
+  turn. If the late event belongs to an earlier prompt in this open step, the pane keeps working
+  and Regatta refuses rollback of that step. If either prompt ID is missing, as with older
+  versions, Regatta accepts the end only while the step has one prompt. With several it cannot tell the
+  turns apart, so the pane keeps working and the step cannot be rolled back.
+  A late event that arrives only after the shared step has closed changes nothing, so such a step can
+  still be rolled back with an edit made between its prompts.
+  Before hooks start, answering the folder trust question can open a step. When `SessionStart`
+  is the first hook it closes that step so edits before the first prompt stay out of it.
+- Other agents: start when the user presses Enter in the pane or answers a question, end when the status leaves `working`.
+- A key without Enter can be the whole answer to a question of the agent ("1", "y", Escape, Shift+Tab, a click in OpenCode). While
+  the pane is waiting it starts a step like Enter and waits for the snapshot in the same way: Regatta passes it on once, also when the
+  snapshot fails or takes too long, and the step is then not protected. Keys that only move about (arrows, Backspace) and what the
+  terminal reports by itself go through at once.
+  If the question is still there after the pane was silent for as long as makes it quiet, the key is taken for no answer, and
+  the step closes. The next key that can be one gets a new step.
+- Such a step is a guess until the question is gone, so it does not make the step of another agent in the folder a shared one
+  before that, and is not made one itself. Nothing is rolled back there meanwhile. When the question goes, both are shared, also
+  when the other step is over and saved by then. If Regatta ends before it is known, a step that was saved by then counts as
+  shared after the restart. When the question stays, there are two cases:
+  - All of the screen is as it was before the key, but for the pointer, and the question is a dialog that is known row by row
+    (`dialogs.ts`). These go when they have their answer, so the key was none, and the step leaves nothing behind.
+  - Otherwise the agent may be at work behind a question that stays on the screen. If any file changed since the key, whoever
+    did that, it counts as a step and both are shared: rather one roll back too few than work lost. If none did, it leaves nothing.
+    Text typed into the field of a dialog is such a case, and so is a second dialog that follows the first.
 - Every Enter that starts or joins a step waits until the opening snapshot of its step is there, however it arrives: a key, a paste, a broadcast, a
   hand-over. What comes after it waits behind it, in order. An agent that writes at once would otherwise change files that are
   in no step.
@@ -217,12 +256,17 @@ A step is one turn of one session.
 - So the snapshot is mostly there when Enter comes. In a pane at its prompt, more than 30 s after the last one, it starts at
   the Enter.
 - On start: `start = snapshot("step start")`. On end: `end = snapshot("step end")`, then
-  `files = git diff --numstat start end` (renames count as delete plus add). Steps with no files are
-  dropped.
+  `files = git diff --numstat start end` (renames count as delete plus add). Unchanged turns normally leave no step. A turn that
+  changed only excluded files can leave an unprotected record.
 - `Step { id, sessionId, agent, label, startedAt, endedAt, start, end, files: { path, added, removed }[] }`,
   kept in memory and in `<shadow>/steps.json` (last 200 per workspace).
 
 ## Roll back
+
+Rollback requires the original real path and a saved `rootId` with the device number and inode.
+After a device number changes, the folder must still have its original inode and the creation time
+recorded in `rootMade`. Without that time, the original device number is required. A copy that
+preserves both the inode and creation time at the same path can pass this check.
 
 For each file in the step:
 
@@ -281,8 +325,9 @@ rolled back, the file stays and the result names the step. The other files go ba
   overwritten is not.
 - What the other steps left is asked from git as one list of names per store, by blob id, without reading a file. If a store
   cannot answer, the files its later steps changed stay.
-- A later turn that could not be recorded has no files to compare. It holds nothing up, since then nothing could be rolled back
-  any more, but the preview and the result name it (`unrecorded`), and it is in the list of the project.
+- A later unrecorded turn has no files to compare. A preview that would change files warns about
+  it (`unrecorded`). The result includes the warning if files were applied. For several such turns
+  the warning names the newest and counts the others.
 - The step remembers which files it waits for (`laterPaths`). When the later step is rolled back, Retry gives back the rest.
   Until then the step names the newest one that holds them. When that one is rolled back, it only offers Retry.
 - A later step that cannot be rolled back itself, such as one of two agents that worked at once, never comes off. The file stays
@@ -326,7 +371,7 @@ Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest f
 "Whole project" shows every step that is kept for the folder of the pane: of the other panes, of closed ones and from before a
 restart, in one list, since the order matters for a roll back. Each says which agent it was, and its files open on request. A
 pane without steps of its own opens on that list. Quick actions (Cmd+K) has it too, for the project folder, without a pane.
-Only what is in `steps.json` is read for it. A step that could not be saved is in it too, and says so. A lane or another folder
+The list combines saved history, recovered opening notes and finished steps not saved yet. Unsaved steps say so. A lane or another folder
 has its own list. But a step of a folder inside or around this one is listed here as well, with that folder, when it changed the
 same files, or when it is a later one that could not be recorded: a roll back never names a step that is not in the list.
 
