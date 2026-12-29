@@ -2799,9 +2799,10 @@ export class Checkpoints {
         const text = 'Regatta ended before this turn was saved'
         const failed = `Checkpoint end failed: ${text}`
         const checked = this.validateStep({ ...raw, end: '', files: [], endedAt: raw.startedAt, failed, blockedReason: brokenReason(text) }, shadowDir, '')
-        if ('reason' in checked || !checked.step.start || file !== this.openNote(shadowDir, checked.step.id) ||
+        if ('reason' in checked || !checked.step.start || !checked.step.rootId ||
+            (raw.rootMade !== undefined && !checked.step.rootMade) || file !== this.openNote(shadowDir, checked.step.id) ||
             (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 0)) ||
-            (owner !== undefined && (!pid || typeof owner !== 'string' || !owner))) {
+            (owner !== undefined && (!pid || typeof owner !== 'string' || !owner.trim()))) {
           this.log(`Left an invalid open step in ${file}`)
           continue
         }

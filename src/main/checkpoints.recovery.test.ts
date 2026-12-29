@@ -294,9 +294,9 @@ describe('a turn that Regatta did not see the end of', () => {
     const dir = shadowDirOf(base)
     const note = join(dir, readdirSync(dir).find((name) => name.startsWith('open-'))!)
     const saved = JSON.parse(readFileSync(note, 'utf8'))
-    expect(saved.owner).toBeTruthy()
     writeFileSync(note, JSON.stringify({ ...saved, pid: process.ppid, owner: 'previous boot' }))
     expect(make({}, base).c.project(cwd)[0]?.failed).toContain('before this turn was saved')
+    expect(saved.owner).toBeTruthy()
     expect(existsSync(note)).toBe(false)
   })
 
@@ -307,6 +307,10 @@ describe('a turn that Regatta did not see the end of', () => {
     const dir = shadowDirOf(base)
     const note = join(dir, readdirSync(dir).find((name) => name.startsWith('open-'))!)
     const saved = readFileSync(note, 'utf8')
+    const other = 'e54726f8-ada8-4984-bd58-beaa08219a25'
+    const incomplete = join(dir, `open-${other}.json`)
+    const original = { ...JSON.parse(saved), id: other, label: 'repaired' }
+    writeFileSync(incomplete, JSON.stringify({ ...original, rootId: undefined }))
     const missing = join(dir, 'open-missing.json')
     symlinkSync(join(dir, 'gone'), missing)
     const damaged = join(dir, 'open-damaged.json')
@@ -321,6 +325,10 @@ describe('a turn that Regatta did not see the end of', () => {
     expect(lstatSync(missing).isSymbolicLink()).toBe(true)
     expect([damaged, invalid, mismatch].map((path) => readFileSync(path, 'utf8'))).toEqual(['{', '{}', saved])
     expect(existsSync(note)).toBe(false)
+    expect(existsSync(incomplete)).toBe(true)
+    writeFileSync(incomplete, JSON.stringify(original))
+    expect(make({}, base).c.project(cwd).map((s) => s.label)).toContain('repaired')
+    expect(existsSync(incomplete)).toBe(false)
   })
 
   it('retries saving a recovered entry on the next look and only then removes its note', async () => {
