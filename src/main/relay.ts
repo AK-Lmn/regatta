@@ -407,11 +407,16 @@ function parseResetsAt(text: string, now: number): number | null {
   return parseDelay(text, now)
 }
 
+/** Rows that only draw the frame around a dialog or a rule. They carry no words, but of them a tall
+ *  framed dialog, like the usage-limit choice of Gemini CLI 0.74.1 (components/ProQuotaDialog.tsx),
+ *  is mostly made: counting them would push the message out of the tail. */
+const FRAME_ROW = /^[\s\u2500-\u257f█▀▄]*$/u
+
 /** Finds a usage limit message in the visible screen text. Pure, unit tested. */
 export function detectLimit(screen: string, now: number): LimitInfo | null {
   const tail = screen
     .split('\n')
-    .filter((line) => line.trim().length > 0)
+    .filter((line) => line.trim().length > 0 && !FRAME_ROW.test(line))
     .slice(-TAIL_LINES)
   for (let i = tail.length - 1; i >= 0; i--) {
     const line = tail[i]!

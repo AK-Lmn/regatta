@@ -7,10 +7,13 @@
 //   - OpenCode writes "esc interrupt" without the "to", so a turn read as quiet, never as working
 //   - the questions Gemini CLI asks with its AskUser tool or its plan approval are no numbered
 //     confirmation, so the pane read as working or quiet while the agent stood still
+//   - the usage-limit choice of Gemini CLI stands in a tall frame, and the rows of the frame counted
+//     against the twelve the limit scan reads, so the message above them went unheard
 
 import { describe, expect, it } from 'vitest'
 import type { AgentKind, SignalSource } from '../../shared/types'
 import { StatusTracker } from './tracker'
+import { detectLimit } from '../relay'
 
 const SIGNALS: Partial<Record<AgentKind, SignalSource>> = { codex: 'notify' }
 
@@ -252,5 +255,33 @@ ${'─'.repeat(80)}`
     s.onInput('1\r')
     s.onScreen(GEMINI_WORKING)
     expect(s.get().state).toBe('working')
+  })
+})
+
+// Gemini CLI 0.74.1: the usage-limit choice. The rows are built exactly as the source builds them:
+// the message of hooks/useQuotaAndFallback.ts lines 162-172 (the model name the free tier gets is
+// "all Pro models"), in the round frame of components/ProQuotaDialog.tsx with its padding and the
+// margins around the choices, and the choices of lines 79-101 for a terminal quota error.
+const GEMINI_PRO_QUOTA = `╭────────────────────────────────────────────────────────╮
+│                                                        │
+│ Usage limit reached for all Pro models.                │
+│ Access resets at 3:45 PM CST.                          │
+│ /stats model for usage details                         │
+│ /model to switch models.                               │
+│ /auth to switch to API key.                            │
+│                                                        │
+│                                                        │
+│ ● 1. Switch to gemini-flash                            │
+│   2. Upgrade for higher limits                         │
+│   3. Stop                                              │
+│                                                        │
+│                                                        │
+╰────────────────────────────────────────────────────────╯`
+
+describe('the usage-limit choice of gemini', () => {
+  it('is heard inside its tall frame', () => {
+    const found = detectLimit(GEMINI_PRO_QUOTA, 1_000_000)
+    expect(found).not.toBeNull()
+    expect(found?.text).toContain('Usage limit reached')
   })
 })
