@@ -253,20 +253,4 @@ describe('Notifier', () => {
 
     expect(factory).not.toHaveBeenCalled()
   })
-
-  it('goes on after the clock was set back', () => {
-    const c = clock(100 * 3_600_000)
-    const session = makeSession()
-    const factory = vi.fn((opts) => ({ show: vi.fn(), onclick: opts.onClick }))
-    const notifier = new Notifier(makeDeps(session, { now: c.now }), factory)
-    const status = (state: SessionStatus['state']): SessionStatus => ({ state, since: c.now(), reason: 'x', source: 'hook' })
-    notifier.onStatus('s1', status('waiting'), null)
-    const working = status('working')
-    notifier.onStatus('s1', working, status('waiting'))
-    c.advance(-3 * 3_600_000)
-    notifier.onStatus('s1', status('idle'), working)
-    c.advance(30_000)
-    notifier.onStatus('s1', status('waiting'), status('working'))
-    expect(factory.mock.calls.map(([opts]) => opts.title)).toEqual(['Claude Code needs you', 'Claude Code is ready', 'Claude Code needs you'])
-  })
 })

@@ -1,4 +1,4 @@
-// One long, messy day: panes in two projects, driven through the real sessions, hook server, checkpoints and settings, with
+// One long, messy day: panes in two projects, driven through the real sessions, hook server and checkpoints, with
 // invented agent programs in real terminals. Every test goes on where the one before it stopped.
 
 import { execFileSync } from 'node:child_process'
@@ -11,9 +11,6 @@ import type { AgentKind, DetectedAgent, SessionState } from '../shared/types'
 import { Checkpoints } from './checkpoints'
 import { HookServer } from './hooks'
 import { SessionManager } from './sessions'
-
-vi.mock('electron', () => ({ Notification: class {} }))
-const { Notifier } = await import('./notifier')
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 
@@ -122,21 +119,14 @@ void (async () => {
 `
 
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
-const HOUR = 3_600_000
-
 describe('one messy day', () => {
   let world: string
   const at = (...parts: string[]): string => join(world, ...parts)
   const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 
-  /** How far the clock of the computer is from the real time. */
-  let ahead = 0
-  const realNow = Date.now
-
   let hooks: HookServer
   let sessions: SessionManager
   let checkpoints: Checkpoints
-  let told: string[] = []
   /** Ends the copy of the app that runs as a crash does: nothing more is written down. */
   let crash: () => void
 
@@ -157,23 +147,12 @@ describe('one messy day', () => {
     const agent = (kind: AgentKind, signals: DetectedAgent['signals'], script: string): DetectedAgent => ({
       kind, name: kind, short: kind, command: kind, args: [at(script)], monogram: 'X', color: '#000000', signals, installed: true, path: process.execPath, version: '2.1.358 (Claude Code)'
     })
-    const last = new Map<string, SessionState>()
-    const notifier = new Notifier(
-      { prefs: () => ({ notifications: true }), session: (id) => sessions.get(id), windowFocused: () => false, focusSession: () => undefined },
-      ({ title }) => ({ show: () => void told.push(title), onclick: null })
-    )
     sessions = new SessionManager({
       env: () => ({ ...(process.env as Record<string, string>), HOME: at('home') }),
       agents: () => [agent('claude', 'hooks', 'claude.cjs'), agent('grok', 'output', 'plain.cjs')],
       hooks,
       workspaceRoot: () => at('one'),
-      emit: (channel, payload) => {
-        if (channel !== 'session:status') return
-        const { id, status } = payload as { id: string; status: NonNullable<ReturnType<SessionManager['get']>>['status'] }
-        const before = last.get(id)
-        notifier.onStatus(id, status, before ? { ...status, state: before } : null)
-        last.set(id, status.state)
-      },
+      emit: () => undefined,
       quietAfterSec: () => 2,
       createWorktree: () => Promise.reject(new Error('not used')),
       steps: {
@@ -189,7 +168,6 @@ describe('one messy day', () => {
 
   beforeAll(async () => {
     world = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-day-')))
-    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ahead)
     for (const dir of ['home', 'store', 'one', 'two']) mkdirSync(at(dir))
     writeFileSync(at('claude.cjs'), CLAUDE)
     writeFileSync(at('plain.cjs'), PLAIN)
@@ -206,7 +184,6 @@ describe('one messy day', () => {
     sessions?.disposeAll()
     await checkpoints?.quit()
     hooks?.stop()
-    vi.restoreAllMocks()
     rmSync(world, { recursive: true, force: true })
   })
 
@@ -298,16 +275,13 @@ describe('one messy day', () => {
     expect(file(plain, 'plain-no-net.txt')).toBeNull()
   })
 
-  it('11:00 questions wait through a sleep of six hours, also one of a kind nobody knows yet', async () => {
+  it('11:00 two questions wait for answers, including an unfamiliar notice', async () => {
     const [claude, plain] = two as [Pane, Pane]
     await send(claude, 'odd odd.txt', () => state(claude) === 'waiting')
     await send(one[1]!, 'ask asked.txt', () => state(one[1]!) === 'waiting')
-    ahead += 6 * HOUR
     await wait(2500)
     expect([state(claude), state(one[1]!)]).toEqual(['waiting', 'waiting'])
-    // A pane at work before the sleep is not idle after it.
     await send(one[2]!, 'slow asleep.txt')
-    ahead += 6 * HOUR
     await wait(1500)
     expect(['working', 'quiet']).toContain(state(one[2]!))
     // An agent that waits in one project holds up nothing in the other.
@@ -345,24 +319,6 @@ describe('one messy day', () => {
     await vi.waitUntil(() => state(noisy) === 'idle', { timeout: 40_000 })
     await ready(plain)
     expect(sessions.screenText(noisy.id)).toContain('done')
-  })
-
-  it('14:00 the clock is set back twelve hours: a turn still ends, and the person is still told', async () => {
-    const [claude, plain] = one as [Pane, Pane]
-    await send(claude, 'ask before-clock.txt', () => state(claude) === 'waiting')
-    ahead -= 12 * HOUR
-    told = []
-    sessions.write(claude.id, '1')
-    await vi.waitUntil(() => state(claude) === 'idle')
-    await send(claude, 'ask after-clock.txt', () => state(claude) === 'waiting')
-    expect(told).toEqual(['Claude Code needs you'])
-    sessions.write(claude.id, '1')
-    await vi.waitUntil(() => state(claude) === 'idle')
-    // Before the next agent begins: two steps at once are nobody's to roll back.
-    const step = await stepOf(claude, 'ask after-clock.txt')
-    await send(plain, 'write plain-clock.txt')
-    await vi.waitUntil(() => steps(plain).some((s) => paths(s).includes('plain-clock.txt')), { timeout: 10_000 })
-    expect((await checkpoints.rollback(step.id)).verified).toBe(true)
   })
 
   it('15:00 a merge that is not finished stays as it is through a turn and its roll back', async () => {

@@ -49,8 +49,7 @@ export class StatusTracker {
   /** The same for a dialog that is known row by row (dialogs.ts). */
   private liveDialog: string | null = null
   private answeredDialog: string | null = null
-  private readonly clock: () => number
-  private lastLook = -Infinity
+  private readonly now: () => number
   private readonly quietAfterMs: number
   private readonly submitWindowMs: number
   private readonly hookAuthorityMs: number
@@ -60,27 +59,11 @@ export class StatusTracker {
     private readonly signals: SignalSource,
     opts: TrackerOptions = {}
   ) {
-    this.clock = opts.now ?? Date.now
+    this.now = opts.now ?? Date.now
     this.quietAfterMs = opts.quietAfterMs ?? 8000
     this.submitWindowMs = opts.submitWindowMs ?? 30000
     this.hookAuthorityMs = opts.hookAuthorityMs ?? 10 * 60 * 1000
     this.status = { state: 'starting', since: this.now(), reason: 'launched', source: 'process' }
-  }
-
-  /** The time. When the clock of the computer was set back, all times kept here move with it, or silence would count from later. */
-  private now(): number {
-    const t = this.clock()
-    const back = this.lastLook - t
-    if (back > 0) {
-      this.lastOutputAt -= back
-      this.touchedAt -= back
-      // 0 means never.
-      if (this.lastSubmitAt > 0) this.lastSubmitAt = Math.max(1, this.lastSubmitAt - back)
-      if (this.lastHookAt > 0) this.lastHookAt = Math.max(1, this.lastHookAt - back)
-      this.status = { ...this.status, since: this.status.since - back }
-    }
-    this.lastLook = t
-    return t
   }
 
   /** What it does as far as anybody can tell. Whatever protects files or work goes by this. */

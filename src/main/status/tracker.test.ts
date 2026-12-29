@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { GEMINI } from './input-box.screens'
 import { StatusTracker } from './tracker'
 
 function clock(start = 1_000_000) {
@@ -296,45 +295,5 @@ describe('StatusTracker: exit', () => {
     expect(bad.onExit(1).state).toBe('failed')
     const killed = new StatusTracker('shell', 'output')
     expect(killed.onExit(null).reason).toBe('process was stopped')
-  })
-})
-
-describe('StatusTracker: the clock of the computer is set back', () => {
-  const HOUR = 3_600_000
-
-  it('still sees that a pane went silent', () => {
-    const c = clock(100 * HOUR)
-    const s = new StatusTracker('codex', 'notify', { now: c.now })
-    s.onInput('fix the tests\r')
-    s.onOutput('reading files\r\n')
-    c.advance(1000)
-    s.tick()
-    c.advance(-3 * HOUR)
-    expect(s.tick()).toBeNull()
-    c.advance(7000)
-    expect(s.tick()).toMatchObject({ state: 'quiet', reason: 'no output for 8 s' })
-  })
-
-  it('still sees an empty input box as ready, and does not take what a pane draws hours after Enter for work', () => {
-    const c = clock(100 * HOUR)
-    const s = new StatusTracker('gemini', 'output', { now: c.now })
-    s.onInput('fix the tests\r')
-    s.onOutput('done\r\n')
-    c.advance(-3 * HOUR)
-    s.onScreen(GEMINI)
-    c.advance(9000)
-    expect(s.tick()?.state).toBe('idle')
-    c.advance(HOUR)
-    expect(s.onOutput('a tip\r\n')).toBeNull()
-  })
-
-  it('still ends the word of a hook after its time', () => {
-    const c = clock(100 * HOUR)
-    const s = new StatusTracker('claude', 'hooks', { now: c.now })
-    s.onHook('PreToolUse', {})
-    c.advance(-3 * HOUR)
-    expect(s.tick()).toBeNull()
-    c.advance(11 * 60_000)
-    expect(s.tick()?.state).toBe('quiet')
   })
 })

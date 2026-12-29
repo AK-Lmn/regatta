@@ -20,8 +20,6 @@ export interface ScheduleRun {
   note: string
   conversationId: string | null
   flowRunId: string | null
-  /** It was the run of a planned time. Not set for one that was started by hand beside the plan. */
-  planned?: true
 }
 
 export interface Schedule {
