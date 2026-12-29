@@ -18,6 +18,7 @@ each CLI already records on this computer and never calls a provider's API itsel
     the pane's screen. The brief ends with "Carry on from here."
     It goes out by itself only into the normal input box of an agent Regatta knows (`status/input-box.ts`).
     After a question, without that box in 30 seconds, or with another agent, the new pane offers it with a button.
+    If the new agent ends first, its pane says so and keeps the brief to copy, without a button.
 - Shown in the Inbox like any other waiting session.
 
 ## 2. Accounts (several sign-ins per CLI)

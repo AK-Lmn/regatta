@@ -78,7 +78,7 @@ what the user chose after being shown it; that is the user's own action, like em
      before the move, `trashOwnedWorktree` asks `processesInside` (as in Empty trash) about the lane folder,
      so a program that starts while the move is prepared still keeps the lane. The inventory covers a working
      folder, an open or memory-mapped file, and a command-line argument at or below the lane at a path-separator
-     boundary, including `--option=/path`. Linux reads `/proc/<pid>/cwd`, `fd`, `cmdline`, `exe` and `maps`.
+     boundary, including `--option=/path` and a path relative to the program's working folder. Linux reads `/proc/<pid>/cwd`, `fd`, `cmdline`, `exe` and `maps`.
      macOS combines a complete `lsof` listing with `ps` command lines; because `ps` does not preserve argument
      boundaries, its raw text comparison is conservative. The current Regatta process and the listing tools
      themselves are excluded, while agent-started programs count. A lane picked in Settings > Storage stays while a
