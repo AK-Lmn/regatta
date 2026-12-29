@@ -37,6 +37,15 @@ const HOOK_START_CEILING_MS = 25_000
 /** The hooks that end a turn of Claude Code: one of the first three for each turn, and the last when it closes. */
 const TURN_ENDS = ['Stop', 'StopFailure', 'Interrupt', 'SessionEnd']
 
+/**
+ * Claude Code does not wait for these two hooks. They can come when the next prompt is at work already, or be about a helper
+ * agent, while the turn goes on.
+ */
+function isOfAnotherTurn(event: string, payload: Record<string, unknown>, promptId: unknown): boolean {
+  if (event !== 'Interrupt' && event !== 'StopFailure') return false
+  return Boolean(payload['agent_id'] || (promptId && payload['prompt_id'] && payload['prompt_id'] !== promptId))
+}
+
 /** Extra control for input that must not reach the pane after it was cancelled. */
 export interface WriteControl {
   /** Checked again after time in the queue, so cancelled input never reaches the pane. */
@@ -94,6 +103,8 @@ interface Session {
   hookCapable: boolean
   /** A hook event has arrived, so the hooks are known to work and now mark the step boundaries. */
   hookSeen: boolean
+  /** The id Claude Code gave the last prompt. Older versions give none. */
+  promptId?: unknown
   /** Input held back until the opening checkpoint exists, in order. */
   inputQueue: QueuedInput[]
   draining: boolean
@@ -818,7 +829,10 @@ export class SessionManager {
       const transcript = (payload as Record<string, unknown>)['transcript_path']
       if (typeof transcript === 'string' && transcript) s.info.transcriptPath = transcript
     }
+    const fields = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>
+    if (isOfAnotherTurn(event, fields, s.promptId)) return
     if (event === 'UserPromptSubmit' && typeof payload === 'object' && payload !== null) {
+      s.promptId = fields['prompt_id']
       const prompt = (payload as Record<string, unknown>)['prompt']
       if (typeof prompt === 'string' && prompt.trim()) s.lastPrompt = prompt.trim().slice(0, MAX_PROMPT)
     }

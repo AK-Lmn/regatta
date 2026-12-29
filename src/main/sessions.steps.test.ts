@@ -659,6 +659,40 @@ describe('finding 16: Claude Code steps follow hooks, not status changes', () =>
     expect(manager.get(id)?.status.state).toBe('working')
   })
 
+  it.each([
+    ['Interrupt', { prompt_id: 'one' }],
+    ['StopFailure', { prompt_id: 'one', error: 'server_error' }],
+    ['Interrupt', { prompt_id: 'two', agent_id: 'helper' }],
+    ['StopFailure', { prompt_id: 'two', agent_id: 'helper', error: 'server_error' }]
+  ])('%s of another turn or of a helper agent (%o) ends nothing', async (event, payload) => {
+    const { manager, calls } = setup(agent('claude', 'hooks'), () => {})
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    manager.onHook(id, 'UserPromptSubmit', { prompt: 'first', prompt_id: 'one' })
+    await flush()
+    manager.onHook(id, 'UserPromptSubmit', { prompt: 'sent while the first was at work', prompt_id: 'two' })
+    await flush()
+    manager.onHook(id, event, payload)
+    await flush()
+    expect(manager.get(id)?.status.state).toBe('working')
+    expect(calls).toEqual(['start'])
+    manager.onHook(id, event, { ...payload, prompt_id: 'two', agent_id: undefined })
+    await flush()
+    expect(calls).toEqual(['start', 'end'])
+  })
+
+  it.each([
+    [{ prompt: 'first' }, { prompt_id: 'one' }],
+    [{ prompt: 'first', prompt_id: 'one' }, {}]
+  ])('Interrupt without an id to compare ends the step (%o, %o)', async (submit, payload) => {
+    const { manager, calls } = setup(agent('claude', 'hooks'), () => {})
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    manager.onHook(id, 'UserPromptSubmit', submit)
+    await flush()
+    manager.onHook(id, 'Interrupt', payload)
+    await flush()
+    expect(calls).toEqual(['start', 'end'])
+  })
+
   it('opens the step on Enter before the prompt is delivered, then adopts the hook label', async () => {
     const gate = deferred()
     const { manager, steps } = setup(agent('claude', 'hooks'), () => gate.promise)
