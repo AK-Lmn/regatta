@@ -405,7 +405,7 @@ describe('one messy day', () => {
     await openApp()
     const listed = checkpoints.project(at('one'))
     expect(listed.map((s) => s.id)).toEqual(expect.arrayContaining(known))
-    expect(listed.find((s) => s.label === 'slow killed.txt')).toMatchObject({ files: [], failed: expect.stringContaining('Regatta ended before this turn did') })
+    expect(listed.find((s) => s.label === 'slow killed.txt')).toMatchObject({ files: [], failed: expect.stringContaining('Regatta ended before this turn was saved') })
     const again = await open('grok', 'one')
     await send(again, 'write evening.txt')
     await ready(again)

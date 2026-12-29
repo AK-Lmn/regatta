@@ -2350,7 +2350,9 @@ export class Checkpoints {
       for (const [id, from] of this.dropped) if (from === shadowDir) this.dropped.delete(id)
       if (this.finishedOps.delete(shadowDir)) this.clearJournal(shadowDir)
       for (const step of this.allSteps.values()) {
-        if (step.shadowDir === shadowDir && this.unsaved.delete(step.id)) this.deps.emitChanged(step.sessionId)
+        if (step.shadowDir !== shadowDir || !this.unsaved.delete(step.id)) continue
+        this.dropNote(this.openNote(shadowDir, step.id))
+        this.deps.emitChanged(step.sessionId)
       }
       fsyncDir(shadowDir)
       return true
@@ -2511,7 +2513,7 @@ export class Checkpoints {
   }
 
   /**
-   * Turns that were cut off with Regatta itself: a crash, or no power. What the agent changed until then is in no step, and
+   * Turns that were cut off with Regatta itself: a crash, or no power. Also ones whose end could not be saved until then. What the agent changed until then is in no step, and
    * a snapshot now could hold work of the user, so each is listed as failed. Without that nothing would tell of it, neither
    * in the list nor at the roll back of a step before it.
    */
@@ -2530,7 +2532,7 @@ export class Checkpoints {
         // That Regatta records the end itself.
         if (raw.pid && raw.pid !== process.pid && isRunning(raw.pid)) continue
         notes.push(name)
-        const text = 'Regatta ended before this turn did'
+        const text = 'Regatta ended before this turn was saved'
         const failed = `Checkpoint end failed: ${text}`
         const checked = this.validateStep({ ...raw, end: '', files: [], endedAt: raw.startedAt, failed, blockedReason: brokenReason(text) }, shadowDir, '')
         // Its end was saved after all, or it was listed as not protected already.
@@ -2923,7 +2925,10 @@ export class Checkpoints {
       await this.trim(ctx)
       if (!this.saveSteps(open.shadowDir)) this.unsaved.add(step.id)
       this.deps.emitChanged(open.sessionId)
-    }).finally(() => this.dropNote(this.openNote(open.shadowDir, open.id)))
+    }).finally(() => {
+      // Without its record the note stays: if that never gets saved, the next start knows of this turn.
+      if (!this.unsaved.has(open.id)) this.dropNote(this.openNote(open.shadowDir, open.id))
+    })
   }
 
   /** What the window gets to see of a step. */

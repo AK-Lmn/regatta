@@ -2,6 +2,7 @@
 
 import { execFileSync } from 'node:child_process'
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -257,9 +258,9 @@ describe('a turn that Regatta did not see the end of', () => {
     // The first copy is gone from here on.
     for (const again of [make({}, first.base).c, make({}, first.base).c]) {
       const [lost, known, ...more] = again.project(cwd)
-      expect(lost).toMatchObject({ label: 'cut off', files: [], failed: 'Checkpoint end failed: Regatta ended before this turn did' })
+      expect(lost).toMatchObject({ label: 'cut off', files: [], failed: 'Checkpoint end failed: Regatta ended before this turn was saved' })
       expect([known?.id, more]).toEqual([before.id, []])
-      expect((await again.rollback(lost!.id)).refused).toContain('Regatta ended before this turn did')
+      expect((await again.rollback(lost!.id)).refused).toContain('Regatta ended before this turn was saved')
       expect((await again.preview(before.id)).unrecorded).toContain('"cut off" ran later')
     }
     expect(readFileSync(join(cwd, 'c.txt'), 'utf8')).toBe('half done\n')
@@ -285,6 +286,31 @@ describe('a turn that Regatta did not see the end of', () => {
     await first.c.stepEnd('s1')
     await turn(second.c, 's2', cwd, 'next', () => writeFileSync(join(cwd, 'c.txt'), 'c agent\n'))
     expect(make({}, first.base).c.project(cwd).map((s) => [s.label, s.failed]).sort()).toEqual([['at work', undefined], ['next', undefined]])
+  })
+
+  it('is not forgotten when its end could not be saved before Regatta ended', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    await turn(c, 's1', cwd, 'one', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
+    const dir = shadowDirOf(base)
+    const blocked = join(dir, `steps.json.${process.pid}.tmp`)
+    const notes = (): string[] => readdirSync(dir).filter((name) => name.startsWith('open-'))
+    mkdirSync(blocked)
+    await turn(c, 's1', cwd, 'two', () => writeFileSync(join(cwd, 'c.txt'), 'c agent\n'))
+    expect(notes()).toHaveLength(1)
+    // As a start after a crash finds it: the list has only the first.
+    const crashed = temp('regatta-crashed-')
+    cpSync(base, crashed, { recursive: true })
+    rmSync(join(shadowDirOf(crashed), `steps.json.${process.pid}.tmp`), { recursive: true })
+    const [lost, one] = make({}, crashed).c.project(cwd)
+    expect(lost).toMatchObject({ label: 'two', failed: 'Checkpoint end failed: Regatta ended before this turn was saved' })
+    expect(one).toMatchObject({ label: 'one' })
+
+    // Without a crash the next save gets it.
+    rmSync(blocked, { recursive: true })
+    await turn(c, 's1', cwd, 'three', () => writeFileSync(join(cwd, 'c.txt'), 'c again\n'))
+    expect(notes()).toEqual([])
+    expect(make({}, base).c.project(cwd).map((s) => [s.label, s.failed])).toEqual([['three', undefined], ['two', undefined], ['one', undefined]])
   })
 
   it('leaves no note once its end is saved, or when it changed nothing', async () => {
