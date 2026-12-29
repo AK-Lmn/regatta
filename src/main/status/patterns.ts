@@ -24,8 +24,8 @@ export const WAITING: Pattern[] = [
 export const WORKING: Pattern[] = [
   { re: /esc to (?:interrupt|cancel)/i, label: 'busy (shows esc to interrupt)' },
   // OpenCode 2.6.7 drops the "to": "esc interrupt" while a turn runs, "esc again to interrupt" once armed
-  // (packages/tui/src/component/prompt/index.tsx, rendered only when the session status is running).
-  { re: /esc (?:again to )?interrupt\b/i, label: 'busy (shows esc interrupt)' },
+  // (packages/tui/src/component/prompt/index.tsx). Its row starts with that, behind the spinner at most.
+  { re: /^\s*(?:[^\sA-Za-z]{1,12}\s+)?esc (?:again to )?interrupt(?:\s{2}|\s*$)/im, label: 'busy (shows esc interrupt)' },
   { re: /\bworking\b.*\(\d+s/i, label: 'busy (shows a timer)' },
   { re: /\bthinking\b|\breasoning\b/i, label: 'thinking' },
   { re: /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✻✶✳✢·]\s+\w+(?:ing|…)/u, label: 'busy (spinner)' }

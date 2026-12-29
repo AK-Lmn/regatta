@@ -41,6 +41,8 @@ export class StatusTracker {
   private echo = false
   /** The screen ended with a prompt and nothing behind it. */
   private bare = false
+  /** The screen, as last read, ends with the agent's empty input box and shows no sign of work. */
+  private boxOpen = false
   /** Text of the question currently shown, and of the last question the user answered. */
   private liveQuestion: string | null = null
   private answeredQuestion: string | null = null
@@ -126,6 +128,7 @@ export class StatusTracker {
     const bottom = recent.map((r) => r.text).join('\n')
     const lastLine = filled[filled.length - 1]?.text ?? ''
     this.bare = looksLikeShellPrompt(this.agent, lastLine) || looksLikeAgentPrompt(this.agent, lastLine)
+    this.boxOpen = false
 
     // A dialog can stay on screen for a moment after the answer. Once it is gone, the same words are a new question.
     const dialog = openDialog(
@@ -168,17 +171,16 @@ export class StatusTracker {
     if (!authority && looksLikeAgentPrompt(this.agent, lastLine)) {
       return this.set('idle', this.status.state === 'starting' ? 'at its prompt' : 'back at its prompt', 'output')
     }
-    // The rich input boxes of Gemini, Qwen and the others in input-box.ts are no bare prompt, but they are
-    // just as ready. Dialogs, questions and working rows are all read first, so a box beside them loses.
-    if (!authority && inputBoxOpen(this.agent, screen.split('\n'))) {
-      return this.set('idle', this.status.state === 'starting' ? 'at its input box' : 'back at its input box', 'output')
-    }
+    // The rich input boxes of Gemini, Qwen and the others in input-box.ts are no bare prompt. They also stand there
+    // while the agent works, and right after a prompt was sent, so alone they say nothing: see tick.
+    this.boxOpen = !authority && inputBoxOpen(this.agent, bottom.split('\n')) && matchWorking(screen) === null
     return null
   }
 
   /** The user typed into the pane, or it got another size (no data). Enter counts as a submit. */
   onInput(data: string, submit = /[\r\n]/.test(data)): SessionStatus | null {
     if (this.isFinal()) return null
+    this.boxOpen = false // until the screen is read again
     if (!submit) {
       this.touchedAt = this.now()
       return null
@@ -274,10 +276,12 @@ export class StatusTracker {
     if (this.isFinal()) return null
     const t = this.now()
     const s = this.status.state
-    if (s !== 'working' && s !== 'starting') return null
+    if (s !== 'working' && s !== 'starting' && !(s === 'quiet' && this.boxOpen)) return null
     if (this.status.source === 'hook' && this.hookAuthority(t)) return null
     const silentFor = t - Math.max(this.lastOutputAt, this.status.since)
-    if (silentFor >= this.quietAfterMs) {
+    if (s === 'quiet' ? t - this.lastOutputAt >= this.quietAfterMs : silentFor >= this.quietAfterMs) {
+      // Silent for so long, its input box empty and no sign of work on the screen: it is ready for a prompt.
+      if (this.boxOpen) return this.set('idle', 'at its input box', 'timer')
       return this.set('quiet', `no output for ${Math.round(silentFor / 1000)} s`, 'timer')
     }
     return null

@@ -3,7 +3,8 @@
 //
 // These are the screens behind the repairs of this branch:
 //   - a ready pane of Gemini CLI or Qwen Code (and Codex, and Claude Code with a hint) never went idle,
-//     because only a bare "> " row counted as ready although input-box.ts knows their input boxes
+//     because only a bare "> " row counted as ready although input-box.ts knows their input boxes. The box
+//     also stands there while the agent works, so it counts only after eight silent seconds
 //   - OpenCode writes "esc interrupt" without the "to", so a turn read as quiet, never as working
 //   - the questions Gemini CLI asks with its AskUser tool or its plan approval are no numbered
 //     confirmation, so the pane read as working or quiet while the agent stood still
@@ -19,6 +20,19 @@ const SIGNALS: Partial<Record<AgentKind, SignalSource>> = { codex: 'notify' }
 
 function tracker(agent: AgentKind, now: () => number = () => 1_000_000): StatusTracker {
   return new StatusTracker(agent, SIGNALS[agent] ?? 'output', { now })
+}
+
+/** What a pane is read as when its last screen has stood there for ten silent seconds. */
+function rest(agent: AgentKind, ...screens: string[]): string {
+  let at = 1_000_000
+  const s = tracker(agent, () => at)
+  for (const screen of screens) {
+    at += 200
+    s.onScreen(screen)
+  }
+  at += 10_000
+  s.tick()
+  return s.get().state
 }
 
 /** What a fresh pane is read as once its first screen is in. */
@@ -121,7 +135,9 @@ describe('ready panes of agents with a rich input box', () => {
     ['qwen', QWEN_YOLO],
     ['claude', CLAUDE_HINT]
   ] as Array<[AgentKind, string]>)('%s reads as idle, not starting or quiet (%#)', (agent, screen) => {
-    expect(start(agent, screen)).toBe('idle')
+    expect(rest(agent, screen)).toBe('idle')
+    // The box alone says nothing, only the silence with it.
+    expect(start(agent, screen)).toBe('starting')
   })
 
   it.each([
@@ -131,25 +147,68 @@ describe('ready panes of agents with a rich input box', () => {
     let at = 1_000_000
     const s = tracker(agent, () => at)
     s.onScreen(screen)
-    expect(s.get().state).toBe('idle')
-    at += 30_000
-    s.tick()
-    expect(s.get().state).toBe('idle')
+    for (let i = 0; i < 4; i++) {
+      at += 10_000
+      s.tick()
+      expect(s.get().state).toBe('idle')
+    }
   })
 })
 
 describe('a working row beats the input box', () => {
   it('gemini: the box under the spinner does not read as idle', () => {
     expect(start('gemini', GEMINI_WORKING)).toBe('working')
+    expect(rest('gemini', GEMINI_WORKING)).not.toBe('idle')
   })
 
-  it('gemini: idle again once the spinner row is gone', () => {
-    const s = tracker('gemini')
-    s.onInput('fix the tests\r')
-    s.onScreen(GEMINI_WORKING)
-    expect(s.get().state).toBe('working')
+  it('gemini: a sign of work far above the box counts too', () => {
+    const list = Array.from({ length: 12 }, (_, i) => `  ☐ step ${i + 1}`).join('\n')
+    const screen = GEMINI_WORKING.replace('\n\n', `\n${list}\n\n`)
+    expect(rest('gemini', screen)).toBe('quiet')
+  })
+
+  it('gemini: a box that is not at the end of the screen is not the one in use', () => {
+    const below = Array.from({ length: 9 }, (_, i) => `output ${i + 1}`).join('\n')
+    expect(rest('gemini', `${GEMINI_READY}\n${below}`)).toBe('quiet')
+  })
+
+  it('gemini: still working right after a prompt was sent, idle again after eight silent seconds', () => {
+    let at = 1_000_000
+    const s = tracker('gemini', () => at)
     s.onScreen(GEMINI_READY)
+    s.onInput('fix the tests\r')
+    // The box is empty again and the spinner is not drawn yet.
+    at += 200
+    s.onOutput('x')
+    s.onScreen(GEMINI_READY)
+    s.tick()
+    expect(s.get().state).toBe('working')
+    at += 200
+    s.onScreen(GEMINI_WORKING)
+    s.tick()
+    expect(s.get().state).toBe('working')
+    at += 20_000
+    s.onOutput('x')
+    s.onScreen(GEMINI_READY)
+    at += 7_000
+    s.tick()
+    expect(s.get().state).toBe('working')
+    at += 1_000
+    s.tick()
     expect(s.get().state).toBe('idle')
+  })
+
+  it('gemini: a prompt that brings nothing on the screen does not end as idle', () => {
+    let at = 1_000_000
+    const s = tracker('gemini', () => at)
+    s.onScreen(GEMINI_READY)
+    at += 10_000
+    s.tick()
+    expect(s.get().state).toBe('idle')
+    s.onInput('fix the tests\r')
+    at += 10_000
+    s.tick()
+    expect(s.get().state).toBe('quiet')
   })
 })
 
@@ -160,6 +219,10 @@ describe('opencode working rows', () => {
     ['a running turn at 140 columns', OPENCODE_WIDE]
   ] as Array<[string, string]>)('opencode works: %s', (_name, screen) => {
     expect(start('opencode', screen)).toBe('working')
+  })
+
+  it('an answer that only names the key is no sign of work', () => {
+    expect(start('opencode', 'Press esc interrupt to stop it.\nIn OpenCode the key is esc interrupt.')).not.toBe('working')
   })
 
   it('the ready home screen reads neither as working nor as idle', () => {
@@ -283,5 +346,17 @@ describe('the usage-limit choice of gemini', () => {
     const found = detectLimit(GEMINI_PRO_QUOTA, 1_000_000)
     expect(found).not.toBeNull()
     expect(found?.text).toContain('Usage limit reached')
+  })
+
+  it('is heard with a row or two below the frame, and not when the frame has scrolled up', () => {
+    expect(detectLimit(`${GEMINI_PRO_QUOTA}\n~/project   gemini-pro`, 1_000_000)).not.toBeNull()
+    const more = Array.from({ length: 12 }, (_, i) => `answer ${i + 1}`).join('\n')
+    expect(detectLimit(`${GEMINI_PRO_QUOTA}\n${more}`, 1_000_000)).toBeNull()
+  })
+
+  it('an older message above another dialog does not count again', () => {
+    const rows = Array.from({ length: 6 }, (_, i) => `answer ${i + 1}`).join('\n')
+    const screen = `Usage limit reached for all Pro models.\n${rows}\n${GEMINI_ASK_USER}`
+    expect(detectLimit(screen, 1_000_000)).toBeNull()
   })
 })
