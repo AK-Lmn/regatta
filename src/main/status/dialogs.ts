@@ -132,7 +132,8 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
       break
     case 'opencode': {
       // Only this one row: its input box has more of them, before its lower edge is drawn.
-      if (OPENCODE_EDGE.test(last)) rows = rows.slice(0, -1)
+      // The caller gives a fixed number of rows, so the same question has the same rows with and without it.
+      rows = OPENCODE_EDGE.test(last) ? rows.slice(0, -1) : rows.slice(-7)
       const hints = rows[rows.length - 1] ?? ''
       if (OPENCODE_PERMISSION.test(hints) || OPENCODE_REASON.test(hints)) label = PERMISSION
       else if (OPENCODE_FORM.test(hints)) label = QUESTION
