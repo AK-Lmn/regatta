@@ -1,5 +1,7 @@
 // What a person typed, without the keys and terminal reports between the letters.
 
+import type { AgentKind } from '../shared/types'
+
 /** The start of a key sequence whose end has not arrived yet, and when it came. */
 export interface HeldKey {
   text: string
@@ -31,6 +33,17 @@ const PASTE_IDLE_MS = 1000
  */
 export function enterDelay(text: string): number {
   return /[\r\n]/.test(text) ? 200 : 80
+}
+
+/**
+ * How long after `before` the held back `next` goes in. Written at once they arrive as one piece, which a TUI takes for a
+ * paste: it does not see the Enter, or reads Escape and a letter as an Alt key. Never longer than there was between them.
+ */
+export function heldGap(before: string, next: string, apart: number): number {
+  if (before === '\x1b') return Math.min(apart, 80)
+  // The mouse reports every move, and nobody takes that for a paste.
+  if (isTerminalReport(next)) return 0
+  return Math.min(apart, /^[\r\n]$/.test(next) ? enterDelay(before) : 10)
 }
 
 /**
@@ -106,4 +119,14 @@ const REPORT =
 /** True when nobody typed this. Arrow keys, Escape and pasted text count as typed. */
 export function isTerminalReport(data: string): boolean {
   return data.length <= 4096 && REPORT.test(data)
+}
+
+/** Keys that only move about or delete: arrows, Home, End, Page Up and Down, Delete, Backspace. */
+const MOVES = /^(?:\x1b(?:\[(?:[\d;]{0,16}[A-DFH]|[1-8](?:;\d{1,3})?~)|O[A-DFH])|[\x7f\b])+$/
+/** The left mouse button. OpenCode takes a click on a choice for the answer (packages/tui/src/routes/session/permission.tsx). */
+const CLICK = /^(?:\x1b\[<0;\d{1,5};\d{1,5}[Mm])+$/
+
+/** Can this be the answer to a question on the screen, without Enter? Many dialogs take "1", "y", Escape or Shift+Tab at once. */
+export function canAnswer(data: string, agent: AgentKind): boolean {
+  return (agent === 'opencode' && CLICK.test(data)) || (data !== '' && !isTerminalReport(data) && !MOVES.test(data))
 }

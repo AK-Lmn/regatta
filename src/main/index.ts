@@ -326,9 +326,10 @@ else if (!isFirst) {
       release: (id) => checkpoints.release(id),
       // The step start is awaited by the session before it delivers submitted input, so it must settle
       // either way. Failures are logged and kept as failed steps in the history by the checkpoint store.
-      start: (id, agent, cwd, label) =>
-        checkpoints.stepStart(id, agent, cwd, label).catch((err) => console.error('[checkpoints] step start failed:', err)),
-      end: (id) => checkpoints.stepEnd(id).catch((err) => console.error('[checkpoints] step end failed:', err)),
+      start: (id, agent, cwd, label, maybe) =>
+        checkpoints.stepStart(id, agent, cwd, label, maybe).catch((err) => console.error('[checkpoints] step start failed:', err)),
+      answered: (id) => checkpoints.stepAnswered(id),
+      end: (id, unanswered) => checkpoints.stepEnd(id, unanswered).catch((err) => console.error('[checkpoints] step end failed:', err)),
       relabel: (id, label) => checkpoints.relabelStep(id, label),
       unprotected: (id, reason) => checkpoints.markUnprotected(id, reason)
     }
