@@ -200,6 +200,34 @@ function read(agent: AgentKind, screen: string): string {
 }
 
 describe('open dialogs', () => {
+  const qwenMcp = [
+    '   MCP Server: docs', '   Tool: grep',
+    ' Allow execution of MCP tool "grep" from server "docs"?',
+    ' › 1. Yes, allow once', '   2. Always allow in this project',
+    '   3. Always allow for this user', '   4. No, suggest changes (esc)',
+    '  ⠏ Waiting for user confirmation...',
+  ].join('\n')
+  const queueHint = '  Ctrl+Q to queue · ↑ to edit queued messages'
+
+  it.each([
+    ['one message and hint', ['Also update the readme', queueHint]],
+    ['one message without hint', ['Also update the readme']],
+    ['three messages, overflow and hint', ['First', 'Second', 'Third', '... (+2 more)', queueHint]],
+  ] as const)('reads a Qwen MCP dialog above %s', (_name, suffix) => {
+    const s = tracker('qwen')
+    s.onInput('do the task\r')
+    const screen = [qwenMcp, ...suffix].join('\n')
+    s.onScreen(screen)
+    expect(s.get()).toMatchObject({ state: 'waiting', reason: 'asked for permission' })
+    s.onInput('\r')
+    s.onScreen(screen)
+    expect(s.get().state).toBe('working')
+  })
+
+  it('ignores an answered Qwen dialog above the normal input box', () => {
+    const input = ['────────────────────', '>   Type your request, or /usage', '────────────────────']
+    expect(read('qwen', [qwenMcp, ...input, 'model · footer'].join('\n'))).toBe('working')
+  })
   const open: Array<[AgentKind, string, string]> = [
     ['codex', 'a command', CODEX_COMMAND],
     ['codex', 'a command of another thread', CODEX_OTHER_THREAD],
