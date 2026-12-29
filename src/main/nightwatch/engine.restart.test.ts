@@ -47,22 +47,27 @@ class NightWatch extends RealNightWatch {
 
 /** Stops every engine this file made and waits for it to finish what it was doing, then removes the folders it used. */
 async function cleanUp(): Promise<void> {
-  for (const engine of engines.splice(0)) {
-    let timer: NodeJS.Timeout | undefined
-    try {
-      engine.cancel()
-      await Promise.race([
-        engine.whenIdle(),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, 5000)
-        })
-      ])
-    } catch {
-      // Its folders may be gone, or blocked by the test itself: nothing more can be done for it.
-    } finally {
-      clearTimeout(timer)
-    }
-  }
+  // Every engine is told to stop before any wait begins. Winding a cancelled night down runs real git
+  // (its temporary worktrees are removed), which takes seconds on a slow Mac; waited for one engine
+  // after another, the waits of this file added up past the time limit of this hook.
+  await Promise.all(
+    engines.splice(0).map(async (engine) => {
+      let timer: NodeJS.Timeout | undefined
+      try {
+        engine.cancel()
+        await Promise.race([
+          engine.whenIdle(),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 5000)
+          })
+        ])
+      } catch {
+        // Its folders may be gone, or blocked by the test itself: nothing more can be done for it.
+      } finally {
+        clearTimeout(timer)
+      }
+    })
+  )
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 }
 
