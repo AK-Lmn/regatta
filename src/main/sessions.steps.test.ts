@@ -298,6 +298,18 @@ describe('output for the window', () => {
     await vi.advanceTimersByTimeAsync(121)
     expect(manager.list()[0]!.status.state).toBe('waiting')
   })
+
+  it('sends nothing of a pane that was closed', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    pty.data('held')
+    manager.remove(id)
+    // The agent still says goodbye after the hangup.
+    pty.data('bye')
+    await vi.advanceTimersByTimeAsync(50)
+    pty.exit()
+    expect(output).toEqual([])
+  })
 })
 
 describe('step names from terminal input', () => {

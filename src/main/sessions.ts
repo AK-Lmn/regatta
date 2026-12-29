@@ -414,7 +414,8 @@ export class SessionManager {
   private flush(session: Session): void {
     if (session.flushTimer) clearTimeout(session.flushTimer)
     session.flushTimer = null
-    if (!session.pending) return
+    // A closed pane can still print, and the window would make a terminal for it again.
+    if (!session.pending || !this.sessions.has(session.info.id)) return
     const data = session.pending
     session.pending = ''
     this.deps.emit('session:data', { id: session.info.id, data, end: session.outputEnd })
