@@ -66,8 +66,9 @@ function start(prompt = '> ', quietAfterSec = 60, program = AGENT) {
     quietAfterSec: () => quietAfterSec,
     createWorktree: () => Promise.reject(new Error('not used')),
     steps: {
-      start: (id, kind, cwd, label) => c.stepStart(id, kind, cwd, label),
-      end: (id) => c.stepEnd(id),
+      start: (id, kind, cwd, label, maybe) => c.stepStart(id, kind, cwd, label, maybe),
+      answered: (id) => c.stepAnswered(id),
+      end: (id, unanswered) => c.stepEnd(id, unanswered),
       relabel: (id, label) => c.relabelStep(id, label),
       unprotected: (id, reason) => c.markUnprotected(id, reason)
     }

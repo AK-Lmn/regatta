@@ -12,7 +12,7 @@ import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { readRows } from './status/rows'
 import { StatusTracker } from './status/tracker'
-import { canAnswer, editsLine, enterDelay, heldGap, isTerminalReport, typedText, type HeldKey } from './typed-text'
+import { canAnswer, editsLine, enterDelay, heldGap, isTerminalReport, isText, typedText, type HeldKey } from './typed-text'
 
 const execFile = promisify(execFileCb)
 
@@ -59,6 +59,15 @@ interface QueuedInput {
   control?: WriteControl
 }
 
+/** The question on the screen when a step opened for a key that may be the answer to it. */
+interface Asked {
+  /** The key went in. It does not when the pane is closed before that. */
+  sent: boolean
+  /** Its rows, if it is a dialog that is known row by row, and all of the screen. */
+  dialog: string | null
+  screen: string
+}
+
 interface Session {
   info: SessionInfo
   opts: CreateSessionOptions
@@ -81,7 +90,9 @@ interface Session {
   /** The step opened before its prompt was sent, so it does not have its name yet. */
   stepUnnamed: boolean
   /** The step opened for a key that may be the answer to a question, and the question is still there. */
-  stepAsked: boolean
+  asked: Asked | null
+  /** The question has a field, and what the user types stands in it. So another letter is no answer. */
+  inField: boolean
   /** The waiting prompt that the open step was opened for and named after, until it is delivered. */
   stepFor: QueuedInput | null
   /** The agent was let run before the snapshot of this step was there, so no other Enter waits for it either. */
@@ -162,8 +173,12 @@ export interface SessionDeps {
     prepare?: (sessionId: string, cwd: string) => void
     /** That pane was closed. */
     release?: (sessionId: string) => void
-    start: (sessionId: string, agent: AgentKind, cwd: string, label: string) => Promise<void> | void
-    end: (sessionId: string) => Promise<void> | void
+    /** `maybe`: only because a key can be the answer to a question. `answered` or `end` says what it was. */
+    start: (sessionId: string, agent: AgentKind, cwd: string, label: string, maybe: boolean) => Promise<void> | void
+    /** The key was the answer. */
+    answered?: (sessionId: string) => void
+    /** `unanswered`: the key was no answer. */
+    end: (sessionId: string, unanswered: boolean) => Promise<void> | void
     /** The agent was let run before the opening snapshot finished: record the step as unprotected. */
     unprotected?: (sessionId: string, reason: string) => void
     /** Gives the open step its real label (the prompt a hook reported). */
@@ -175,6 +190,11 @@ export interface SessionDeps {
 function readScreen(session: Session): { screen: string; cursorRow: number } {
   const { rows, cursorRow } = readRows(session.screen.buffer.active, session.screen.rows, session.info.agent === 'aider')
   return { screen: rows.join('\n'), cursorRow }
+}
+
+/** The screen without the pointer that a key moves from one choice to another. */
+function stillScreen(session: Session): string {
+  return readScreen(session).screen.replace(/[●›❯]/gu, ' ').replace(/ +$/gm, '')
 }
 
 export class SessionManager {
@@ -254,7 +274,8 @@ export class SessionManager {
       lastPrompt: '',
       stepOpen: false,
       stepUnnamed: false,
-      stepAsked: false,
+      asked: null,
+      inField: false,
       stepFor: null,
       stepLate: false,
       state: 'starting',
@@ -346,6 +367,13 @@ export class SessionManager {
     // Whatever was typed is gone, for example a key that ended a program.
     this.noteDraft(session, session.tracker.atBarePrompt())
     this.checkLimit(session, screen)
+    // The first letter was no answer when it stands there with the next ones, in a dialog that is known.
+    const { asked } = session
+    const text = session.typed.trim()
+    if (asked && asked.dialog !== null && !session.draining && session.tracker.dialog() !== null && text.length > 1 && screen.includes(text) && !asked.screen.includes(text)) {
+      session.inField = true
+      void this.endStep(session, true)
+    }
   }
 
   /**
@@ -437,6 +465,7 @@ export class SessionManager {
     if (!status) return
     const { info, tracker, state: before, onlyAnswersKeys: answered } = session
     session.state = status.state
+    if (status.state !== 'waiting') session.inField = false
     session.onlyAnswersKeys = tracker.onlyAnswersKeys()
     info.status = tracker.shown()
     this.deps.emit('session:status', { id: info.id, status: info.status })
@@ -449,10 +478,10 @@ export class SessionManager {
     }
     // Other agents (and Claude until its first hook arrives): a step is one stretch of working. Also one of only answering
     // keys: the key may have been a yes, and then the agent changes files. What protects them must not depend on that guess.
-    const answeredByKey = session.stepAsked && status.state !== 'waiting'
+    const answeredByKey = session.asked !== null && status.state !== 'waiting'
     if (answeredByKey) {
       // The question is gone, so a key like these was the answer to it and not the first letter of the next prompt.
-      session.stepAsked = false
+      this.answered(session)
       if (/^\s*[\dyna]\s*$/i.test(session.typed)) session.typed = ''
       session.stepUnnamed = this.hasUnsentPrompt(session)
     }
@@ -473,6 +502,22 @@ export class SessionManager {
     return session.typed.trim() !== '' || session.inputQueue.some((job) => job.submitted !== '')
   }
 
+  /** The key that the step opened for was the answer. */
+  private answered(session: Session): void {
+    if (session.asked) this.deps.steps?.answered?.(session.info.id)
+    session.asked = null
+  }
+
+  /**
+   * Is it sure that the key which the step opened for was no answer? It is when all of the screen is as it was, with a known
+   * dialog on it: that goes away once it has its answer. A question on one line can stay there while the agent works.
+   */
+  private isUnanswered(session: Session): boolean {
+    const { asked } = session
+    if (!asked) return false
+    return !asked.sent || (asked.dialog !== null && asked.dialog === session.tracker.dialog() && asked.screen === stillScreen(session))
+  }
+
   private stepName(session: Session): string {
     return session.lastPrompt.slice(0, STEP_LABEL) || `Turn at ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
   }
@@ -482,18 +527,19 @@ export class SessionManager {
   }
 
   /** Opens a checkpoint step for the session unless one is already open. Never rejects. */
-  private beginStep(session: Session, label?: string): Promise<void> {
+  private beginStep(session: Session, label?: string, maybe = false): Promise<void> {
     const steps = this.deps.steps
     const { info } = session
     if (!steps || info.agent === 'shell') return Promise.resolve()
     // A step that is already opening is not opened twice, but callers can still wait for its baseline.
     if (session.stepOpen) return session.opening ?? Promise.resolve()
     session.stepOpen = true
-    session.stepLate = session.stepUnnamed = session.stepAsked = false
+    session.stepLate = session.stepUnnamed = false
+    session.asked = maybe ? { sent: false, dialog: session.tracker.dialog(), screen: stillScreen(session) } : null
     session.stepFor = null
     const name = label || this.stepName(session)
     const opening = Promise.resolve()
-      .then(() => steps.start(info.id, info.agent, info.cwd, name))
+      .then(() => steps.start(info.id, info.agent, info.cwd, name, maybe))
       .catch(() => undefined)
     session.opening = opening
     void opening.then(() => {
@@ -515,10 +561,10 @@ export class SessionManager {
       }, ceilingMs)
     })
     const opens = !session.stepOpen
-    const begun = this.beginStep(session, job?.submitted.slice(0, STEP_LABEL))
+    const begun = this.beginStep(session, job?.submitted.slice(0, STEP_LABEL), job !== undefined && !job.submit)
     if (opens && job?.submitted) session.stepFor = job
     // It is about the prompt before, unless this is the first letter of an answer that Enter sends.
-    if (opens && job && !job.submit) session.stepAsked = session.stepUnnamed = true
+    if (opens && session.asked) session.stepUnnamed = true
     let long = false
     const show = setTimeout(() => {
       long = true
@@ -547,16 +593,17 @@ export class SessionManager {
     }
   }
 
-  private endStep(session: Session): Promise<void> {
+  private endStep(session: Session, unanswered = this.isUnanswered(session)): Promise<void> {
     if (!session.stepOpen) return Promise.resolve()
-    session.stepOpen = session.stepAsked = false
+    session.stepOpen = false
+    session.asked = null
     const steps = this.deps.steps
     if (!steps) return Promise.resolve()
     // The prompt it was opened for never reached the agent: cancelled, or over before the snapshot was there.
     if (session.stepFor) steps.relabel?.(session.info.id, BETWEEN)
     session.stepFor = null
     return Promise.resolve()
-      .then(() => steps.end(session.info.id))
+      .then(() => steps.end(session.info.id, unanswered))
       .catch(() => undefined)
   }
 
@@ -582,7 +629,7 @@ export class SessionManager {
    * that can answer the question on the screen: the agent goes on the moment it gets it.
    */
   private mustWait(s: Session, job: QueuedInput): boolean {
-    if (!job.submit && !(job.answers && s.state === 'waiting')) return false
+    if (!job.submit && !(job.answers && s.state === 'waiting' && !(s.inField && isText(job.data)))) return false
     return this.needsStep(s) || (s.stepOpen && s.opening !== null && !s.stepLate && !this.usesHooks(s))
   }
 
@@ -602,6 +649,7 @@ export class SessionManager {
       s.stepFor = null
     }
     s.pty.write(job.data)
+    if (s.asked && job.answers) s.asked.sent = true
     if (job.fromUser && job.submit) this.onUserSubmit?.(s.info.id, job.submitted, job.edited)
     this.applyStatus(s, s.tracker.onInput(job.data, job.submit))
     job.control?.delivered?.()
@@ -680,10 +728,11 @@ export class SessionManager {
       }
       if (s.typed === '') s.drafted = false
     }
+    if (s.typed === '') s.inField = false
     const submit = typed.includes('\r')
     const edited = s.edited || (!isTerminalReport(data) && editsLine(data.slice(interruptAt + 1)))
     s.edited = edited && !submit
-    const job: QueuedInput = { data, at: performance.now(), fromUser, submit, answers: !submit && canAnswer(data), submitted, edited, control }
+    const job: QueuedInput = { data, at: performance.now(), fromUser, submit, answers: !submit && canAnswer(data, s.info.agent), submitted, edited, control }
     // Pressing Enter on an idle agent starts its work, and so does the answer to its question. The opening checkpoint
     // must exist before the agent can touch a file, so that input (and anything typed after it) waits for the snapshot.
     if (interrupt || (!s.draining && s.inputQueue.length === 0 && !this.mustWait(s, job))) {
@@ -843,7 +892,7 @@ export class SessionManager {
     const firstHook = s.hookCapable && !s.hookSeen
     if (s.hookCapable) {
       s.hookSeen = true
-      s.stepAsked = false
+      this.answered(s)
     }
     this.applyStatus(s, s.tracker.onHook(event, payload))
     if (!this.usesHooks(s) || !this.deps.steps || s.info.agent === 'shell') return
@@ -863,8 +912,8 @@ export class SessionManager {
   private tickAll(): void {
     for (const s of this.sessions.values()) {
       this.applyStatus(s, s.tracker.tick())
-      // The key was no answer. An open step would hold up the roll backs in this folder, and take in what the user changes.
-      if (s.stepAsked && !s.draining && s.tracker.stillAsks()) void this.endStep(s)
+      // Taken for no answer. An open step would hold up the roll backs in this folder, and take in what the user changes.
+      if (s.asked && !s.draining && s.tracker.stillAsks()) void this.endStep(s)
     }
   }
 

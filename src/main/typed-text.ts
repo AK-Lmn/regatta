@@ -1,5 +1,7 @@
 // What a person typed, without the keys and terminal reports between the letters.
 
+import type { AgentKind } from '../shared/types'
+
 /** The start of a key sequence whose end has not arrived yet, and when it came. */
 export interface HeldKey {
   text: string
@@ -38,6 +40,8 @@ export function enterDelay(text: string): number {
  * paste: it does not see the Enter, or reads Escape and a letter as an Alt key. Never longer than there was between them.
  */
 export function heldGap(before: string, next: string, apart: number): number {
+  // The mouse reports every move, and nobody takes that for a paste.
+  if (isTerminalReport(next)) return 0
   return Math.min(apart, /^[\r\n]$/.test(next) ? enterDelay(before) : before === '\x1b' ? 80 : 10)
 }
 
@@ -118,10 +122,15 @@ export function isTerminalReport(data: string): boolean {
 
 /** Keys that only move about or delete: arrows, Home, End, Page Up and Down, Delete, Backspace. */
 const MOVES = /^(?:\x1b(?:\[(?:[\d;]{0,16}[A-DFH]|[1-8](?:;\d{1,3})?~)|O[A-DFH])|[\x7f\b])+$/
-/** The left mouse button. OpenCode takes a click on a choice for the answer. */
+/** The left mouse button. OpenCode takes a click on a choice for the answer (packages/tui/src/routes/session/permission.tsx). */
 const CLICK = /^(?:\x1b\[<0;\d{1,5};\d{1,5}[Mm])+$/
 
 /** Can this be the answer to a question on the screen, without Enter? Many dialogs take "1", "y", Escape or Shift+Tab at once. */
-export function canAnswer(data: string): boolean {
-  return CLICK.test(data) || (data !== '' && !isTerminalReport(data) && !MOVES.test(data))
+export function canAnswer(data: string, agent: AgentKind): boolean {
+  return (agent === 'opencode' && CLICK.test(data)) || (data !== '' && !isTerminalReport(data) && !MOVES.test(data))
+}
+
+/** Text only, no key such as Tab or Escape. */
+export function isText(data: string): boolean {
+  return /^[^\x00-\x1f\x7f]+$/.test(data)
 }

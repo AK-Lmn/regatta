@@ -79,9 +79,10 @@ function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | 
       calls.push('start')
       return start(...args)
     }),
-    end: vi.fn(() => {
+    end: vi.fn((..._: unknown[]) => {
       calls.push('end')
     }),
+    answered: vi.fn(),
     relabel: vi.fn(),
     unprotected: vi.fn()
   }
@@ -893,11 +894,11 @@ describe('the first hook waits for a baseline that an Enter already started', ()
 
 describe('an answer without Enter to a question of the agent', () => {
   /** A pane that asks something. The snapshots from here on run until `gate`. */
-  async function asked(stepCeilingMs?: number, quietAfterSec?: number) {
+  async function asked(stepCeilingMs?: number, quietAfterSec?: number, kind: 'gemini' | 'opencode' = 'gemini', question?: string) {
     const gate = deferred()
     let turn = 0
-    const { manager, steps, calls } = setup(agent('gemini', 'output'), () => (turn++ === 0 ? undefined : gate.promise), stepCeilingMs, quietAfterSec)
-    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    const { manager, steps, calls } = setup(agent(kind, 'output'), () => (turn++ === 0 ? undefined : gate.promise), stepCeilingMs, quietAfterSec)
+    const { id } = await manager.create({ agent: kind, cols: 80, rows: 24 })
     const pty = ptys[0]!
     manager.write(id, 'one\r')
     await flush()
@@ -906,7 +907,7 @@ describe('an answer without Enter to a question of the agent', () => {
       await vi.waitUntil(() => manager.get(id)!.status.state === 'waiting')
       await flush()
     }
-    await ask()
+    await ask(question)
     expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([1, 1])
     pty.write.mockClear()
     const written = (): string[] => pty.write.mock.calls.map(([data]) => data as string)
@@ -926,9 +927,9 @@ describe('an answer without Enter to a question of the agent', () => {
     ['Shift+Tab', '\x1b[Z'],
     ['Escape', '\x1b'],
     ['a pasted key', '\x1b[200~1\x1b[201~'],
-    ['a click', '\x1b[<0;10;10M']
+    ['a click in OpenCode', '\x1b[<0;10;10M']
   ])('waits for the snapshot, comes once, and what follows stays behind it: %s', async (_, key) => {
-    const { manager, steps, id, gate, written, goesOn } = await asked()
+    const { manager, steps, id, gate, written, goesOn } = await asked(undefined, undefined, key.startsWith('\x1b[<') ? 'opencode' : 'gemini')
     for (const data of [key, 'more', '\x1b[A']) manager.write(id, data)
     await flush()
     expect([steps.start.mock.calls.length, written()]).toEqual([2, []])
@@ -941,7 +942,7 @@ describe('an answer without Enter to a question of the agent', () => {
     expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([2, 1])
   })
 
-  it.each(['\x1b[A', '\x1b[B', '\x1bOC', '\x1b[1;5D', '\x1b[H', '\x1b[6~', '\x7f', '\x1b[I', '\x1b[<35;10;10M', '\x1b[<64;10;10M', '\x1b[12;40R'])(
+  it.each(['\x1b[A', '\x1b[B', '\x1bOC', '\x1b[1;5D', '\x1b[H', '\x1b[6~', '\x7f', '\x1b[I', '\x1b[<0;10;10M', '\x1b[<35;10;10M', '\x1b[<64;10;10M', '\x1b[12;40R'])(
     'is no key that only moves about, and no report of the terminal: %j',
     async (data) => {
       const { manager, steps, id, written } = await asked()
@@ -1078,6 +1079,76 @@ describe('an answer without Enter to a question of the agent', () => {
     manager.onHook(id, 'Notification', { message: 'Claude needs your permission to use Bash' })
     await new Promise((r) => setTimeout(r, 2200))
     expect(steps.end).not.toHaveBeenCalled()
+  })
+
+  const CHOICE = 'Apply this change?\r\n● 1. Allow once\r\n  2. No, suggest changes (esc)'
+  it.each<[string, string, boolean]>([
+    ['nothing on the screen changed', CHOICE, true],
+    ['only the pointer moved', CHOICE.replace('●', ' ').replace('  2', '● 2'), true],
+    ['the dialog is there, but something else changed', `Done.\r\n${CHOICE}`, false],
+    ['the question is one that nobody knows', 'Do you want to proceed? (y/n) ', false]
+  ])('is said to be none only when that is sure: %s', async (_, after, sure) => {
+    const { manager, steps, id, pty, gate } = await asked(undefined, 1, 'gemini', sure || after.includes(CHOICE) ? CHOICE : after)
+    gate.resolve()
+    manager.write(id, 'x')
+    await flush()
+    expect(steps.start.mock.calls.map((call) => call[4])).toEqual([false, true])
+    pty.data(`\x1b[2J\x1b[H${after}`)
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
+    expect(steps.end.mock.calls[1]).toEqual([id, sure])
+    expect(steps.answered).not.toHaveBeenCalled()
+  })
+
+  it('is said to be one when the question goes, and none when the pane is closed before it went in', async () => {
+    const first = await asked()
+    first.gate.resolve()
+    first.manager.write(first.id, '1')
+    await flush()
+    expect(first.steps.answered).not.toHaveBeenCalled()
+    await first.goesOn()
+    expect(first.steps.answered.mock.calls).toEqual([[first.id]])
+
+    ptys.length = 0
+    const second = await asked()
+    second.manager.write(second.id, '1')
+    await flush()
+    second.manager.remove(second.id)
+    second.gate.resolve()
+    await vi.waitUntil(() => second.steps.end.mock.calls.length === 2)
+    expect(second.steps.end.mock.calls[1]).toEqual([second.id, true])
+
+    ptys.length = 0
+    const third = await asked()
+    third.manager.write(third.id, '1')
+    third.manager.write(third.id, '\x03')
+    third.gate.resolve()
+    await vi.waitUntil(() => third.steps.end.mock.calls.length === 2)
+    // Ctrl-C goes in at once, and the agent can go on after that.
+    expect(third.steps.end.mock.calls[1]).toEqual([third.id, false])
+  })
+
+  it('typed into a field waits for one snapshot at most, also after a pause, and Escape there for one of its own', async () => {
+    const field = (text: string): string => `\x1b[2J\x1b[HWhich port?\r\n> ${text}\r\nEnter to submit · Esc to cancel`
+    const { manager, steps, id, pty, gate, written } = await asked(undefined, 1, 'gemini', field('').slice(7))
+    gate.resolve()
+    let text = ''
+    for (const key of '80') {
+      manager.write(id, key)
+      await flush()
+      pty.data(field((text += key)))
+    }
+    // It was no answer, so its step is over at once.
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
+    expect(steps.end.mock.calls[1]).toEqual([id, true])
+    await new Promise((r) => setTimeout(r, 2200))
+    manager.write(id, '8')
+    expect(written().join('')).toBe('808')
+    await flush()
+    expect(steps.start).toHaveBeenCalledTimes(2)
+    manager.write(id, '\x1b')
+    expect(written().join('')).toBe('808')
+    await flush()
+    expect([written().join(''), steps.start.mock.calls.length]).toEqual(['808\x1b', 3])
   })
 
   it('ends its step also when the agent never seemed to work', async () => {

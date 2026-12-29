@@ -163,8 +163,16 @@ A step is one turn of one session.
 - A key without Enter can be the whole answer to a question of the agent ("1", "y", Escape, Shift+Tab, a click in OpenCode). While
   the pane is waiting it starts a step like Enter and waits for the snapshot in the same way: Regatta passes it on once, also when the
   snapshot fails or takes too long, and the step is then not protected. Keys that only move about (arrows, Backspace) and what the
-  terminal reports by itself go through at once. If the question is still there after the pane was silent for as long as
-  makes it quiet, the key was no answer, and the step closes. The next key that can be one gets a new step.
+  terminal reports by itself go through at once. So does more text once the first letters stand in the field of a known dialog.
+  If the question is still there after the pane was silent for as long as makes it quiet, the key is taken for no answer, and
+  the step closes. The next key that can be one gets a new step.
+- Such a step is a guess until the question is gone, so it does not make the step of another agent in the folder a shared one
+  before that, and is not made one itself. Nothing is rolled back there meanwhile. When the question goes, both are shared, also
+  when the other step is over and saved by then. When the question stays, there are two cases:
+  - All of the screen is as it was before the key, but for the pointer, and the question is a dialog that is known row by row
+    (`dialogs.ts`). These go when they have their answer, so the key was none, and the step leaves nothing behind.
+  - Otherwise the agent may be at work behind a question that stays on the screen. If any file changed since the key, whoever
+    did that, it counts as a step and both are shared: rather one roll back too few than work lost. If none did, it leaves nothing.
 - Every Enter that starts or joins a step waits until the opening snapshot of its step is there, however it arrives: a key, a paste, a broadcast, a
   hand-over. What comes after it waits behind it, in order. An agent that writes at once would otherwise change files that are
   in no step.

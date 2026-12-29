@@ -1090,7 +1090,14 @@ const isUnrecorded = (step: StoredStep): boolean => step.failed !== undefined ||
 const canComeOff = (step: StoredStep): boolean =>
   !step.shared && !step.blockedReason && step.failed === undefined && step.unprotected === undefined && step.rootId !== undefined
 
-interface Registration extends OpenStep {}
+interface Registration extends OpenStep {
+  /** Opened because a key might be the answer to a question. Until that is known it shares its folder with nobody. */
+  maybe: boolean
+  /** The key was no answer after all. */
+  unanswered?: boolean
+  /** The steps of other sessions it would share the folder with, or that would share it with them. */
+  met: Set<Registration>
+}
 
 /** A line in op.applied: a rollback is about to write this path or, with `refused`, did not write it after all. */
 function writeRecord(opId: string | undefined, path: string, refused = false): string {
@@ -2381,7 +2388,7 @@ export class Checkpoints {
   }
 
   /** Synchronous: registers a step before any await so overlapping steps always see each other. Never throws. */
-  private register(sessionId: string, agent: AgentKind, cwd: string, label: string): Registration {
+  private register(sessionId: string, agent: AgentKind, cwd: string, label: string, maybe: boolean): Registration {
     const make = (root: string, shadowDir: string, rootId: string, refusal?: CheckpointError): Registration => ({
       id: randomUUID(),
       sessionId,
@@ -2395,17 +2402,16 @@ export class Checkpoints {
       skipped: [],
       rootId,
       unprotected: refusal ? refusal.message : null,
-      refusal
+      refusal,
+      maybe,
+      met: new Set()
     })
     // The folder is still registered when it can be identified, so restores that could touch what the
     // unprotected agent changes stay blocked until its step ends.
     const track = (reg: Registration): Registration => {
       if (!reg.root) return reg
       for (const other of this.regs) {
-        if (other.sessionId !== sessionId && related(other.root, reg.root)) {
-          other.shared = true
-          reg.shared = true
-        }
+        if (other.sessionId !== sessionId && related(other.root, reg.root)) this.overlap(other, reg)
       }
       this.regs.add(reg)
       return reg
@@ -2446,6 +2452,37 @@ export class Checkpoints {
     const shadowDir = this.shadowDirFor(base, root)
     if (this.isTooBig(root, shadowDir, base)) return track(make(root, '', '', new CheckpointError(TOO_BIG_REASON)))
     return track(make(root, shadowDir, rootId))
+  }
+
+  /** Two steps ran in related folders at the same time. Once both are known to be steps, nobody can tell whose changes are whose. */
+  private overlap(a: Registration, b: Registration): void {
+    if (a.maybe || b.maybe) {
+      a.met.add(b)
+      b.met.add(a)
+      return
+    }
+    for (const reg of [a, b]) {
+      reg.shared = true
+      // One that ended while the other was not known to be a step yet.
+      const step = this.allSteps.get(reg.id)
+      if (!step || step.shared) continue
+      step.shared = true
+      step.blockedReason ??= SHARED_REASON
+      if (!this.saveSteps(step.shadowDir)) this.unsaved.add(step.id)
+      this.deps.emitChanged(step.sessionId)
+    }
+  }
+
+  /** It is known now whether this was a step. If so, it shared its folder all along. */
+  private settle(reg: Registration, answered: boolean): void {
+    if (!reg.maybe) return
+    reg.maybe = false
+    const met = [...reg.met]
+    reg.met.clear()
+    for (const other of met) {
+      other.met.delete(reg)
+      if (answered) this.overlap(reg, other)
+    }
   }
 
   /**
@@ -2612,10 +2649,13 @@ export class Checkpoints {
     }
   }
 
-  /** A session started a step (the agent began working). Resolves once the start snapshot exists. */
-  async stepStart(sessionId: string, agent: AgentKind, cwd: string, label: string): Promise<void> {
+  /**
+   * A session started a step (the agent began working). Resolves once the start snapshot exists. With `maybe` only a key was
+   * pressed that can be the answer to a question: see `stepAnswered` and `stepEnd`.
+   */
+  async stepStart(sessionId: string, agent: AgentKind, cwd: string, label: string, maybe = false): Promise<void> {
     this.turnIsOver(sessionId)
-    const reg = this.register(sessionId, agent, cwd, label)
+    const reg = this.register(sessionId, agent, cwd, label, maybe)
     return this.sessionOp(sessionId, async () => {
       const prev = this.openSteps.get(sessionId)
       if (prev) {
@@ -2657,8 +2697,17 @@ export class Checkpoints {
     })
   }
 
-  /** The session's current step ended. */
-  async stepEnd(sessionId: string): Promise<void> {
+  /** The question is gone, so the key the step was opened for was the answer. */
+  stepAnswered(sessionId: string): void {
+    for (const reg of this.stepsOf(sessionId)) if (!reg.over) this.settle(reg, true)
+  }
+
+  /**
+   * The session's current step ended. `unanswered`: the key it was opened for was no answer, so it leaves nothing. If that is
+   * not known, it was a step when any file changed meanwhile, whoever did that: rather one roll back too few than work lost.
+   */
+  async stepEnd(sessionId: string, unanswered = false): Promise<void> {
+    if (unanswered) for (const reg of this.stepsOf(sessionId)) if (!reg.over) reg.unanswered = reg.maybe
     this.turnIsOver(sessionId)
     return this.sessionOp(sessionId, async () => {
       const open = this.openSteps.get(sessionId)
@@ -2725,7 +2774,20 @@ export class Checkpoints {
   }
 
   private async finishOpen(open: Registration): Promise<void> {
+    try {
+      await this.recordEnd(open)
+    } finally {
+      this.settle(open, true)
+      this.regs.delete(open)
+    }
+  }
+
+  private async recordEnd(open: Registration): Promise<void> {
     if (!open.shadowDir) {
+      if (open.unanswered) {
+        this.settle(open, false)
+        if (this.notices.delete(open.sessionId)) this.deps.emitChanged(open.sessionId)
+      }
       // A step that could not be registered has no snapshots and no record besides the on-screen notice.
       if (this.openSteps.get(open.sessionId) === open) this.openSteps.delete(open.sessionId)
       this.regs.delete(open)
@@ -2736,7 +2798,26 @@ export class Checkpoints {
       // Whatever happens below, this step is over: the next one starts from its own new baseline.
       const close = (): void => {
         if (this.openSteps.get(open.sessionId) === open) this.openSteps.delete(open.sessionId)
-        this.regs.delete(open)
+        // Nothing is rolled back in the folder before it is known whether this was a step.
+        if (!open.maybe) this.regs.delete(open)
+      }
+      /** What the list shows already, because the step could not be protected. */
+      const unlist = (): void => {
+        const record = this.allSteps.get(open.id)
+        if (!record) return
+        this.drop(record)
+        this.saveSteps(open.shadowDir)
+      }
+      if (open.unanswered) {
+        close()
+        this.settle(open, false)
+        if (this.allSteps.has(open.id)) {
+          unlist()
+          this.deps.emitChanged(open.sessionId)
+        }
+        // Without its files a store has no refs either.
+        if (open.start) await this.dropRefs(this.ctxFor(open.root, open.shadowDir, this.realBase()), [open.id])
+        return
       }
       let ctx: Ctx
       try {
@@ -2802,11 +2883,8 @@ export class Checkpoints {
         return
       }
       if (files.length === 0) {
-        const record = this.allSteps.get(open.id)
-        if (record) {
-          this.drop(record)
-          this.saveSteps(open.shadowDir)
-        }
+        this.settle(open, false)
+        unlist()
         await this.dropRefs(ctx, [open.id])
         return
       }
