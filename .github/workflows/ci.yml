@@ -82,6 +82,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The first question to the simulator service can take minutes on a fresh machine. Asked now, it is ready
+      # when the test of the Device panel needs it.
+      - name: Wake the simulator service
+        if: matrix.part == '2/2'
+        run: (xcrun simctl list devices available > /dev/null 2>&1 &)
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
