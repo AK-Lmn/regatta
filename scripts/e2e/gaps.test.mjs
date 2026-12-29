@@ -86,7 +86,7 @@ export default async function gaps() {
     await win.waitForSelector('[data-testid=inbox-panel]', { state: 'detached', timeout: 5000 })
     await t.pane(0).locator('.xterm').click()
     for (const _ of begun) await win.keyboard.press('Backspace')
-    // Deleting text also takes the "> " of this test agent away. An empty Enter makes it draw a new one.
+    // An empty Enter makes the test agent draw a new prompt.
     await win.keyboard.press('Enter')
     await t.waitForState(0, 'idle', 9000)
     await win.click('[data-testid=inbox-button]')
