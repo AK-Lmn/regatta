@@ -132,6 +132,7 @@ async function two(kind: 'gemini' | 'opencode' = 'gemini') {
   const pane = async () => {
     const { id } = await manager.create({ agent: kind, cols: 80, rows: 24, cwd })
     const write = (data: string): void => manager.write(id, data)
+    const writeAndWait = (data: string): Promise<void> => new Promise((delivered) => manager.write(id, data, true, { delivered }))
     const type = async (text: string): Promise<void> => {
       for (const key of text) {
         write(key)
@@ -144,7 +145,7 @@ async function two(kind: 'gemini' | 'opencode' = 'gemini') {
     }
     await vi.waitUntil(() => manager.screenText(id).includes('hello'), { timeout: 15_000 })
     await wait(300)
-    return { id, write, type, send, resize: (cols: number) => manager.resize(id, cols, 24), text: () => manager.screenText(id), state: () => manager.get(id)!.status.state }
+    return { id, write, writeAndWait, type, send, resize: (cols: number) => manager.resize(id, cols, 24), text: () => manager.screenText(id), state: () => manager.get(id)!.status.state }
   }
   const a = await pane()
   const b = await pane()
@@ -254,7 +255,8 @@ describe('while agent A works, its step is its own when the user answers nothing
     await t.a.send('hold a1 a2')
     await t.there('a1')
     await wait(200)
-    t.b.write(key)
+    // The checkpoint registers asynchronously. Wait for the key to reach the terminal before checking that its step is over.
+    await t.b.writeAndWait(key)
     // A dialog that is known stands there as before, so nobody asks who changed what. For another one nothing may change meanwhile.
     if (first.startsWith('dialog')) await wait(300)
     else await t.saved(t.b.id)
