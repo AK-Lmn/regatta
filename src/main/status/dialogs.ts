@@ -89,7 +89,7 @@ function codexForm(rows: string[]): boolean {
 /** The choices of an OpenCode permission and its key hints, on one row or, in a narrow pane, on two. */
 const OPENCODE_PERMISSION =
   /^[\s\u2500-\u257f]*(?:(?:Allow once|Always allow|Reject|Confirm|Cancel)\s{2,})*(?:\S+ (?:fullscreen|minimize)\s+)?⇆ select\s+enter confirm\s*$/u
-/** OpenCode draws its questions beside a line and leaves the row below the key hints empty but for that line. */
+/** OpenCode draws its questions beside a line and leaves one row below the key hints empty but for that line. */
 const OPENCODE_EDGE = /^\s*┃\s*$/u
 /** The key hints where OpenCode asks why a permission was rejected. In a wide pane they stand behind the answer. */
 const OPENCODE_REASON = /^(?:[\s\u2500-\u257f]*|\s*┃.*\s{2,})enter confirm\s+esc cancel\s*$/u
@@ -145,7 +145,10 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
       if (qwenWaits(last) || confirmation(rows)) label = PERMISSION
       break
     case 'opencode': {
-      const hints = rows.findLast((row) => !OPENCODE_EDGE.test(row)) ?? last
+      // Only this one row: its input box has more of them, before its lower edge is drawn.
+      // The caller gives a fixed number of rows, so the same question has the same rows with and without it.
+      rows = OPENCODE_EDGE.test(last) ? rows.slice(0, -1) : rows.slice(-7)
+      const hints = rows[rows.length - 1] ?? ''
       if (OPENCODE_PERMISSION.test(hints) || OPENCODE_REASON.test(hints)) label = PERMISSION
       else if (OPENCODE_FORM.test(hints)) label = QUESTION
       break
