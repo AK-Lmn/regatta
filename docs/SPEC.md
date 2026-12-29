@@ -49,7 +49,7 @@ accounts and subscriptions.
 - **Files:** a tree of the project with a filter box; opening a file shows it in an editor with
   save (Cmd+S). Hidden heavy folders (.git, node_modules) are skipped.
 - **Find:** search the whole project (ripgrep when available), results grouped by file with line
-  numbers; clicking opens the file at that line.
+  numbers; clicking opens the file at that line. A search still running stops when Regatta quits.
 - **Quick actions (Cmd+K):** one searchable list of every command: switch mode, start any agent,
   pick a layout, open Inbox, Broadcast, Settings, panels, change folder.
 - **Settings:** sections General, Appearance, Agents, Skills, Services, MCP, Agent tools, Usage,
@@ -76,7 +76,7 @@ accounts and subscriptions.
   pane says so.
   What a step changed but could not be recorded (a file over 50 MB, one that cannot be read) is named.
   The last 200 steps of a project stay, also of closed panes and after a restart. Before a roll back Regatta shows which
-  files will change. Steps come off in order: a file that a later step changed stays until that step is rolled back.
+  files will change, which will be deleted and which stay, with the reason. Steps come off in order: a file that a later step changed stays until that step is rolled back.
 - **Skipper:** describe a task; Skipper suggests which agent should lead and which backs it up
   (based on what the task involves and the user's preference for balance, quality or speed), runs
   the checks after each attempt, and hands the work to the backup if the leader gets stuck.

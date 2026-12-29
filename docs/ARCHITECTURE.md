@@ -39,7 +39,8 @@ const off = bridge.on('session:status', ({ id, status }) => { ... })
   hidden copy of its screen (`@xterm/headless`) and a `StatusTracker`.
 - `StatusTracker` (`src/main/status/tracker.ts`) is pure logic with unit tests. States:
   `starting`, `working`, `waiting` (needs you), `idle` (ready), `quiet` (no signal), `done`, `failed`.
-  Silence never counts as finished.
+  Silence never counts as finished. The empty input box of an agent Regatta knows counts as ready only after
+  eight silent seconds, with no sign of work anywhere on the screen. OpenCode's `esc interrupt` counts as work.
 - Claude Code reports events through hooks injected with `--settings`; Codex through `notify`.
   Both post to the local `HookServer` (`src/main/hooks.ts`). Other agents are read from their screen.
 
