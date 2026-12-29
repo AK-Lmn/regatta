@@ -205,7 +205,7 @@ interface OpenStep {
   /** Device and inode of the workspace folder when the step registered, and when it was made. */
   rootId: string
   rootMade?: number
-  /** Set when the opening snapshot failed or was too slow: the step is recorded but never restorable. */
+  /** Set when a snapshot failed, took too long, or missed a turn boundary. Rollback is unsafe. */
   unprotected: string | null
   /** The turn is over: its end is being recorded, or the next step has begun. */
   over?: boolean

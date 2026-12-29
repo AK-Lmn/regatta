@@ -276,8 +276,9 @@ describe('one messy day', () => {
     expect(state(pane)).toBe('working')
     await sessions.onHook(pane.id, 'Stop', { prompt_id: 'b' })
     const step = steps(pane)[0]!
-    expect((await checkpoints.rollback(step.id)).refused).toContain('two prompts shared this step')
+    const result = await checkpoints.rollback(step.id)
     expect(file(pane, name)).toBe('by hand')
+    expect(result.refused).toContain('two prompts shared this step')
     expect(openCheckpoints().list(pane.id)[0]?.blockedReason).toContain('two prompts shared this step')
   })
 

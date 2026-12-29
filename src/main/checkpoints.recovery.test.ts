@@ -320,10 +320,11 @@ describe('a turn that Regatta did not see the end of', () => {
     const mismatch = join(dir, 'open-mismatch.json')
     writeFileSync(mismatch, saved)
     const again = make({}, base).c
-    expect(again.project(cwd).map((s) => s.label)).toEqual(['recover'])
+    const labels = again.project(cwd).map((s) => s.label)
     await turn(again, 's2', cwd, 'another save', () => writeFileSync(join(cwd, 'a.txt'), 'new'))
-    expect(lstatSync(missing).isSymbolicLink()).toBe(true)
-    expect([damaged, invalid, mismatch].map((path) => readFileSync(path, 'utf8'))).toEqual(['{', '{}', saved])
+    expect.soft(lstatSync(missing, { throwIfNoEntry: false })?.isSymbolicLink()).toBe(true)
+    expect.soft([damaged, invalid, mismatch].map((path) => existsSync(path) && readFileSync(path, 'utf8'))).toEqual(['{', '{}', saved])
+    expect.soft(labels).toEqual(['recover'])
     expect(existsSync(note)).toBe(false)
     expect(existsSync(incomplete)).toBe(true)
     writeFileSync(incomplete, JSON.stringify(original))
@@ -340,7 +341,7 @@ describe('a turn that Regatta did not see the end of', () => {
     const blocked = join(dir, `steps.json.${process.pid}.tmp`)
     mkdirSync(blocked)
     const again = make({}, base).c
-    expect(again.project(cwd)[0]).toMatchObject({ label: 'lost', unsaved: true })
+    expect.soft(again.project(cwd)[0]).toMatchObject({ label: 'lost', unsaved: true })
     expect(existsSync(note)).toBe(true)
     rmSync(blocked, { recursive: true })
     expect(again.project(cwd)[0]?.unsaved).toBeUndefined()
