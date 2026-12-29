@@ -1,12 +1,12 @@
 // Folders named like build output that hold files the project's git tracks. Those are source, so a step records them.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import type { CheckpointStep } from '../shared/checkpoints'
-import { Checkpoints } from './checkpoints'
+import { leftOutFiles, type CheckpointStep } from '../shared/checkpoints'
+import { Checkpoints, type CheckpointsDeps } from './checkpoints'
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -41,9 +41,9 @@ function repository(...tracked: string[]): string {
   return cwd
 }
 
-function make() {
+function make(extra: Partial<CheckpointsDeps> = {}) {
   const base = temp()
-  return new Checkpoints({ baseDir: () => base, emitChanged: () => {}, log: () => {}, retryDelayMs: 1 })
+  return new Checkpoints({ baseDir: () => base, emitChanged: () => {}, log: () => {}, retryDelayMs: 1, ...extra })
 }
 
 let turns = 0
@@ -92,6 +92,39 @@ describe('a folder named like build output that git tracks files in', () => {
     expect(paths(step)).toEqual(['build/icon.svg'])
     await c.rollback(step!.id)
     for (const name of output) expect(readFileSync(join(cwd, name), 'utf8')).toBe('agent\n')
+  })
+
+  it('is recorded for the files git tracks when the project ignores the folder as well, and says what is too large', async () => {
+    const names = ['build/icon.svg', 'src/build/a.ts', 'dist/film.mov']
+    const cwd = repository(...names)
+    writeFileSync(join(cwd, '.gitignore'), 'build/\ndist/\n')
+    put(cwd, ['build/app.js'], 'output\n')
+    put(cwd, ['dist/film.mov'], 'x'.repeat(2000))
+    const c = make({ maxFileBytes: 1000 })
+    const step = await turn(c, cwd, () => {
+      put(cwd, ['build/icon.svg', 'src/build/a.ts', 'build/app.js', 'build/new.js'], 'agent\n')
+      put(cwd, ['dist/film.mov'], 'y'.repeat(2001))
+    })
+    expect(paths(step)).toEqual(['build/icon.svg', 'src/build/a.ts'])
+    expect(leftOutFiles(step!)).toEqual({ text: 'dist/film.mov (larger than 1000 bytes)', count: 1 })
+    expect((await c.rollback(step!.id)).verified).toBe(true)
+    expect(['build/icon.svg', 'src/build/a.ts', 'build/app.js', 'build/new.js'].map((name) => readFileSync(join(cwd, name), 'utf8'))).toEqual(['mine\n', 'mine\n', 'agent\n', 'agent\n'])
+    // Later turns too: one that removes a file, and one that changes nothing.
+    const gone = await turn(c, cwd, () => rmSync(join(cwd, 'build', 'icon.svg')))
+    await c.rollback(gone!.id)
+    expect(readFileSync(join(cwd, 'build', 'icon.svg'), 'utf8')).toBe('mine\n')
+    expect(await turn(c, cwd, () => {})).toBeUndefined()
+  })
+
+  it('keeps the rest of the snapshot when the folder is a link by now', async () => {
+    const cwd = repository('build/icon.svg')
+    writeFileSync(join(cwd, '.gitignore'), 'build/\n')
+    renameSync(join(cwd, 'build'), join(cwd, 'art'))
+    symlinkSync('art', join(cwd, 'build'))
+    const c = make()
+    const step = await turn(c, cwd, () => put(cwd, ['page.txt', 'art/icon.svg'], 'agent\n'))
+    expect(step!.unprotected).toBeUndefined()
+    expect(paths(step)).toEqual(['art/icon.svg', 'page.txt'])
   })
 
   it('never costs the output that was there when an agent adds the first file of it to git', async () => {

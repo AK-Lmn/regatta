@@ -3,10 +3,10 @@
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { leftOutFiles, type CheckpointStep } from '../shared/checkpoints'
-import { Checkpoints } from './checkpoints'
+import { leftOutFiles, unseenSentence, type CheckpointStep } from '../shared/checkpoints'
+import { Checkpoints, type CheckpointsDeps } from './checkpoints'
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -41,8 +41,8 @@ function project(): { cwd: string; inner: string } {
   return { cwd, inner: repository(join(cwd, 'inner')) }
 }
 
-function make(base = temp()) {
-  return new Checkpoints({ baseDir: () => base, emitChanged: () => {}, log: () => {}, retryDelayMs: 1 })
+function make(base = temp(), extra: Partial<CheckpointsDeps> = {}) {
+  return new Checkpoints({ baseDir: () => base, emitChanged: () => {}, log: () => {}, retryDelayMs: 1, ...extra })
 }
 
 let turns = 0
@@ -177,5 +177,76 @@ describe('a git repository in the folder', () => {
     // They were there before the step, and no checkpoint holds what they were.
     expect(contents(inner)).toEqual(before)
     expect(leftOutFiles(step!)).toEqual(INNER)
+  })
+})
+
+describe('a repository in the folder that takes too long to look into', () => {
+  const SAID = 'Regatta did not look for changes in inner/, a git repository with too many files. A roll back leaves it as it is.'
+  /** A git that needs 20 seconds to list the files of a repository inside the folder. */
+  async function withSlowList(task: () => Promise<void>): Promise<void> {
+    const bin = temp()
+    const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *'ls-files -z -c -o'*) exec sleep 20;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 })
+    const before = process.env['PATH']
+    process.env['PATH'] = `${bin}${delimiter}${before}`
+    try {
+      await task()
+    } finally {
+      process.env['PATH'] = before
+    }
+  }
+
+  it('does not hold up the prompt, and the step is protected and says it, also after a restart', async () => {
+    const { cwd, inner } = project()
+    const base = temp()
+    const c = make(base, { innerLookMs: 300 })
+    await withSlowList(async () => {
+      const began = performance.now()
+      const step = await turn(c, cwd, () => {
+        writeFileSync(join(cwd, 'page.txt'), 'agent\n')
+        writeFileSync(join(inner, 'draft.txt'), 'agent\n')
+      })
+      expect(performance.now() - began).toBeLessThan(8000)
+      expect([step!.unprotected, leftOutFiles(step!), unseenSentence(step!)]).toEqual([undefined, null, SAID])
+      expect(unseenSentence(make(base).list('s1')[0]!)).toBe(SAID)
+      expect((await c.rollback(step!.id)).verified).toBe(true)
+      expect(readFileSync(join(cwd, 'page.txt'), 'utf8')).toBe('before\n')
+      // Nobody knows whether anything changed in a turn like this, so it is not called unprotected each time.
+      expect(await turn(c, cwd, () => {})).toBeUndefined()
+      // A commit shows without a look at the files.
+      const commit = await turn(c, cwd, () => void git(inner, 'commit', '-q', '--allow-empty', '-m', 'two'))
+      expect([leftOutFiles(commit!), unseenSentence(commit!)]).toEqual([INNER, null])
+    })
+  })
+
+  it('is not tried again at the next prompt, and stops when the app ends', async () => {
+    const { cwd } = project()
+    await withSlowList(async () => {
+      const c = make(temp(), { innerLookMs: 1500 })
+      await c.stepStart('s1', 'fake', cwd, 'one')
+      await c.stepEnd('s1')
+      const began = performance.now()
+      await c.stepStart('s1', 'fake', cwd, 'two')
+      expect(performance.now() - began).toBeLessThan(1500)
+
+      const other = make(temp(), { innerLookMs: 15_000 })
+      const start = other.stepStart('s1', 'fake', cwd, 'one').catch((err: Error) => err.message)
+      await new Promise((r) => setTimeout(r, 2500))
+      const stopped = performance.now()
+      other.stop()
+      expect(await start).toContain('stopped')
+      expect(performance.now() - stopped).toBeLessThan(6000)
+    })
+  })
+
+  it('is no change when git cannot read it, unless it could before', async () => {
+    const { cwd, inner } = project()
+    writeFileSync(join(cwd, '.gitignore'), 'gone/\ninner/\n')
+    mkdirSync(join(cwd, 'gone'))
+    writeFileSync(join(cwd, 'gone', '.git'), 'gitdir: /nowhere/at/all\n')
+    const c = make()
+    expect(await turn(c, cwd, () => {})).toBeUndefined()
+    expect(leftOutFiles((await turn(c, cwd, () => writeFileSync(join(cwd, 'page.txt'), 'agent\n')))!)).toBeNull()
+    expect(leftOutFiles((await turn(c, cwd, () => writeFileSync(join(inner, '.git', 'HEAD'), 'broken')))!)).toEqual(INNER)
   })
 })
