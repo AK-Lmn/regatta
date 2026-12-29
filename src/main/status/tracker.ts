@@ -81,6 +81,12 @@ export class StatusTracker {
     return this.echo ? { ...this.status, state: 'quiet', reason: 'answers what you type' } : this.status
   }
 
+  /** It still asks, and neither a key nor output came for so long that the last key was no answer. */
+  stillAsks(): boolean {
+    const t = this.now()
+    return this.status.state === 'waiting' && t - Math.max(this.touchedAt, this.lastOutputAt, this.status.since) >= this.quietAfterMs
+  }
+
   /** The screen, as last read, ends with a prompt and nothing behind it. */
   atBarePrompt(): boolean {
     return this.bare

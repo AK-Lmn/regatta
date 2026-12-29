@@ -194,3 +194,51 @@ it('two prompts sent at once arrive in order, and what both change is in a step'
   expect(saved.flatMap((s) => s.files).sort()).toEqual(['file-1', 'file-2', 'file-3'])
   expect(saved[1]!.label).toBe('second')
 })
+
+/** Reads single keys. "ask" makes it ask, and then one key is the answer: a "y" changes file-n in the same moment. */
+const ASKS = String.raw`
+const { appendFileSync, writeFileSync } = require('node:fs')
+process.stdin.setRawMode(true)
+process.stdout.write('hello\r\n> ')
+let text = '', n = 0, asks = false
+const got = (line) => {
+  writeFileSync('file-' + ++n, line)
+  appendFileSync(process.env.AGENT_LOG, JSON.stringify(line) + '\n')
+}
+process.stdin.on('data', (chunk) => {
+  for (const ch of chunk.toString()) {
+    if (asks && ch === 'y') {
+      asks = false
+      got(ch)
+      process.stdout.write('\x1b[2J\x1b[Hdone\r\n> ')
+    } else if (!asks && ch !== '\r') text += ch
+    else if (!asks) {
+      got(text)
+      asks = text === 'ask'
+      text = ''
+      process.stdout.write(asks ? '\r\nDo you want to proceed? (y/n) ' : 'done\r\n> ')
+    }
+  }
+})
+`
+
+it('an answer of one key is in a step too, with what the agent changes at once', async () => {
+  const { manager, c, pane } = start('> ', 2, ASKS)
+  const { id, cwd, steps, lines } = await pane()
+  manager.write(id, 'ask\r')
+  await vi.waitUntil(() => manager.get(id)!.status.state === 'waiting', { timeout: 15_000 })
+  expect(await steps(2)).toHaveLength(2)
+  manager.write(id, 'y')
+  expect(await steps(3)).toEqual([
+    { label: 'first', files: ['file-1'] },
+    { label: 'ask', files: ['file-2'] },
+    { label: 'ask', files: ['file-3'] }
+  ])
+  expect(lines()).toEqual(['first', 'ask', 'y'])
+  expect((await c.rollback(c.list(id)[0]!.id)).verified).toBe(true)
+  expect(readdirSync(cwd).sort()).toEqual(['file-1', 'file-2', 'src'])
+  // The answer is no part of the next prompt.
+  manager.write(id, 'next\r')
+  await vi.waitUntil(() => lines().length === 4, { timeout: 15_000 })
+  expect(manager.lastPrompt(id)).toBe('next')
+})

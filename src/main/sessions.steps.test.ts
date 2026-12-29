@@ -158,8 +158,11 @@ describe('something written that the agent did not get yet', () => {
     for (const data of ['\x1b[I', '\x1b[<0;10;10M', '\x1b[A']) manager.write(id, data)
     pty.data('\r\nDo you want to proceed? (y/n) ')
     await vi.waitUntil(() => manager.get(id)!.status.state === 'waiting')
+    expect(drafts).toEqual([])
+    // Like a prompt it is one only until the snapshot is there.
     manager.write(id, 'y')
-    expect([manager.get(id)!.draft ?? false, drafts]).toEqual([false, []])
+    await flush()
+    expect([pty.write.mock.lastCall, manager.get(id)!.draft]).toEqual([['y'], false])
   })
 
   it('is over when the prompt is back with nothing behind it, as after a key that ended a program', async () => {
@@ -885,5 +888,229 @@ describe('the first hook waits for a baseline that an Enter already started', ()
     gate.resolve()
     await answer
     expect(answered).toBe(true)
+  })
+})
+
+describe('an answer without Enter to a question of the agent', () => {
+  /** A pane that asks something. The snapshots from here on run until `gate`. */
+  async function asked(stepCeilingMs?: number, quietAfterSec?: number) {
+    const gate = deferred()
+    let turn = 0
+    const { manager, steps, calls } = setup(agent('gemini', 'output'), () => (turn++ === 0 ? undefined : gate.promise), stepCeilingMs, quietAfterSec)
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    const pty = ptys[0]!
+    manager.write(id, 'one\r')
+    await flush()
+    const ask = async (question = 'Do you want to proceed? (y/n) '): Promise<void> => {
+      pty.data(`\x1b[2J\x1b[H${question}`)
+      await vi.waitUntil(() => manager.get(id)!.status.state === 'waiting')
+      await flush()
+    }
+    await ask()
+    expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([1, 1])
+    pty.write.mockClear()
+    const written = (): string[] => pty.write.mock.calls.map(([data]) => data as string)
+    /** The question goes and the agent works on. */
+    const goesOn = async (): Promise<void> => {
+      pty.data('\x1b[2J\x1b[Hdoing it')
+      await vi.waitUntil(() => manager.get(id)!.status.state === 'working')
+    }
+    return { manager, steps, calls, id, pty, gate, written, ask, goesOn }
+  }
+
+  it.each([
+    ['a letter', 'y'],
+    ['a number', '1'],
+    ['Space', ' '],
+    ['Tab', '\t'],
+    ['Shift+Tab', '\x1b[Z'],
+    ['Escape', '\x1b'],
+    ['a pasted key', '\x1b[200~1\x1b[201~'],
+    ['a click', '\x1b[<0;10;10M']
+  ])('waits for the snapshot, comes once, and what follows stays behind it: %s', async (_, key) => {
+    const { manager, steps, id, gate, written, goesOn } = await asked()
+    for (const data of [key, 'more', '\x1b[A']) manager.write(id, data)
+    await flush()
+    expect([steps.start.mock.calls.length, written()]).toEqual([2, []])
+    gate.resolve()
+    await flush()
+    expect(written()).toEqual([key, 'more', '\x1b[A'])
+    await goesOn()
+    await flush()
+    expect(written()).toHaveLength(3)
+    expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([2, 1])
+  })
+
+  it.each(['\x1b[A', '\x1b[B', '\x1bOC', '\x1b[1;5D', '\x1b[H', '\x1b[6~', '\x7f', '\x1b[I', '\x1b[<35;10;10M', '\x1b[<64;10;10M', '\x1b[12;40R'])(
+    'is no key that only moves about, and no report of the terminal: %j',
+    async (data) => {
+      const { manager, steps, id, written } = await asked()
+      manager.write(id, data)
+      expect(written()).toEqual([data])
+      await flush()
+      expect(steps.start).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('reaches the agent once when the snapshot fails', async () => {
+    const { manager, id, gate, written, goesOn } = await asked()
+    manager.write(id, '1')
+    gate.reject(new Error('index.lock'))
+    await flush()
+    expect(written()).toEqual(['1'])
+    await goesOn()
+    expect(written()).toEqual(['1'])
+  })
+
+  it('reaches the agent once when the snapshot does not come, and the step is not called protected', async () => {
+    const { manager, steps, id, gate, written, goesOn } = await asked(60)
+    manager.write(id, '1')
+    manager.write(id, '2')
+    await flush()
+    expect(written()).toEqual([])
+    await vi.waitUntil(() => written().length > 0)
+    expect(written()).toEqual(['1', '2'])
+    expect(steps.unprotected.mock.calls).toEqual([[id, expect.stringContaining('the opening snapshot was still running after')]])
+    await goesOn()
+    gate.resolve()
+    await flush()
+    expect(written()).toEqual(['1', '2'])
+  })
+
+  it('says so in the pane when it waits for longer, and Ctrl-C drops it', async () => {
+    const { manager, steps, id, gate, written } = await asked()
+    manager.write(id, '1')
+    await vi.waitUntil(() => manager.get(id)!.saving === true, { timeout: 3000 })
+    manager.write(id, '\x03')
+    gate.resolve()
+    await vi.waitUntil(() => manager.get(id)!.saving === false)
+    expect(written()).toEqual(['\x03'])
+    expect(steps.end).toHaveBeenCalledTimes(2)
+  })
+
+  it('needs no other snapshot for the next question, as long as the step is open', async () => {
+    const { manager, steps, id, gate, written, ask } = await asked()
+    gate.resolve()
+    manager.write(id, '1')
+    await flush()
+    await ask('Allow this command? (y/n) ')
+    const before = steps.start.mock.calls.length - steps.end.mock.calls.length
+    manager.write(id, '2')
+    await flush()
+    expect(written()).toEqual(['1', '2'])
+    expect(before === 1 ? steps.start.mock.calls.length : 2).toBe(2)
+  })
+
+  it('that was none: the step closes when the pane is silent, and the next key gets a new one', async () => {
+    const { manager, steps, id, gate, written } = await asked(undefined, 1)
+    gate.resolve()
+    manager.write(id, 'x')
+    await flush()
+    expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([2, 1])
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
+    expect(manager.get(id)!.status.state).toBe('waiting')
+    manager.write(id, 'y')
+    await flush()
+    expect(steps.start).toHaveBeenCalledTimes(3)
+    expect(written()).toEqual(['x', 'y'])
+  })
+
+  it('has the name of the prompt before, and is no part of the next one', async () => {
+    const { manager, steps, id, pty, gate, goesOn } = await asked()
+    gate.resolve()
+    manager.write(id, '1')
+    await flush()
+    expect(steps.start.mock.calls[1]?.[3]).toBe('one')
+    await goesOn()
+    // Sent while the agent works, so it is not what this step is about.
+    manager.write(id, 'then this\r')
+    expect(steps.relabel).not.toHaveBeenCalled()
+    pty.data('\r\n> ')
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
+    expect(manager.lastPrompt(id)).toBe('then this')
+  })
+
+  it('of several letters gives the step its name when Enter sends it', async () => {
+    const { manager, steps, id, gate, written } = await asked()
+    gate.resolve()
+    for (const key of 'use tabs') manager.write(id, key)
+    await flush()
+    manager.write(id, '\r')
+    expect(written().join('')).toBe('use tabs\r')
+    expect(steps.start).toHaveBeenCalledTimes(2)
+    expect(steps.relabel.mock.calls).toEqual([[id, 'use tabs']])
+  })
+
+  it('stays apart from the Enter behind it, as it was typed, or a TUI takes both for a paste', async () => {
+    const { manager, id, pty, gate, written } = await asked()
+    const at: number[] = []
+    pty.write.mockImplementation(() => void at.push(performance.now()))
+    manager.broadcast([id], '1')
+    manager.write(id, '\x1b[B')
+    await new Promise((r) => setTimeout(r, 120))
+    gate.resolve()
+    await vi.waitUntil(() => written().length === 3)
+    expect(written()).toEqual(['1', '\x1b[B', '\r'])
+    // Timers can be a little early.
+    expect(at[2]! - at[0]!).toBeGreaterThan(70)
+  })
+
+  it('drops what Ctrl-C cancels between two held back keys', async () => {
+    const { manager, id, gate, written } = await asked()
+    manager.broadcast([id], '1')
+    await new Promise((r) => setTimeout(r, 120))
+    gate.resolve()
+    await vi.waitUntil(() => written().length === 1)
+    manager.write(id, '\x03')
+    await new Promise((r) => setTimeout(r, 120))
+    expect(written()).toEqual(['1', '\x03'])
+  })
+
+  it('of Claude Code before its first hook does not end the turn at a silent permission question later', async () => {
+    const { manager, steps } = setup(agent('claude', 'hooks'), () => {}, undefined, 1)
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    ptys[0]!.data('Do you want to proceed? ')
+    await vi.waitUntil(() => manager.get(id)!.status.state === 'waiting')
+    manager.write(id, '1')
+    await flush()
+    expect(steps.start).toHaveBeenCalledTimes(1)
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'build it' })
+    manager.onHook(id, 'Notification', { message: 'Claude needs your permission to use Bash' })
+    await new Promise((r) => setTimeout(r, 2200))
+    expect(steps.end).not.toHaveBeenCalled()
+  })
+
+  it('ends its step also when the agent never seemed to work', async () => {
+    const { manager, steps } = setup(agent('codex', 'notify'), () => {})
+    const { id } = await manager.create({ agent: 'codex', cols: 80, rows: 24 })
+    manager.onHook(id, 'notify', { type: 'approval-requested' })
+    expect(manager.get(id)!.status.state).toBe('waiting')
+    manager.write(id, 'y')
+    await flush()
+    expect(steps.start).toHaveBeenCalledTimes(1)
+    manager.onHook(id, 'notify', { type: 'agent-turn-complete' })
+    await flush()
+    // Or the next turn would begin with what the user did in between.
+    expect(steps.end).toHaveBeenCalledTimes(1)
+    manager.write(id, 'next\r')
+    await flush()
+    expect(steps.start).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not wait in a terminal, nor once the hooks of Claude Code mark the steps', async () => {
+    const shell = setup(agent('shell', 'output'), () => {})
+    const terminal = await shell.manager.create({ agent: 'shell', cols: 80, rows: 24 })
+    ptys[0]!.data('Overwrite? (y/n) ')
+    await vi.waitUntil(() => shell.manager.get(terminal.id)!.status.state === 'waiting')
+    shell.manager.write(terminal.id, 'y')
+    expect(ptys[0]!.write.mock.calls).toEqual([['y']])
+
+    const { manager, steps } = setup(agent('claude', 'hooks'), () => {})
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'build it' })
+    manager.onHook(id, 'Notification', { message: 'Claude needs your permission to use Bash' })
+    manager.write(id, '1')
+    expect(ptys[1]!.write.mock.calls).toEqual([['1']])
+    expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([1, 0])
   })
 })

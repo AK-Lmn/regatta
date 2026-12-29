@@ -158,7 +158,12 @@ A step is one turn of one session.
 
 - Agents with hooks (Claude Code): start on `UserPromptSubmit` (the payload's prompt becomes the step
   label), end on `Stop`.
-- Other agents: start when the user presses Enter in the pane, end when the status leaves `working`.
+- Other agents: start when the user presses Enter in the pane or answers a question, end when the status leaves `working`.
+- A key without Enter can be the whole answer to a question of the agent ("1", "y", Escape, Shift+Tab, a click in OpenCode). While
+  the pane is waiting it starts a step like Enter and waits for the snapshot in the same way: Regatta passes it on once, also when the
+  snapshot fails or takes too long, and the step is then not protected. Keys that only move about (arrows, Backspace) and what the
+  terminal reports by itself go through at once. If the question is still there after the pane was silent for as long as
+  makes it quiet, the key was no answer, and the step closes. The next key that can be one gets a new step.
 - Every Enter that starts or joins a step waits until the opening snapshot of its step is there, however it arrives: a key, a paste, a broadcast, a
   hand-over. What comes after it waits behind it, in order. An agent that writes at once would otherwise change files that are
   in no step.

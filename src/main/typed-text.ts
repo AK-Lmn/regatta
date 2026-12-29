@@ -34,6 +34,14 @@ export function enterDelay(text: string): number {
 }
 
 /**
+ * How long after `before` the held back `next` goes in. Written at once they arrive as one piece, which a TUI takes for a
+ * paste: it does not see the Enter, or reads Escape and a letter as an Alt key. Never longer than there was between them.
+ */
+export function heldGap(before: string, next: string, apart: number): number {
+  return Math.min(apart, /^[\r\n]$/.test(next) ? enterDelay(before) : before === '\x1b' ? 80 : 10)
+}
+
+/**
  * Can these keys change a line in a way that typed text does not show? Arrows, Ctrl-U, Ctrl-W, Tab and the like. Text,
  * line ends, Backspace and the marks of a paste are followed, so they do not count.
  */
@@ -106,4 +114,14 @@ const REPORT =
 /** True when nobody typed this. Arrow keys, Escape and pasted text count as typed. */
 export function isTerminalReport(data: string): boolean {
   return data.length <= 4096 && REPORT.test(data)
+}
+
+/** Keys that only move about or delete: arrows, Home, End, Page Up and Down, Delete, Backspace. */
+const MOVES = /^(?:\x1b(?:\[(?:[\d;]{0,16}[A-DFH]|[1-8](?:;\d{1,3})?~)|O[A-DFH])|[\x7f\b])+$/
+/** The left mouse button. OpenCode takes a click on a choice for the answer. */
+const CLICK = /^(?:\x1b\[<0;\d{1,5};\d{1,5}[Mm])+$/
+
+/** Can this be the answer to a question on the screen, without Enter? Many dialogs take "1", "y", Escape or Shift+Tab at once. */
+export function canAnswer(data: string): boolean {
+  return CLICK.test(data) || (data !== '' && !isTerminalReport(data) && !MOVES.test(data))
 }
