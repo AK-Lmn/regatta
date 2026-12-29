@@ -178,6 +178,52 @@ const OPENCODE_FORM = `  Format the output
 const OPENCODE_FORM_SINGLE = `  What is the name?
   enter submit  esc dismiss`
 
+const OPENCODE_KEYS = 'ctrl+f fullscreen  ⇆ select  enter confirm'
+
+/** The permission row as OpenCode's space-between footer lays it out. */
+const opencodePermissionRow = (width: number, docked: boolean): string => {
+  const choices = '  ┃   Allow once   Reject'
+  const main = width - (docked ? 42 : 0)
+  const at = main - 47
+  return `${choices}${' '.repeat(Math.max(2, at - choices.length))}${OPENCODE_KEYS}`
+}
+
+const opencodePermissionRows = (width: number, docked: boolean): string[] => [
+  '  ┃',
+  '  ┃  △ Permission required',
+  '  ┃',
+  '  ┃  - rg parser',
+  '  ┃',
+  '  ┃',
+  opencodePermissionRow(width, docked),
+  '  ┃'
+]
+
+/** The same screen with the docked sidebar beside it. Its folder is on the last row. */
+const dockedOpenCode = (width: number, folder = '/tmp/opencode/packages/tui:main'): string => {
+  const side = width - 38
+  const rows = opencodePermissionRows(width, true)
+  return rows
+    .map((row, i) => {
+      const notice = i === rows.length - 2 ? 'A notice Regatta does not know' : ''
+      const text = i === rows.length - 1 ? folder : notice
+      return text ? row.padEnd(side) + text.slice(0, width - side) : row
+    })
+    .join('\n')
+}
+
+/** The same screen with sidebar text that changes above the key hints. */
+const dockedOpenCodeNotice = (width: number, notice: string): string => {
+  const side = width - 38
+  const rows = opencodePermissionRows(width, true)
+  return rows
+    .map((row, i) => {
+      const text = i === 2 ? notice : i === rows.length - 1 ? '/tmp/opencode/packages/tui:main' : ''
+      return text ? row.padEnd(side) + text.slice(0, width - side) : row
+    })
+    .join('\n')
+}
+
 const AIDER_CREATE = 'src/new_feature.py\nCreate new file? (Y)es/(N)o [Yes]: '
 const AIDER_SHELL = "npm test\nRun shell command? (Y)es/(N)o/(S)kip all/(D)on't ask again [Yes]: "
 const AIDER_URL = "https://example.com\nAdd URL to the chat? (Y)es/(N)o/(A)ll/(S)kip all/(D)on't ask again [Yes]: "
@@ -224,6 +270,62 @@ describe('open dialogs', () => {
     const screen = [beside(OPENCODE_WIDE), OPENCODE_INPUT].join('\n').split('\n')
       .map((row) => row.padEnd(104) + 'sidebar').join('\n')
     expect(read('opencode', screen)).toBe('working')
+  })
+
+  it.each([121, 168, 169, 200, 240])('reads an OpenCode permission beside the docked sidebar at %s columns', (width) => {
+    const screen = dockedOpenCode(width)
+    const s = tracker('opencode')
+    s.onInput('do the task\r')
+    s.onScreen(screen)
+    expect(s.get()).toMatchObject({ state: 'waiting', reason: 'asked for permission' })
+    s.onInput('\r')
+    s.onScreen(screen)
+    expect(s.get().state).toBe('working')
+  })
+
+  it.each([
+    ['short', '/x:main'],
+    ['long', '/tmp/opencode/packages/a-very-long-folder-name/and/even-more/tui:main'],
+    ['blanks', '/tmp/opencode/a folder with blanks/tui:main'],
+    ['wide characters', '/tmp/opencode/宽い 文件夹/😀:main']
+  ])('reads the docked OpenCode sidebar when its folder is %s', (_name, folder) => {
+    expect(read('opencode', dockedOpenCode(200, folder))).toBe('waiting')
+  })
+
+  it.each([80, 100, 120])('reads an OpenCode permission without a sidebar at %s columns', (width) => {
+    expect(read('opencode', opencodePermissionRows(width, false).join('\n'))).toBe('waiting')
+  })
+
+  it('does not take eight blanks in an OpenCode answer for the sidebar', () => {
+    const screen = [
+      '  ┃  Reject permission',
+      '  ┃  Tell OpenCode what to do differently',
+      '  ┃        not yet                                      enter confirm  esc cancel'
+    ].join('\n')
+    expect(read('opencode', screen)).toBe('waiting')
+  })
+
+  it('does not take the right-aligned keys of an empty OpenCode answer for the sidebar', () => {
+    const keys = 'enter confirm  esc cancel'
+    const screen = [
+      '  ┃  Reject permission',
+      '  ┃  Tell OpenCode what to do differently',
+      `  ┃${' '.repeat(200 - 3 - keys.length)}${keys}`
+    ].join('\n')
+    const s = tracker('opencode')
+    s.onInput('do the task\r')
+    s.onScreen(screen)
+    expect(s.get()).toMatchObject({ state: 'waiting', reason: 'asked for permission' })
+  })
+
+  it('does not take a changed sidebar notice for a new OpenCode question', () => {
+    const s = tracker('opencode')
+    s.onInput('do the task\r')
+    s.onScreen(dockedOpenCodeNotice(200, 'Connect provider'))
+    expect(s.get().state).toBe('waiting')
+    s.onInput('\r')
+    s.onScreen(dockedOpenCodeNotice(200, 'A notice Regatta does not know'))
+    expect(s.get().state).toBe('working')
   })
 
   const qwenMcp = [

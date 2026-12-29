@@ -113,17 +113,25 @@ const OPENCODE_PERMISSION =
   /^[\s\u2500-\u257f]*(?:(?:Allow once|Always allow|Reject|Confirm|Cancel)\s{2,})*(?:\S+ (?:fullscreen|minimize)\s+)?⇆ select\s+enter confirm\s*$/u
 /** OpenCode draws its questions beside a line and leaves one row below the key hints empty but for that line. */
 const OPENCODE_EDGE = /^\s*┃\s*$/u
-/** At docked widths the sidebar starts beyond column 80, after the dialog's own key hints. */
-function openCodeMainRow(row: string): string {
-  const gutter = [...row.matchAll(/(?<=\S) {8,}(?=\S)/gu)]
-    .find((gap) => gap.index + gap[0].length >= 80)
-  return gutter ? row.slice(0, gutter.index).trimEnd() : row
-}
+/**
+ * The last row when the side bar stands beside the question: the line, blanks and the folder.
+ * The side bar is 42 columns wide and appears only past 120 columns, so it never begins before column 79.
+ */
+const OPENCODE_DOCKED = /^\s*┃ {76,}(?=\S)/u
 /** The key hints where OpenCode asks why a permission was rejected. In a wide pane they stand behind the answer. */
 const OPENCODE_REASON = /^(?:[\s\u2500-\u257f]*|\s*┃.*\s{2,})enter confirm\s+esc cancel\s*$/u
 /** The key hints under the forms of OpenCode. An error may stand behind them. */
 const OPENCODE_FORM =
   /^[\s\u2500-\u257f]*(?:⇆ tab\s+)?(?:↑↓ (?:select|scroll)\s+)?enter (?:submit|confirm|toggle|done|edit|continue|open link|I finished)\s+(?:c copy\s+)?esc (?:dismiss|close)(?:\s{3,}\S.*)?\s*$/u
+
+/** The dialog in the lowest OpenCode rows and the rows that identify it, or null. */
+function openCodeDialog(rows: string[]): { label: string; rows: string[] } | null {
+  rows = OPENCODE_EDGE.test(rows[rows.length - 1] ?? '') ? rows.slice(0, -1) : rows.slice(-7)
+  const hints = rows[rows.length - 1] ?? ''
+  if (OPENCODE_PERMISSION.test(hints) || OPENCODE_REASON.test(hints)) return { label: PERMISSION, rows }
+  if (OPENCODE_FORM.test(hints)) return { label: QUESTION, rows }
+  return null
+}
 
 /**
  * Aider asks on one line and reads the answer on the same one. It has no input box while an answer comes in,
@@ -179,14 +187,14 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
     case 'opencode': {
       // Only this one row: its input box has more of them, before its lower edge is drawn.
       // The caller gives a fixed number of rows, so the same question has the same rows with and without it.
-      const mainLast = openCodeMainRow(last)
-      if (mainLast !== last && OPENCODE_EDGE.test(mainLast)) {
-        rows = rows.map(openCodeMainRow)
+      let open = openCodeDialog(rows)
+      if (!open) {
+        // The folder in the last row shows where the side bar begins. A row with wide characters can keep the first
+        // letters of the side bar, which only matters when they change in the moment after an answer.
+        const side = OPENCODE_DOCKED.exec(last)?.[0].length
+        if (side !== undefined) open = openCodeDialog(rows.map((row) => row.slice(0, side).trimEnd()))
       }
-      rows = OPENCODE_EDGE.test(mainLast) ? rows.slice(0, -1) : rows.slice(-7)
-      const hints = rows[rows.length - 1] ?? ''
-      if (OPENCODE_PERMISSION.test(hints) || OPENCODE_REASON.test(hints)) label = PERMISSION
-      else if (OPENCODE_FORM.test(hints)) label = QUESTION
+      if (open) ({ label, rows } = open)
       break
     }
     case 'aider': {
