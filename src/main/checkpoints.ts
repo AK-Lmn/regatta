@@ -929,6 +929,7 @@ function excludePattern(p: string): string {
 }
 
 const refOf = (id: string, role: string): string => `refs/regatta/s/${id}/${role}`
+const brokenReason = (text: string): string => `Regatta could not record the end of this step (${text}), so it cannot be rolled back.`
 /** Failed and unprotected records kept per workspace; they carry no snapshots worth keeping. */
 const MAX_FAILED_RECORDS = 20
 
@@ -1167,6 +1168,8 @@ export class Checkpoints {
   private hadStorage = false
   /** Stores with an operation record of this run. Only that of an earlier run tells of a crash. */
   private readonly ownJournals = new Set<string>()
+  /** Steps that this run noted as open. Their notes say nothing about a run before it. */
+  private readonly noted = new Set<string>()
 
   private readonly maxSteps: number
   private readonly maxFileBytes: number
@@ -2288,6 +2291,7 @@ export class Checkpoints {
       })
     }
     if (first && !this.ownJournals.has(shadowDir)) this.reconcileJournal(shadowDir)
+    if (first) this.listCutOff(shadowDir)
     return true
   }
 
@@ -2483,6 +2487,59 @@ export class Checkpoints {
     return true
   }
 
+  /** The note that a step is open. Found at the next start, it tells of a turn that Regatta did not see the end of. */
+  private openNote(shadowDir: string, id: string): string {
+    return join(shadowDir, `open-${id}.json`)
+  }
+
+  private dropNote(file: string): void {
+    try {
+      rmSync(file, { force: true })
+    } catch (err) {
+      this.log(`Could not remove ${file}`, err)
+    }
+  }
+
+  private noteOpen(reg: Registration): void {
+    const { id, sessionId, agent, label, startedAt, start, root, rootId, rootMade } = reg
+    this.noted.add(id)
+    try {
+      writeShared(this.openNote(reg.shadowDir, id), JSON.stringify({ id, sessionId, agent, label, startedAt, start, cwd: root, rootId, rootMade }))
+    } catch (err) {
+      this.log(`Could not note that a step is open in ${reg.shadowDir}`, err)
+    }
+  }
+
+  /**
+   * Turns that were cut off with Regatta itself: a crash, or no power. What the agent changed until then is in no step, and
+   * a snapshot now could hold work of the user, so each is listed as failed. Without that nothing would tell of it, neither
+   * in the list nor at the roll back of a step before it.
+   */
+  private listCutOff(shadowDir: string): void {
+    let notes: string[] = []
+    const cutOff: StoredStep[] = []
+    try {
+      notes = readdirSync(shadowDir).filter((name) => /^open-.+\.json$/.test(name) && !this.noted.has(name.slice(5, -5)))
+    } catch (err) {
+      this.log(`Could not look for open steps in ${shadowDir}`, err)
+    }
+    if (notes.length === 0) return
+    for (const name of notes) {
+      try {
+        const raw = JSON.parse(readFileSync(join(shadowDir, name), 'utf8')) as Partial<OpenStep>
+        const text = 'Regatta ended before this turn did'
+        const failed = `Checkpoint end failed: ${text}`
+        const checked = this.validateStep({ ...raw, end: '', files: [], endedAt: raw.startedAt, failed, blockedReason: brokenReason(text) }, shadowDir, '')
+        // Its end was saved after all, or it was listed as not protected already.
+        if ('step' in checked && !this.allSteps.has(checked.step.id)) cutOff.push(checked.step)
+      } catch (err) {
+        this.log(`Could not read ${name} in ${shadowDir}`, err)
+      }
+    }
+    for (const step of cutOff.sort((x, y) => x.startedAt - y.startedAt)) this.allSteps.set(step.id, { ...step, order: this.nextOrder() })
+    if (this.saveSteps(shadowDir)) for (const name of notes) this.dropNote(join(shadowDir, name))
+  }
+
   /** Records a step that can never be restored, so the panel can say why. Replaces any earlier record with the same id. */
   private recordBroken(open: Registration, kind: 'failed' | 'unprotected', text: string, leftOut: Pick<StoredStep, 'skipped' | 'skippedChanged'> = {}): void {
     this.ensureLoaded()
@@ -2503,7 +2560,7 @@ export class Checkpoints {
       ...(open.rootMade ? { rootMade: open.rootMade } : {}),
       blockedReason:
         kind === 'failed'
-          ? `Regatta could not record the end of this step (${text}), so it cannot be rolled back.`
+          ? brokenReason(text)
           : `This turn is not protected: ${text}`,
       ...leftOut
     }
@@ -2663,6 +2720,7 @@ export class Checkpoints {
           reg.start = snap.sha
           reg.skipped = snap.skipped
           reg.startedAt = Date.now()
+          if (!reg.unprotected) this.noteOpen(reg)
         })
         this.openSteps.set(sessionId, reg)
       } catch (err) {
@@ -2710,7 +2768,7 @@ export class Checkpoints {
       if (record) {
         record.label = label
         this.saveSteps(record.shadowDir)
-      }
+      } else if (reg.start !== null) this.noteOpen(reg)
       if (notice || record) this.deps.emitChanged(sessionId)
     }
   }
@@ -2860,7 +2918,7 @@ export class Checkpoints {
       await this.trim(ctx)
       if (!this.saveSteps(open.shadowDir)) this.unsaved.add(step.id)
       this.deps.emitChanged(open.sessionId)
-    })
+    }).finally(() => this.dropNote(this.openNote(open.shadowDir, open.id)))
   }
 
   /** What the window gets to see of a step. */

@@ -245,6 +245,39 @@ describe('finding 3: operations are journaled and recoverable', () => {
   })
 })
 
+describe('a turn that Regatta did not see the end of', () => {
+  it('is listed as failed after the restart, once, and an earlier step names it', async () => {
+    const cwd = workspace()
+    const first = make()
+    const before = await turn(first.c, 's1', cwd, 'before', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
+    await first.c.stepStart('s1', 'fake', cwd, 'a first name')
+    first.c.relabelStep('s1', 'cut off')
+    writeFileSync(join(cwd, 'c.txt'), 'half done\n')
+
+    // The first copy is gone from here on.
+    for (const again of [make({}, first.base).c, make({}, first.base).c]) {
+      const [lost, known, ...more] = again.project(cwd)
+      expect(lost).toMatchObject({ label: 'cut off', files: [], failed: 'Checkpoint end failed: Regatta ended before this turn did' })
+      expect([known?.id, more]).toEqual([before.id, []])
+      expect((await again.rollback(lost!.id)).refused).toContain('Regatta ended before this turn did')
+      expect((await again.preview(before.id)).unrecorded).toContain('"cut off" ran later')
+    }
+    expect(readFileSync(join(cwd, 'c.txt'), 'utf8')).toBe('half done\n')
+    expect(readdirSync(shadowDirOf(first.base)).filter((name) => name.startsWith('open-'))).toEqual([])
+  })
+
+  it('leaves no note once its end is saved, or when it changed nothing', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    await turn(c, 's1', cwd, 'one', () => writeFileSync(join(cwd, 'a.txt'), 'a agent\n'))
+    await c.stepStart('s1', 'fake', cwd, 'nothing')
+    expect(readdirSync(shadowDirOf(base)).filter((name) => name.startsWith('open-'))).toHaveLength(1)
+    await c.stepEnd('s1')
+    expect(readdirSync(shadowDirOf(base)).filter((name) => name.startsWith('open-'))).toEqual([])
+    expect(make({}, base).c.project(cwd).map((s) => s.label)).toEqual(['one'])
+  })
+})
+
 describe('an operation that could not be saved', () => {
   it('blocks other steps until it is, and does not ask for a restart', async () => {
     const cwd = workspace()

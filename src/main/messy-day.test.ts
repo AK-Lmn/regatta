@@ -395,7 +395,7 @@ describe('one messy day', () => {
     expect((await checkpoints.redo(step.id)).verified).toBe(true)
   })
 
-  it('17:00 Regatta is killed in the middle of a turn: the new one has all steps', async () => {
+  it('17:00 Regatta is killed in the middle of a turn: the new one has all steps, and says that this turn is none', async () => {
     const plain = one[1]!
     await send(plain, 'slow killed.txt')
     await wait(500)
@@ -403,7 +403,9 @@ describe('one messy day', () => {
     crash()
     sessions.disposeAll()
     await openApp()
-    expect(checkpoints.project(at('one')).map((s) => s.id)).toEqual(expect.arrayContaining(known))
+    const listed = checkpoints.project(at('one'))
+    expect(listed.map((s) => s.id)).toEqual(expect.arrayContaining(known))
+    expect(listed.find((s) => s.label === 'slow killed.txt')).toMatchObject({ files: [], failed: expect.stringContaining('Regatta ended before this turn did') })
     const again = await open('grok', 'one')
     await send(again, 'write evening.txt')
     await ready(again)
