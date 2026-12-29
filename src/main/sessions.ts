@@ -20,6 +20,8 @@ const execFile = promisify(execFileCb)
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'nu', 'pwsh'])
 const SNAPSHOT_LIMIT = 512 * 1024
 const FLUSH_MS = 8
+/** How long the answer to a key must pause before it is sent. Programs often write one screen in two or three parts. */
+const ECHO_MS = 2
 /**
  * macOS hands over long output in reads of 1024 bytes, less up to 3 bytes of a split character. More follows such a
  * read, so it keeps to the timer: sent alone, it would show a half drawn screen.
@@ -72,8 +74,9 @@ interface Session {
   outputEnd: number
   pending: string
   flushTimer: NodeJS.Timeout | null
-  /** The user sent input, so what the agent prints next goes to the window without waiting for the timer. */
+  /** The user sent input, so what the agent prints next goes to the window as soon as it pauses. */
   awaitingEcho: boolean
+  echoTimer: NodeJS.Timeout | null
   screenTimer: NodeJS.Timeout | null
   /** What the user is typing on the current line, and the last line they submitted that reached the agent. */
   typed: string
@@ -250,6 +253,7 @@ export class SessionManager {
       pending: '',
       flushTimer: null,
       awaitingEcho: false,
+      echoTimer: null,
       screenTimer: null,
       typed: '',
       heldKey: { text: '', at: 0 },
@@ -338,10 +342,11 @@ export class SessionManager {
       }, SCREEN_MS)
     }
     session.pending += data
-    if (session.awaitingEcho && Buffer.byteLength(data) < PART_BYTES) {
-      session.awaitingEcho = false
-      this.flush(session)
-    } else if (!session.flushTimer) session.flushTimer = setTimeout(() => this.flush(session), FLUSH_MS)
+    if (!session.flushTimer) session.flushTimer = setTimeout(() => this.flush(session), FLUSH_MS)
+    if (session.awaitingEcho) {
+      if (session.echoTimer) clearTimeout(session.echoTimer)
+      session.echoTimer = Buffer.byteLength(data) < PART_BYTES ? setTimeout(() => this.flush(session), ECHO_MS) : null
+    }
   }
 
   private analyzeScreen(session: Session): void {
@@ -414,6 +419,11 @@ export class SessionManager {
   private flush(session: Session): void {
     if (session.flushTimer) clearTimeout(session.flushTimer)
     session.flushTimer = null
+    if (session.echoTimer) {
+      clearTimeout(session.echoTimer)
+      session.echoTimer = null
+      session.awaitingEcho = false
+    }
     // A closed pane can still print, and the window would make a terminal for it again.
     if (!session.pending || !this.sessions.has(session.info.id)) return
     const data = session.pending
@@ -779,6 +789,7 @@ export class SessionManager {
     void this.endStep(s)
     this.deps.steps?.release?.(id)
     if (s.flushTimer) clearTimeout(s.flushTimer)
+    if (s.echoTimer) clearTimeout(s.echoTimer)
     if (s.screenTimer) clearTimeout(s.screenTimer)
     s.screen.dispose()
     this.sessions.delete(id)

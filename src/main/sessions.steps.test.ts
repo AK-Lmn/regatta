@@ -219,46 +219,111 @@ describe('output for the window', () => {
     return { id, pty: ptys.at(-1)! }
   }
 
-  it('sends what follows a key at once, with the output before it, and then collects again', async () => {
+  it('sends what follows a key as soon as it pauses, with the output before it, and then collects again', async () => {
     const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
     const { id, pty } = await pane(manager)
     pty.data('log\r\n')
     manager.write(id, 'a')
-    expect(output).toEqual([])
     pty.data('a')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
     expect(output).toEqual([{ id, data: 'log\r\na', end: 6 }])
     pty.data('b')
+    await vi.advanceTimersByTimeAsync(7)
     pty.data('c')
     expect(output).toHaveLength(1)
-    await vi.advanceTimersByTimeAsync(8)
+    await vi.advanceTimersByTimeAsync(1)
     expect(output.slice(1)).toEqual([{ id, data: 'bc', end: 8 }])
     expect(manager.snapshot(id)).toEqual({ data: 'log\r\nabc', end: 8 })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(output).toHaveLength(2)
   })
 
-  it('keeps a long redraw after a key in one piece and sends it at its end', async () => {
+  it('still sends the echo early when older output went out after the key', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    pty.data('log')
+    await vi.advanceTimersByTimeAsync(7)
+    manager.write(id, 'a')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([{ id, data: 'log', end: 3 }])
+    pty.data('a')
+    await vi.advanceTimersByTimeAsync(2)
+    expect(output.slice(1)).toEqual([{ id, data: 'a', end: 4 }])
+  })
+
+  it('keeps a screen in one piece that a program writes in several parts after a key', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    pty.data('\x1b[2J')
+    await vi.advanceTimersByTimeAsync(1)
+    pty.data('text')
+    await vi.advanceTimersByTimeAsync(1)
+    pty.data('> a')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([{ id, data: '\x1b[2Jtext> a', end: 11 }])
+  })
+
+  it('waits no longer than the timer for output that does not pause after a key', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    for (let i = 0; i < 8; i++) {
+      pty.data('x')
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    expect(output).toEqual([{ id, data: 'x'.repeat(8), end: 8 }])
+  })
+
+  it('keeps a long redraw after a key in one piece, also when its reads come slowly', async () => {
     const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
     const { id, pty } = await pane(manager)
     manager.write(id, 'a')
     // Reads of 1024 bytes, the first without the start of a character that was split.
     pty.data('─'.repeat(341))
+    await vi.advanceTimersByTimeAsync(3)
     pty.data('─'.repeat(341) + 'xx')
-    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(2)
     pty.data('> a')
+    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(2)
     expect(output).toEqual([{ id, data: '─'.repeat(682) + 'xx> a', end: 687 }])
     await vi.advanceTimersByTimeAsync(50)
     expect(output).toHaveLength(1)
   })
 
-  it('does not wait past the timer when a long redraw ends with a full read', async () => {
+  it.each([[1020, 2], [1021, 8]])('sends a read of %i bytes after a key in %i ms', async (bytes, ms) => {
     const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
     const { id, pty } = await pane(manager)
     manager.write(id, 'a')
-    pty.data('x'.repeat(1024))
-    await vi.advanceTimersByTimeAsync(8)
-    expect(output).toEqual([{ id, data: 'x'.repeat(1024), end: 1024 }])
+    // Bytes count, not characters.
+    const data = '─'.repeat(300) + 'x'.repeat(bytes - 900)
+    pty.data(data)
+    await vi.advanceTimersByTimeAsync(ms - 1)
+    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([{ id, data, end: data.length }])
   })
 
-  it('leaves the timer of other panes and of the replies of a terminal alone', async () => {
+  it('keeps to the timer after input that no person typed', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    for (const send of [() => manager.write(id, 'x', false), () => manager.write(id, '\x1b[1;1R')]) {
+      output.length = 0
+      send()
+      pty.data('y')
+      await vi.advanceTimersByTimeAsync(7)
+      expect(output).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
+      expect(output).toHaveLength(1)
+    }
+  })
+
+  it('leaves the timer of other panes alone', async () => {
     const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
     const a = await pane(manager)
     const b = await pane(manager)
@@ -267,27 +332,21 @@ describe('output for the window', () => {
     manager.write(a.id, 'x')
     b.pty.data('b')
     a.pty.data('x')
+    await vi.advanceTimersByTimeAsync(2)
     expect(output).toEqual([{ id: a.id, data: 'x', end: 1 }])
-    manager.write(a.id, '\x1b[1;1R')
-    a.pty.data('y')
-    expect(output).toHaveLength(1)
-    await vi.advanceTimersByTimeAsync(3)
+    await vi.advanceTimersByTimeAsync(1)
     expect(output.slice(1)).toEqual([{ id: b.id, data: 'bb', end: 2 }])
-    await vi.advanceTimersByTimeAsync(5)
-    expect(output.slice(2)).toEqual([{ id: a.id, data: 'y', end: 2 }])
   })
 
-  it('sends the last output before the exit', async () => {
-    const { manager, output, calls } = setup(agent('gemini', 'output'), () => undefined)
+  it('sends the last output once, before the exit', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
     const { id, pty } = await pane(manager)
     manager.write(id, 'q')
-    pty.data('q')
     pty.data('bye')
     pty.exit()
-    expect(output).toEqual([{ id, data: 'q', end: 1 }, { id, data: 'bye', end: 4 }])
-    expect(calls).toEqual([])
+    expect(output).toEqual([{ id, data: 'bye', end: 3 }])
     await vi.advanceTimersByTimeAsync(50)
-    expect(output).toHaveLength(2)
+    expect(output).toHaveLength(1)
   })
 
   it('sees the question that an answered key brings up', async () => {
@@ -302,6 +361,7 @@ describe('output for the window', () => {
   it('sends nothing of a pane that was closed', async () => {
     const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
     const { id, pty } = await pane(manager)
+    manager.write(id, 'q')
     pty.data('held')
     manager.remove(id)
     // The agent still says goodbye after the hangup.
