@@ -1,6 +1,6 @@
 // What the Checkpoints panel offers for a step, decided from the state the engine reports.
 
-import { leftOutFiles, leftOutSentence } from '@shared/checkpoints'
+import { leftOutFiles, leftOutSentence, unseenSentence } from '@shared/checkpoints'
 import type { CheckpointStep, HeldFiles, RollbackFile, RollbackResult } from '@shared/checkpoints'
 
 export interface StepView {
@@ -20,10 +20,11 @@ export interface StepView {
 /** What this turn changed but its checkpoint does not hold. Quiet when all of it is only over the size limit. */
 export function leftOutNote(step: CheckpointStep): { text: string; quiet: boolean } | null {
   const files = leftOutFiles(step)
+  const unseen = unseenSentence(step)
   // A blocked step is never rolled back, and it says itself why.
-  if (!files || step.unprotected || step.failed || step.shared || step.blockedReason) return null
+  if ((!files && !unseen) || step.unprotected || step.failed || step.shared || step.blockedReason) return null
   return {
-    text: leftOutSentence(files, 'A roll back'),
+    text: [files && leftOutSentence(files, 'A roll back'), unseen].filter(Boolean).join(' '),
     quiet: step.skipped!.every((s) => !s.changed || s.kind === 'size')
   }
 }
