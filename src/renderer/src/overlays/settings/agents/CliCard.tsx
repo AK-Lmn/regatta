@@ -8,6 +8,7 @@ import { AgentBadge } from '../../../components/marks'
 import { Button, Popover, MenuItem, MenuDivider, MenuLabel } from '../../../components/ui'
 import { useAccounts } from '../../../store/accounts'
 import { bridge } from '../../../lib/bridge'
+import { cleanError } from '../../../lib/format'
 
 interface CliCardProps {
   cli: AccountInfo['cli']
@@ -42,7 +43,7 @@ export function CliCard({ cli, accounts }: CliCardProps): React.JSX.Element {
         })
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     }
   }
 
@@ -51,7 +52,7 @@ export function CliCard({ cli, accounts }: CliCardProps): React.JSX.Element {
     try {
       await remove(id)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     }
   }
 
@@ -59,7 +60,7 @@ export function CliCard({ cli, accounts }: CliCardProps): React.JSX.Element {
     try {
       await setDefault(cli, id)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     }
   }
 
@@ -72,7 +73,7 @@ export function CliCard({ cli, accounts }: CliCardProps): React.JSX.Element {
         account: accountId
       })
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     }
   }
 

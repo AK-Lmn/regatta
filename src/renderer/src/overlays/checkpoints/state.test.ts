@@ -160,19 +160,32 @@ describe('stepTime', () => {
 
 describe('planText', () => {
   const plan = (...actions: RollbackFile['action'][]): RollbackFile[] => actions.map((action, i) => ({ path: `f${i}`, added: 0, removed: 0, action, note: '' }))
+  const noted = (path: string, action: RollbackFile['action'], note: string): RollbackFile => ({ path, added: 0, removed: 0, action, note })
 
-  it('says how many files change and how many stay, and which it is that change', () => {
+  it('says how many files change and names the ones that stay, with the reason each stays', () => {
     expect(planText(plan('rewound'))).toEqual({ text: 'Roll back this step? 1 file goes back to how it was before it.', changes: ['f0'] })
     expect(planText(plan('rewound', 'kept', 'rewound'))).toEqual({
-      text: 'Roll back this step? 2 files go back to how they were before it. 1 file stays as it is.',
+      text: 'Roll back this step? 2 files go back to how they were before it. 1 file stays: f1.',
       changes: ['f0', 'f2']
+    })
+    expect(planText([noted('a.ts', 'rewound', ''), noted('b.ts', 'kept', 'you edited it since'), noted('c.ts', 'kept', 'open in a program')])).toEqual({
+      text: 'Roll back this step? 1 file goes back to how it was before it. 2 files stay: b.ts (you edited it since) and c.ts (open in a program).',
+      changes: ['a.ts']
     })
     const deleted = (...files: RollbackFile[]): string => planText(files.map((f) => (f.action === 'rewound' && f.path === 'f0' ? { ...f, note: 'will be deleted' } : f))).text
     expect(deleted(...plan('rewound', 'rewound', 'kept'))).toBe(
-      'Roll back this step? 2 files go back to how they were before it. 1 of them will be deleted. 1 file stays as it is.'
+      'Roll back this step? 2 files go back to how they were before it. 1 of them will be deleted. 1 file stays: f2.'
     )
     expect(deleted(...plan('rewound'))).toBe('Roll back this step? 1 file goes back to how it was before it. It will be deleted.')
-    expect(planText(plan('kept', 'kept'))).toEqual({ text: 'All 2 files stay as they are.', changes: [] })
-    expect(planText(plan('kept')).text).toBe('The file stays as it is.')
+    expect(planText(plan('kept', 'kept'))).toEqual({ text: 'All 2 files stay: f0 and f1.', changes: [] })
+    expect(planText(plan('kept')).text).toBe('The file stays: f0.')
+    expect(planText([noted('a.ts', 'kept', 'you edited it since')]).text).toBe('The file stays: a.ts (you edited it since).')
+  })
+
+  it('names at most three files that stay, then a count of the rest', () => {
+    const many = Array.from({ length: 5 }, (_, i) => noted(`f${i}.ts`, 'kept', `reason ${i}`))
+    expect(planText([noted('go.ts', 'rewound', ''), ...many]).text).toBe(
+      'Roll back this step? 1 file goes back to how it was before it. 5 files stay: f0.ts (reason 0), f1.ts (reason 1), f2.ts (reason 2) and 2 more.'
+    )
   })
 })

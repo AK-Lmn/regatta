@@ -89,7 +89,7 @@ export default async function earlierSteps() {
 
     await t.step('an earlier step gives back only what no later step changed', async () => {
       const text = await ask('build the header')
-      t.check('it says before what will happen', text === 'Roll back this step? 2 files go back to how they were before it. 1 of them will be deleted. 1 file stays as it is.', text)
+      t.check('it says before what will happen', text === 'Roll back this step? 2 files go back to how they were before it. 1 of them will be deleted. 1 file stays: page.html (a later step changed it).', text)
       const row = await step('build the header').innerText()
       t.check('it says which goes back, which goes away and which stays', /logo\.svg[^/]*will be deleted[^/]*page\.html[^/]*kept: a later step changed it[^/]*style\.css[^/]*goes back/.test(row), row.replace(/\n/g, ' '))
       const later = await win.locator('[data-testid=checkpoint-later]').innerText()

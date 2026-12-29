@@ -8,6 +8,7 @@ import type { AgentKind } from '@shared/types'
 import { AgentBadge } from '../../components/marks'
 import { Button } from '../../components/ui'
 import { bridge } from '../../lib/bridge'
+import { cleanError } from '../../lib/format'
 import { useHeats } from '../../store/heats'
 import { useSessions } from '../../store/sessions'
 import { Toggle } from '../settings/Toggle'
@@ -75,7 +76,7 @@ export function HandoffForm(): React.JSX.Element {
       })
       useHeats.getState().upsert(heat)
       useHeats.getState().select(heat.id)
-    } catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+    } catch (err) { setError(cleanError(err)) }
     finally { setBusy(false) }
   }
 

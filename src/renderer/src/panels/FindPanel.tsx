@@ -3,6 +3,7 @@
 import { useCallback, useState } from 'react'
 import type { SearchQuery, SearchResult } from '@shared/types'
 import { bridge } from '../lib/bridge'
+import { cleanError } from '../lib/format'
 import { Button } from '../components/ui'
 import { ResultList } from './find/ResultList'
 
@@ -47,7 +48,7 @@ export function FindPanel(): React.JSX.Element {
       const result = await bridge.invoke('search:run', query)
       finish({ kind: 'done', result, query })
     } catch (err) {
-      finish({ kind: 'error', message: err instanceof Error ? err.message : String(err) })
+      finish({ kind: 'error', message: cleanError(err) })
     }
   }, [text, regex, caseSensitive])
 

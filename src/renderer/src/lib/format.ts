@@ -34,10 +34,14 @@ export function basename(path: string): string {
   return parts[parts.length - 1] ?? path
 }
 
-/** Strips the Electron IPC wrapper off a thrown error, leaving the message the user should read. */
+/**
+ * Strips the Electron IPC wrapper off a thrown error, leaving the message the user should read.
+ * Removes the channel name and one error class name ("Error" for most, or the engine's own such as
+ * "MergeRefused"), so a sentence that starts with git's own "fatal: " keeps it.
+ */
 export function cleanError(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err)
-  return message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+  return message.replace(/^Error invoking remote method '[^']+': (?:[A-Z][A-Za-z0-9]*: )?/, '')
 }
 
 /** "18:40" in local time. */

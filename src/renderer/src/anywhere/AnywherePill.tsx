@@ -7,7 +7,7 @@ import { DICTATION_MAX_MS } from '@shared/dictation'
 import { bridge } from '../lib/bridge'
 import { recordAudio, type ActiveRecording } from '../dictation/recorder'
 import { MIC_OPEN_TIMEOUT_MS, MIC_OPEN_TIMEOUT_MESSAGE } from '../dictation/controller'
-import { formatElapsed } from '../lib/format'
+import { cleanError, formatElapsed } from '../lib/format'
 import { Button } from '../components/ui'
 
 type PillState = 'idle' | 'permission' | 'listening' | 'transcribing' | 'added' | 'cancelled' | 'error'
@@ -113,7 +113,7 @@ export function AnywherePill(): React.JSX.Element | null {
         setState('error')
       }
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : 'Dictation failed. Try again.')
+      setMessage(cleanError(err) || 'Dictation failed. Try again.')
       setState('error')
     }
   }
