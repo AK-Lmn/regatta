@@ -43,7 +43,7 @@ import {
   writeSync,
   type Stats
 } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { lstat as lstatAsync, realpath as realpathAsync, rm, stat as statAsync } from 'node:fs/promises'
 import { availableParallelism, constants as osConstants, homedir, setPriority } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { withoutRepoRouting } from './env'
@@ -69,6 +69,8 @@ export interface CheckpointsDeps {
   gcAfterDrops?: number
   /** Failed and unprotected records kept per workspace (default 20). */
   maxFailedRecords?: number
+  /** Records of turns that only changed hand-written ignored files, kept beside the others (default 5). */
+  maxIgnoredOnlyRecords?: number
   /** The longest one look for changes in repositories inside the folder takes, all of them together (default 2 s). */
   innerLookMs?: number
 }
@@ -140,7 +142,14 @@ const OWN_REPOSITORY = 'a git repository of its own'
 const DEFAULT_INNER_LOOK_MS = 2000
 /** How `git ls-files -s` begins the line of such a repository. */
 const GITLINK = '160000 '
-const SKIPPED_KINDS: unknown[] = ['size', 'unreadable', 'repository', 'folder']
+const SKIPPED_KINDS: unknown[] = ['size', 'unreadable', 'repository', 'folder', 'ignored']
+const IGNORED = 'ignored by git'
+/** The whole extra look at ignored files: its git listing when there is one, and all metadata together. */
+const IGNORED_LOOK_MS = 200
+/** More matches are a generated fixture or output tree, not a few secrets a person keeps: the look says nothing. */
+const IGNORED_SCAN_FILES = 200
+const IGNORED_SCAN_JOBS = 4
+const ENV_EXAMPLES = new Set(['.env.example', '.env.sample', '.env.template'])
 /** Shadow repository attributes: store raw bytes whatever the project's .gitattributes asks for. */
 const RAW_ATTRIBUTES = '* -text -eol -filter -ident -working-tree-encoding\n'
 const EXEC_BITS_SUPPORTED = process.platform !== 'win32'
@@ -172,6 +181,12 @@ interface LeftOut extends SkippedItem {
 interface Look {
   until: number
   signal: AbortSignal
+}
+
+/** The extra look at hand-written ignored files. `complete` false means it says nothing at all. */
+interface IgnoredScan {
+  items: LeftOut[]
+  complete: boolean
 }
 
 /** What git tracks in folders named like build output, and those folders. */
@@ -210,6 +225,8 @@ interface OpenStep {
   over?: boolean
   /** Set when the step could not even be registered (storage inside the workspace, unreadable folder). */
   refusal?: CheckpointError
+  /** Whether the extra look at hand-written ignored files finished at the start. */
+  ignoredComplete?: boolean
 }
 
 interface StoredStep extends CheckpointStep {
@@ -241,6 +258,8 @@ interface StoredStep extends CheckpointStep {
   laterPaths?: string[]
   /** Device and inode of the workspace folder when the step was recorded. */
   rootId?: string
+  /** Only tells of changes to hand-written ignored files: no real or failed step may make room for it. */
+  noticeOnly?: boolean
 }
 
 class ShadowQueue {
@@ -585,6 +604,43 @@ function sigOf(st: Stats): string {
  */
 function stateOf(st: Stats): string {
   return `${st.dev}:${st.ino}:${st.mode}:${st.size}:${st.mtimeMs}`
+}
+
+/** The few ignored names this feature looks at. Examples are usually copies that a tool can make again. */
+function keptByHandName(path: string): boolean {
+  if (path.endsWith('/')) return false
+  const base = path.slice(path.lastIndexOf('/') + 1)
+  if (base.startsWith('.env')) return !ENV_EXAMPLES.has(base)
+  if (base === '.dev.vars') return true
+  return base.startsWith('.dev.vars.') && !/\.(example|sample|template)$/.test(base)
+}
+
+/** Metadata that cannot be read is unknown, never proof that the file is missing. */
+function metadataError(err: unknown): string {
+  const code = errCode(err)
+  return code === 'ENOENT' || code === 'ENOTDIR' ? 'gone' : `unreadable:${code ?? 'error'}`
+}
+
+/**
+ * Whether two metadata states prove a change. One that cannot be read proves nothing. A link's own metadata is
+ * enough when the link itself was replaced; what it leads to is compared only when both sides could be read.
+ */
+function ignoredStateChanged(now: string | undefined, before: string | undefined): boolean {
+  if (!now || !before || now === before) return false
+  if (now === 'gone' || before === 'gone') return true
+  const splitLink = (state: string): [string, string] | null => {
+    const at = state.indexOf('>')
+    return at < 0 ? null : [state.slice(0, at), state.slice(at + 1)]
+  }
+  const nowLink = splitLink(now)
+  const beforeLink = splitLink(before)
+  if (nowLink && beforeLink) {
+    if (nowLink[0] !== beforeLink[0]) return true
+    if (nowLink[1].startsWith('unreadable:') || beforeLink[1].startsWith('unreadable:')) return false
+    return nowLink[1] !== beforeLink[1]
+  }
+  if (now.startsWith('unreadable:') || before.startsWith('unreadable:')) return false
+  return true
 }
 
 /**
@@ -961,6 +1017,8 @@ function excludePattern(p: string): string {
 const refOf = (id: string, role: string): string => `refs/regatta/s/${id}/${role}`
 /** Failed and unprotected records kept per workspace; they carry no snapshots worth keeping. */
 const MAX_FAILED_RECORDS = 20
+/** Turns that only changed hand-written ignored files carry no undo either; their few records are only there so the loss is visible. */
+const MAX_IGNORED_ONLY_RECORDS = 5
 
 /** A file that is being hashed was written to by someone else: a real conflict, not a failure. */
 class ChangedWhileReading extends Error {}
@@ -1117,7 +1175,8 @@ const isOrder = (n: unknown): n is number => Number.isInteger(n) && Math.abs(n a
 const newestFirst = (a: StoredStep, b: StoredStep): number => (b.order ?? Infinity) - (a.order ?? Infinity) || b.endedAt - a.endedAt
 
 /** A turn that may have changed any file, and nobody knows which. Not one that only changed files checkpoints leave out. */
-const isUnrecorded = (step: StoredStep): boolean => step.failed !== undefined || (step.unprotected !== undefined && !step.skippedChanged)
+const isUnrecorded = (step: StoredStep): boolean =>
+  step.failed !== undefined || (step.unprotected !== undefined && !step.skippedChanged && step.noticeOnly !== true)
 
 /** Whether a roll back of this step is on offer at all. */
 const canComeOff = (step: StoredStep): boolean =>
@@ -1195,6 +1254,7 @@ export class Checkpoints {
   private readonly retryDelayMs: number
   private readonly gcAfterDrops: number
   private readonly maxFailedRecords: number
+  private readonly maxIgnoredOnlyRecords: number
   private readonly innerLookMs: number
 
   constructor(private readonly deps: CheckpointsDeps) {
@@ -1204,6 +1264,7 @@ export class Checkpoints {
     this.retryDelayMs = deps.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS
     this.gcAfterDrops = deps.gcAfterDrops ?? DEFAULT_GC_AFTER_DROPS
     this.maxFailedRecords = deps.maxFailedRecords ?? MAX_FAILED_RECORDS
+    this.maxIgnoredOnlyRecords = deps.maxIgnoredOnlyRecords ?? MAX_IGNORED_ONLY_RECORDS
     this.innerLookMs = deps.innerLookMs ?? DEFAULT_INNER_LOOK_MS
   }
 
@@ -1995,6 +2056,113 @@ export class Checkpoints {
     return hash.digest('hex')
   }
 
+  /** Resolves `work` only while the extra look has time left. The work itself may finish later; nobody waits for that. */
+  private async within<T>(work: Promise<T>, until: number): Promise<T | null> {
+    const left = until - performance.now()
+    if (left <= 0) return null
+    let timer: NodeJS.Timeout | undefined
+    try {
+      return await Promise.race([
+        work,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), left)
+        })
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  /** Never opens the file: it can hold a secret. Written again with the same content, it still counts as changed. */
+  private async ignoredState(ctx: Ctx, path: string, until: number): Promise<string | null> {
+    const abs = join(ctx.root, path)
+    let st: Stats | null
+    try {
+      st = await this.within(lstatAsync(abs), until)
+    } catch (err) {
+      return metadataError(err)
+    }
+    if (st === null) return null
+    if (st.isFile()) return stateOf(st)
+    if (!st.isSymbolicLink()) return `other:${st.mode}`
+    let resolved: string
+    try {
+      const target = await this.within(realpathAsync(abs), until)
+      if (target === null) return null
+      resolved = target
+    } catch (err) {
+      const code = errCode(err)
+      const targetState = code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : `unreadable:${code ?? 'error'}`
+      return `${stateOf(st)}>${targetState}`
+    }
+    // A target in the project is recorded, or not, for itself. Counting it here too would blame the link for a rollback that can restore it.
+    if (isInside(ctx.root, resolved)) return stateOf(st)
+    let targetState: string
+    try {
+      const target = await this.within(statAsync(abs), until)
+      if (target === null) return null
+      targetState = stateOf(target)
+    } catch (err) {
+      const code = errCode(err)
+      targetState = code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : `unreadable:${code ?? 'error'}`
+    }
+    return `${stateOf(st)}>${targetState}`
+  }
+
+  /**
+   * The extra look at the few ignored files a person usually writes by hand. It is best effort in every part:
+   * a failed or unfinished listing or metadata look returns no items, never a partial truth.
+   */
+  private async scanIgnored(ctx: Ctx, names?: string[], namesComplete = true): Promise<IgnoredScan> {
+    const until = performance.now() + IGNORED_LOOK_MS
+    try {
+      if (!namesComplete) return { items: [], complete: false }
+      let paths = names
+      if (paths === undefined) {
+        const timeoutMs = Math.max(1, Math.ceil(until - performance.now()))
+        // Read-only and best effort, so it must not keep the store locked if it outlives the time it is given.
+        const unlocked = { ...ctx, storeLock: undefined }
+        const warnings = { start: 'warning: could not open directory', lines: [] as string[] }
+        const work = this.git(unlocked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'], { timeoutMs, env: { LC_ALL: 'C' }, warnings }).then(
+          (out) => (warnings.lines.length > 0 ? null : out.toString('utf8')),
+          () => null
+        )
+        const listing = await this.within(work, until)
+        if (typeof listing !== 'string') return { items: [], complete: false }
+        paths = listing.split('\0').filter(Boolean)
+      }
+      const wanted: string[] = []
+      for (const path of paths) if (keptByHandName(path)) wanted.push(path)
+      if (wanted.length === 0) return { items: [], complete: true }
+      if (wanted.length > IGNORED_SCAN_FILES) return { items: [], complete: false }
+      const items: (LeftOut | undefined)[] = new Array(wanted.length)
+      let next = 0
+      let incomplete = false
+      const worker = async (): Promise<void> => {
+        while (next < wanted.length) {
+          if (performance.now() >= until) {
+            incomplete = true
+            return
+          }
+          const index = next++
+          const state = await this.ignoredState(ctx, wanted[index]!, until)
+          if (state === null) {
+            incomplete = true
+            return
+          }
+          items[index] = { path: wanted[index]!, reason: IGNORED, kind: 'ignored', state }
+        }
+      }
+      const workers: Promise<void>[] = []
+      for (let i = 0; i < Math.min(IGNORED_SCAN_JOBS, wanted.length); i++) workers.push(worker())
+      await Promise.all(workers)
+      if (incomplete) return { items: [], complete: false }
+      return { items: items.filter((item): item is LeftOut => item !== undefined), complete: true }
+    } catch {
+      return { items: [], complete: false }
+    }
+  }
+
   private fileState(abs: string): string {
     try {
       return stateOf(lstatSync(abs))
@@ -2003,23 +2171,46 @@ export class Checkpoints {
     }
   }
 
-  /** What the step's two snapshots left out, each named once. What changed in between comes first, and there what cannot be read. */
-  private async leftOutBy(ctx: Ctx, before: LeftOut[], after: LeftOut[]): Promise<{ skipped: SkippedItem[]; changed: number }> {
-    const start = new Map(before.map((s) => [s.path, s]))
+  /**
+   * What the step's two snapshots left out, each named once. What changed in between comes first, and there what cannot be read.
+   * An ignored file is only in here when both looks finished, it changed, and it is not among the `files` of the step.
+   */
+  private async leftOutBy(
+    ctx: Ctx,
+    before: LeftOut[],
+    after: LeftOut[],
+    files: StepFile[],
+    ignoredUsable: boolean
+  ): Promise<{ skipped: SkippedItem[]; changed: number }> {
+    const use = (item: LeftOut): boolean => item.kind !== 'ignored' || ignoredUsable
+    const beforeUsable = before.filter(use)
+    const afterUsable = after.filter(use)
+    const start = new Map(beforeUsable.map((s) => [s.path, s]))
+    const recorded = new Set(files.map((f) => f.path))
     const items = new Map<string, SkippedItem>()
     const add = (item: LeftOut, was: Pick<LeftOut, 'state' | 'commit' | 'unseen'> | undefined): void => {
       const unseen = item.unseen || was?.unseen
-      const changed = item.kind !== 'folder' && (!was || item.commit !== was.commit || (!unseen && item.state !== was.state))
+      const stateChanged =
+        item.kind === 'ignored' ? ignoredStateChanged(item.state, was?.state) : was !== undefined && !unseen && item.state !== was.state
+      const changed = item.kind !== 'folder' && (!was || item.commit !== was.commit || stateChanged)
       items.set(item.path, { path: item.path, reason: item.reason, kind: item.kind, ...(changed ? { changed } : unseen ? { unseen } : {}) })
     }
-    for (const item of after) add(item, start.get(item.path))
+    for (const item of afterUsable) add(item, start.get(item.path))
     const look = this.look()
-    for (const item of before) {
-      if (items.has(item.path)) continue
-      add(item, item.kind === 'repository' ? looked(await this.repositoryState(ctx, item.path, look)) : { state: this.fileState(join(ctx.root, item.path)) })
+    const seen = new Set(afterUsable.map((s) => s.path))
+    for (const item of beforeUsable) {
+      if (seen.has(item.path)) continue
+      if (item.kind === 'repository') add(item, looked(await this.repositoryState(ctx, item.path, look)))
+      else if (item.kind === 'ignored') add(item, { state: 'gone' })
+      else add(item, { state: this.fileState(join(ctx.root, item.path)) })
     }
-    const order: SkippedItem['kind'][] = ['unreadable', 'repository', 'size', 'folder']
-    const rank = (s: SkippedItem): number => (s.changed ? 0 : s.unseen ? 1 : 2) * order.length + order.indexOf(s.kind)
+    for (const [path, item] of items) {
+      if (item.kind === 'ignored' && (!item.changed || recorded.has(path))) items.delete(path)
+    }
+    const order: SkippedItem['kind'][] = ['unreadable', 'repository', 'size', 'folder', 'ignored']
+    // Changed and unseen evidence of the older kinds stays in front; ignored names follow before entries that did not change.
+    const rank = (s: SkippedItem): number =>
+      s.kind === 'ignored' ? order.length + order.indexOf('ignored') : (s.changed ? 0 : s.unseen ? 1 : 2) * order.length + order.indexOf(s.kind)
     const skipped = [...items.values()].sort((a, b) => rank(a) - rank(b))
     return { skipped, changed: skipped.filter((s) => s.changed).length }
   }
@@ -2202,22 +2393,45 @@ export class Checkpoints {
   }
 
   /** Records the folder as it is now: a parentless commit kept alive by `ref`. */
-  private snapshot(ctx: Ctx, label: string, ref: string, opening?: Registration): Promise<{ sha: string; files: number; skipped: LeftOut[] }> {
+  private snapshot(
+    ctx: Ctx,
+    label: string,
+    ref: string,
+    opening?: Registration,
+    noticeIgnored = false
+  ): Promise<{ sha: string; files: number; skipped: LeftOut[]; ignoredComplete?: boolean }> {
     return this.writeFolder(ctx, undefined, async (locked, { tree, files, skipped }) => {
       const sha = (await this.gitText(locked, ['commit-tree', tree, '-m', label])).trim()
       if (!HEX.test(sha)) throw new Error('git did not return a commit id')
       await this.git(locked, ['update-ref', ref, sha])
       rmSync(join(ctx.shadowDir, UNUSED_MARK), { force: true })
+      let ignored: string[] | undefined
+      let namesComplete = true
       if (opening) {
         // Use the same index for ignored names, so rollback never deletes a file that was already there.
-        const listing = await this.gitText(locked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'])
-        const ignored = listing.split('\0').filter(Boolean)
-        opening.unrecorded = new Set([...ignored, ...skipped.map((s) => s.path)])
+        const warnings = { start: 'warning: could not open directory', lines: [] as string[] }
+        const listing = (
+          await this.git(locked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'], { env: { LC_ALL: 'C' }, warnings })
+        ).toString('utf8')
+        ignored = listing.split('\0').filter(Boolean)
+        namesComplete = warnings.lines.length === 0
+        opening.unrecorded = new Set(ignored)
+        for (const item of skipped) opening.unrecorded.add(item.path)
+      }
+      // At the end this begins with a listing of its own. Both parts together have a short fixed budget.
+      const looking = noticeIgnored ? this.scanIgnored(locked, ignored, namesComplete) : null
+      if (opening && ignored) {
         // A folder of several repositories often ignores each of them. Work in one counts all the same.
         const own = ignored.filter((path) => path.endsWith('/') && existsSync(join(ctx.root, path, '.git')))
         skipped.push(...(await this.lookInto(ctx, own.map((path) => ({ path })))))
       }
-      return { sha, files, skipped }
+      let ignoredComplete: boolean | undefined
+      if (looking) {
+        const scan = await looking.catch(() => ({ items: [], complete: false }))
+        ignoredComplete = scan.complete
+        for (const item of scan.items) skipped.push(item)
+      }
+      return { sha, files, skipped, ...(ignoredComplete !== undefined ? { ignoredComplete } : {}) }
     })
   }
 
@@ -2346,6 +2560,7 @@ export class Checkpoints {
     else if (step.shared) step.blockedReason = SHARED_REASON
     if (skipped.length > 0) step.skipped = skipped
     if (Number.isSafeInteger(r['skippedChanged']) && (r['skippedChanged'] as number) > 0) step.skippedChanged = r['skippedChanged'] as number
+    if (r['noticeOnly'] === true) step.noticeOnly = true
     if (Array.isArray(r['leftOutPaths'])) step.leftOutPaths = r['leftOutPaths'].filter(isSafeRelativePath)
     return { step }
   }
@@ -2549,14 +2764,16 @@ export class Checkpoints {
     this.dropped.set(step.id, step.shadowDir)
   }
 
-  /** Drops the oldest steps beyond the limit from memory and releases their snapshots. */
+  /** Drops the oldest steps beyond the limit from memory and releases their snapshots. Ignored-only notes have their own. */
   private async trim(ctx: Ctx): Promise<void> {
     const mine = [...this.allSteps.values()].filter((s) => s.shadowDir === ctx.shadowDir)
     mine.sort(newestFirst)
-    const gone = mine.slice(this.maxSteps)
+    const steps = mine.filter((s) => s.noticeOnly !== true)
+    const gone = steps.slice(this.maxSteps)
     // Failed and unprotected records carry no snapshots worth keeping, so only the newest few stay.
-    const broken = mine.slice(0, this.maxSteps).filter((s) => s.failed !== undefined || s.unprotected !== undefined)
+    const broken = steps.slice(0, this.maxSteps).filter((s) => s.failed !== undefined || s.unprotected !== undefined)
     gone.push(...broken.slice(this.maxFailedRecords))
+    gone.push(...mine.filter((s) => s.noticeOnly === true).slice(this.maxIgnoredOnlyRecords))
     if (gone.length === 0) return
     for (const s of gone) this.drop(s)
     await this.dropRefs(ctx, gone.map((s) => s.id))
@@ -2663,7 +2880,13 @@ export class Checkpoints {
   }
 
   /** Records a step that can never be restored, so the panel can say why. Replaces any earlier record with the same id. */
-  private recordBroken(open: Registration, kind: 'failed' | 'unprotected', text: string, leftOut: Pick<StoredStep, 'skipped' | 'skippedChanged'> = {}): void {
+  private recordBroken(
+    open: Registration,
+    kind: 'failed' | 'unprotected',
+    text: string,
+    leftOut: Pick<StoredStep, 'skipped' | 'skippedChanged'> = {},
+    noticeOnly = false
+  ): void {
     this.ensureLoaded()
     const step: StoredStep = {
       id: open.id,
@@ -2687,6 +2910,7 @@ export class Checkpoints {
     }
     if (kind === 'failed') step.failed = `Checkpoint end failed: ${text}`
     else step.unprotected = text
+    if (noticeOnly) step.noticeOnly = true
     if (open.shared) step.shared = true
     this.allSteps.set(step.id, step)
     this.pruneBroken(open.shadowDir)
@@ -2694,14 +2918,14 @@ export class Checkpoints {
     this.deps.emitChanged(open.sessionId)
   }
 
-  /** Keeps only the newest failed and unprotected records, never touching live steps or an unfinished operation. */
+  /** Keeps only the newest failed and unprotected records, and the few ignored-only notes beside them. */
   private pruneBroken(shadowDir: string): void {
     const live = new Set([...this.regs].map((r) => r.id))
     const unfinished = this.pendingJournalStep(shadowDir)
-    const broken = [...this.allSteps.values()]
-      .filter((s) => s.shadowDir === shadowDir && (s.failed !== undefined || s.unprotected !== undefined))
-      .sort(newestFirst)
-    const gone = broken.slice(this.maxFailedRecords).filter((s) => !live.has(s.id) && s.id !== unfinished)
+    const all = [...this.allSteps.values()].filter((s) => s.shadowDir === shadowDir).sort(newestFirst)
+    const broken = all.filter((s) => s.noticeOnly !== true && (s.failed !== undefined || s.unprotected !== undefined))
+    const notes = all.filter((s) => s.noticeOnly === true)
+    const gone = [...broken.slice(this.maxFailedRecords), ...notes.slice(this.maxIgnoredOnlyRecords)].filter((s) => !live.has(s.id) && s.id !== unfinished)
     if (gone.length === 0) return
     for (const s of gone) this.drop(s)
     const sample = gone[0]!
@@ -2837,9 +3061,10 @@ export class Checkpoints {
           // The folder proved too big while this one waited for its turn.
           if (Number.isFinite(this.tooBig.get(reg.shadowDir))) throw new CheckpointError(TOO_BIG_REASON)
           const ctx = this.ctxFor(reg.root, reg.shadowDir, this.realBase())
-          const snap = await this.snapshot(ctx, 'step start', refOf(reg.id, 'start'), reg)
+          const snap = await this.snapshot(ctx, 'step start', refOf(reg.id, 'start'), reg, true)
           reg.start = snap.sha
           reg.skipped = snap.skipped
+          reg.ignoredComplete = snap.ignoredComplete
           reg.startedAt = Date.now()
         })
         this.openSteps.set(sessionId, reg)
@@ -2954,11 +3179,12 @@ export class Checkpoints {
       let endSha: string
       let files: StepFile[]
       let after: LeftOut[]
+      let endIgnoredComplete = false
       let replaced = 0
       try {
         const done = await this.withRetries(
           async () => {
-            const snap = await this.snapshot(ctx, 'step end', refOf(open.id, 'end'))
+            const snap = await this.snapshot(ctx, 'step end', refOf(open.id, 'end'), undefined, true)
             const diff = await this.gitText(ctx, ['diff', '--numstat', '--no-renames', '-z', open.start!, snap.sha])
             return { snap, files: mergeFiles(parseNumstat(diff)) }
           },
@@ -2967,6 +3193,7 @@ export class Checkpoints {
         endSha = done.snap.sha
         files = done.files
         after = done.snap.skipped
+        endIgnoredComplete = done.snap.ignoredComplete === true
       } catch (err) {
         // The end could not be recorded. Completing it later would absorb whatever the user did in the
         // meantime, so the step stays failed for good.
@@ -2984,7 +3211,7 @@ export class Checkpoints {
         await this.dropRefs(ctx, [open.id])
         return
       }
-      const all = await this.leftOutBy(ctx, open.skipped, after)
+      const all = await this.leftOutBy(ctx, open.skipped, after, files, open.ignoredComplete === true && endIgnoredComplete)
       // Git can omit a folder entirely or leave its old index entries in place. Neither side of
       // such a diff proves a change. Keep these paths out of the step, including for older readers.
       const unreadable = new Set(all.skipped.filter((s) => s.kind === 'unreadable' && s.path.endsWith('/')).map((s) => s.path))
@@ -2995,7 +3222,8 @@ export class Checkpoints {
       }
       if (files.length === 0 && all.changed > 0) {
         // The turn did change something, so it must not pass as one that changed nothing.
-        this.recordBroken(open, 'unprotected', `it changed only files that checkpoints leave out, ${leftOutFiles(leftOut)!.text}`, leftOut)
+        const onlyIgnored = all.skipped.filter((s) => s.changed).every((s) => s.kind === 'ignored')
+        this.recordBroken(open, 'unprotected', `only changes to excluded files were detected, ${leftOutFiles(leftOut)!.text}`, leftOut, onlyIgnored)
         await this.dropRefs(ctx, [open.id])
         return
       }

@@ -120,8 +120,10 @@ not protected. A roll back that would leave less than a tenth of the files in th
 record says.
 
 **What git cannot record.** One file that cannot be read, or a git repository without a commit in a subfolder, makes
-`git add -A` give up on everything. Both are left out of the snapshot like files over the size limit (50 MB). Ignored files
-and these are never deleted or replaced by a roll back; the other files of the step are rolled back as usual.
+`git add -A` give up on everything. Both are left out of the snapshot like files over the size limit (50 MB). What a
+snapshot leaves out is never deleted or replaced by a roll back; the other files of the step are rolled back as usual.
+An ignored file can still be recorded when the shadow repository already tracks it, or when only the project's
+`.git/info/exclude` ignores it (that file is not read).
 
 **What a step says about them.** `skipped` names what was left out, `changed` marks what the step made, changed or
 removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
@@ -151,6 +153,31 @@ does not. If the folder ignores the whole inner repository, it counts when it wa
 in an ignored folder, in `node_modules` or in a build folder is not looked for, and neither is an ignored one that was made
 during the step. A roll back leaves all of it as it is, and the panel says so on the step, in the question before the roll
 back and on the result.
+
+**A few ignored files people write by hand.** Most ignored files that change during a turn are logs, caches and build
+output, so Regatta looks only at a short list of names. The base name has to begin with `.env`, except exactly
+`.env.example`, `.env.sample` and `.env.template`, or be `.dev.vars` or `.dev.vars.<environment>` except an example, sample
+or template. `*.local.json` is not in the list: programs write some files of that shape, for example Claude Code writes
+`.claude/settings.local.json` when the user allows it a command for good. The list is a heuristic. A tool that rewrites
+`.env` counts as a change, and Cloudflare's build can copy `.dev.vars` into output, so a copy in a visible folder can count
+too.
+
+For these names, and only when the checkpoint actually leaves the file out, Regatta compares device, inode, mode, size and
+the time of the last change. More than 200 matches count as a generated fixture or output tree, and the look says nothing.
+It never opens the file. A symbolic link counts its own metadata, and also the metadata of what it leads to outside the
+project; a target inside the project counts for itself. The start of a step uses the list of ignored names that rollback
+already needs, and only the metadata look is extra. The end
+reads the list again as an extra. The extra work has 200 ms at most in one snapshot, whether that is the end listing and
+metadata together or only the start metadata. It is not done at all for a safety copy before a roll back or redo, and a
+failure or timeout in it never fails a snapshot, a roll back or a redo. When the look does not finish, the step says nothing
+about ignored files rather than something wrong. Metadata that cannot be read is unknown, never treated as proof that the
+file is missing or changed.
+
+A turn in which only such files changed is recorded as not protected so the loss is visible. These informational records
+have their own limit of 5 and count neither toward the 200 steps nor toward the 20 failed and unprotected records. The
+notice still has narrow coverage: names outside the list, wholly ignored folders, repositories inside the folder, files the
+shadow repository already tracks, and files ignored only through `.git/info/exclude` are not covered. A change that leaves
+the compared metadata the same is invisible too. Nothing here means that an ignored file is never recorded in those cases.
 
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
 in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
