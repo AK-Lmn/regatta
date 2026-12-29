@@ -5,7 +5,8 @@ import { readRows } from './rows'
 import { StatusTracker } from './tracker'
 
 // The screens of Codex and Gemini are the rendered snapshots in their own repositories, with other commands
-// in some. Those of Qwen Code, OpenCode and Aider are put together from their sources (see dialogs.ts).
+// in some. Those of Qwen Code, OpenCode and Aider are put together from their sources (see dialogs.ts),
+// but for the one that OpenCode captured itself.
 
 const CODEX_COMMAND = `  Would you like to run the following command?
 
@@ -125,6 +126,24 @@ const QWEN_LINE = `${QWEN_EDIT}
 
 const QWEN_LINE_CUT = '  1. Yes, allow once\n  ⠏ Waiting for user confirma…'
 
+// A screen that OpenCode 2.6.7 captured of itself (packages/cli-rs/parity/fixtures/E.13b/child-permission/prompted.json).
+const OPENCODE_CAPTURED = `     Build · provider/model · 1.0s
+
+  ┃
+  ┃  △ Permission required
+  ┃
+  ┃  - rg parser
+  ┃
+  ┃
+  ┃   Allow once   Reject                            ctrl+f fullscreen  ⇆ select  enter confirm
+  ┃
+`
+
+/** The line OpenCode draws beside its questions, also beside the empty row at their end. */
+const beside = (screen: string): string => `${screen}\n`.replace(/^/gm, '  ┃ ').replace(/ +$/gm, '')
+
+const OPENCODE_INPUT = `  ┃\n  ┃\n  ┃\n  ╹${'▀'.repeat(60)}`
+
 const OPENCODE_WIDE = `△ Permission required
   → Edit src/a.ts
 
@@ -197,6 +216,7 @@ describe('open dialogs', () => {
     ['qwen', 'an edit', QWEN_EDIT],
     ['qwen', 'the waiting line', QWEN_LINE],
     ['qwen', 'the waiting line in a narrow pane', QWEN_LINE_CUT],
+    ['opencode', 'a permission, as captured', OPENCODE_CAPTURED],
     ['opencode', 'a permission', OPENCODE_WIDE],
     ['opencode', 'a permission in a narrow pane', OPENCODE_NARROW],
     ['opencode', 'the second question of always allow', OPENCODE_ALWAYS],
@@ -204,6 +224,13 @@ describe('open dialogs', () => {
     ['opencode', 'the reason being typed', OPENCODE_REASON_TYPED],
     ['opencode', 'a form', OPENCODE_FORM],
     ['opencode', 'a form with one field', OPENCODE_FORM_SINGLE],
+    ['opencode', 'a permission beside the line', beside(OPENCODE_WIDE)],
+    ['opencode', 'a permission in a narrow pane beside the line', beside(OPENCODE_NARROW)],
+    ['opencode', 'the second question of always allow beside the line', beside(OPENCODE_ALWAYS)],
+    ['opencode', 'the reason for a rejection beside the line', beside(OPENCODE_REASON)],
+    ['opencode', 'the reason being typed beside the line', `${OPENCODE_REASON_TYPED}\n  ┃`],
+    ['opencode', 'a form beside the line', beside(OPENCODE_FORM)],
+    ['opencode', 'a form with one field beside the line', beside(OPENCODE_FORM_SINGLE)],
     ['aider', 'a new file', AIDER_CREATE],
     ['aider', 'a command', AIDER_SHELL],
     ['aider', 'a web page', AIDER_URL],
@@ -237,6 +264,9 @@ describe('answers about dialogs', () => {
     ['qwen', '  ⠏ Waiting for user comments'],
     ['opencode', 'Allow once  Always allow  Reject are the three actions.'],
     ['opencode', 'Press enter confirm or esc dismiss in the form.'],
+    // The input box of OpenCode stands below an answer that shows a question, with and without its last row.
+    ['opencode', `${OPENCODE_CAPTURED}\n${OPENCODE_INPUT}`],
+    ['opencode', `${OPENCODE_CAPTURED}\n${OPENCODE_INPUT}\n  /src/app:main      ctrl+p commands`],
     ['codex', 'Use tab to add notes | enter to submit answer'],
     ['aider', '- Create new file? (Y)es/(N)o [Yes]: '],
     ['aider', 'Aider prints "Create new file? (Y)es/(N)o [Yes]: " and reads a line.'],
