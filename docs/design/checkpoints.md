@@ -122,6 +122,8 @@ record says.
 can make `git add -A` fail. Regatta tries to exclude these and files over 50 MB before staging.
 Names with newlines cannot go in the temporary ignore file and bypass the size and access checks.
 Rollback leaves excluded files alone.
+An ignored file can still be recorded when the shadow repository already tracks it, or when only the
+project's `.git/info/exclude` ignores it (that file is not read).
 
 **What a step says about them.** `skipped` names what was left out, `changed` marks what the step made, changed or
 removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
@@ -141,16 +143,42 @@ Rules in the project's `.git/info/exclude` are not read, so what only they ignor
 a linked worktree is in `skipped` as `inner/ (a git repository of its own)`, and marked when the step changed a file in it
 or its commit. Regatta lists its files with `git ls-files` and looks at their size and time; it never writes to its index,
 refs or stash, and never opens a file. A repository inside that one counts as part of it. Files that the inner repository
-ignores are not looked at. A prompt waits for this, so all of them together get 2 seconds, counted from when Regatta begins
-with them, and those that the folder ignores 2 more. In 2 seconds a Mac gets through about 150,000 files, fewer when it is
-busy. One that there was no time for is `unseen`: the step says that Regatta had no time to look for changes in it, and only
-a new commit there still counts. One that took more than half of the time and was not through is not tried again for 10
-minutes. A turn that worked only in an `unseen` repository leaves no step. One that git cannot read, such as a worktree
+ignores are not looked at. A prompt waits for this, so those with a commit get 2 seconds together, counted from when
+Regatta begins with them, those without one 2 of their own, and those that the folder ignores 2 more. In 2 seconds a Mac
+gets through about 150,000 files, fewer when it is busy. One that there was no time for is `unseen`: the step says that
+Regatta had no time to look for changes in it, and only a new commit there still counts, and in one that the folder
+ignores not even that. One that took more than half of the time and was not through is not tried again for 10 minutes.
+A turn that only changed files there, without a commit, leaves no step. One that git cannot read, such as a worktree
 whose repository is gone, counts as changed only when the entry of its folder did: a new file at its top does that, an edit
 does not. If the folder ignores the whole inner repository, it counts when it was there as the step began. One further down
 in an ignored folder, in `node_modules` or in a build folder is not looked for, and neither is an ignored one that was made
 during the step. A roll back leaves all of it as it is, and the panel says so on the step, in the question before the roll
 back and on the result.
+
+**A few ignored files people write by hand.** Most ignored files that change during a turn are logs, caches and build
+output, so Regatta looks only at a short list of names. The base name has to begin with `.env`, except exactly
+`.env.example`, `.env.sample` and `.env.template`, or be `.dev.vars` or `.dev.vars.<environment>` except an example, sample
+or template. `*.local.json` is not in the list: programs write some files of that shape, for example Claude Code writes
+`.claude/settings.local.json` when the user allows it a command for good. The list is a heuristic. A tool that rewrites
+`.env` counts as a change, and Cloudflare's build can copy `.dev.vars` into output, so a copy in a visible folder can count
+too.
+
+For these names, and only when the checkpoint actually leaves the file out, Regatta compares device, inode, mode, size and
+the time of the last change. More than 200 matches count as a generated fixture or output tree, and the look says nothing.
+It never opens the file. A symbolic link counts its own metadata, and also the metadata of what it leads to outside the
+project; a target inside the project counts for itself. The start of a step uses the list of ignored names that rollback
+already needs, and only the metadata look is extra. The end
+reads the list again as an extra. The extra work has 200 ms at most in one snapshot, whether that is the end listing and
+metadata together or only the start metadata. It is not done at all for a safety copy before a roll back or redo, and a
+failure or timeout in it never fails a snapshot, a roll back or a redo. When the look does not finish, the step says nothing
+about ignored files rather than something wrong. Metadata that cannot be read is unknown, never treated as proof that the
+file is missing or changed.
+
+A turn in which only such files changed is recorded as not protected so the loss is visible. These informational records
+have their own limit of 5 and count neither toward the 200 steps nor toward the 20 failed and unprotected records. The
+notice still has narrow coverage: names outside the list, wholly ignored folders, repositories inside the folder, files the
+shadow repository already tracks, and files ignored only through `.git/info/exclude` are not covered. A change that leaves
+the compared metadata the same is invisible too. Nothing here means that an ignored file is never recorded in those cases.
 
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
 in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what
