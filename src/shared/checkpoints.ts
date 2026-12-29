@@ -15,7 +15,7 @@ export interface SkippedItem {
   kind?: 'size' | 'unreadable' | 'repository' | 'folder'
   /** It was made, changed or removed during the step. Never set for a dependency or build folder: Regatta does not look inside. */
   changed?: boolean
-  /** A repository with so many files that Regatta did not look whether one changed. */
+  /** A repository in which Regatta did not look whether a file changed, since there was no time for it. */
   unseen?: boolean
 }
 
@@ -95,8 +95,7 @@ export function unseenSentence(step: Pick<CheckpointStep, 'skipped'>): string | 
   const names = paths.length > 3 ? [...paths.slice(0, 3), `${paths.length - 3} more`] : [...paths]
   const last = names.pop()!
   const all = names.length > 0 ? `${names.join(', ')} and ${last}` : last
-  const one = paths.length === 1
-  return `Regatta did not look for changes in ${all}, ${one ? 'a git repository' : 'git repositories'} with too many files. A roll back leaves ${one ? 'it as it is' : 'them as they are'}.`
+  return `Regatta had no time to look for changes in ${all}. A roll back leaves ${paths.length === 1 ? 'it as it is' : 'them as they are'}.`
 }
 
 export interface RollbackFile extends StepFile {

@@ -116,15 +116,17 @@ describe('a folder named like build output that git tracks files in', () => {
     expect(await turn(c, cwd, () => {})).toBeUndefined()
   })
 
-  it('keeps the rest of the snapshot when the folder is a link by now', async () => {
-    const cwd = repository('build/icon.svg')
-    writeFileSync(join(cwd, '.gitignore'), 'build/\n')
-    renameSync(join(cwd, 'build'), join(cwd, 'art'))
-    symlinkSync('art', join(cwd, 'build'))
+  it('keeps the rest of the snapshot when a folder is a link by now', async () => {
+    const cwd = repository('build/icon.svg', 'dist/a.js', 'dist/lib/deep/b.js')
+    writeFileSync(join(cwd, '.gitignore'), 'build/\ndist/\n')
+    for (const [from, to] of [['build', 'art'], ['dist/lib', 'real']] as const) {
+      renameSync(join(cwd, from), join(cwd, to))
+      symlinkSync(join(cwd, to), join(cwd, from))
+    }
     const c = make()
-    const step = await turn(c, cwd, () => put(cwd, ['page.txt', 'art/icon.svg'], 'agent\n'))
+    const step = await turn(c, cwd, () => put(cwd, ['page.txt', 'art/icon.svg', 'dist/a.js', 'real/deep/b.js'], 'agent\n'))
     expect(step!.unprotected).toBeUndefined()
-    expect(paths(step)).toEqual(['art/icon.svg', 'page.txt'])
+    expect(paths(step)).toEqual(['art/icon.svg', 'dist/a.js', 'page.txt', 'real/deep/b.js'])
   })
 
   it('never costs the output that was there when an agent adds the first file of it to git', async () => {

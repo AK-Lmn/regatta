@@ -29,12 +29,12 @@ describe('leftOutNote', () => {
   it('says which repositories nobody looked into, after what changed', () => {
     const own = (path: string, extra: object) => ({ path, reason: 'a git repository of its own', kind: 'repository' as const, ...extra })
     expect(leftOutNote(step({ skipped: [own('a/', { unseen: true })] }))).toEqual({
-      text: 'Regatta did not look for changes in a/, a git repository with too many files. A roll back leaves it as it is.',
+      text: 'Regatta had no time to look for changes in a/. A roll back leaves it as it is.',
       quiet: true
     })
     const all = ['a/', 'b/', 'c/', 'd/', 'e/'].map((path) => own(path, { unseen: true }))
     expect(leftOutNote(step({ skipped: [own('new/', { changed: true }), ...all] }))).toEqual({
-      text: 'Not recorded: new/ (a git repository of its own). A roll back leaves it as it is. Regatta did not look for changes in a/, b/, c/ and 2 more, git repositories with too many files. A roll back leaves them as they are.',
+      text: 'Not recorded: new/ (a git repository of its own). A roll back leaves it as it is. Regatta had no time to look for changes in a/, b/, c/ and 2 more. A roll back leaves them as they are.',
       quiet: false
     })
   })

@@ -69,7 +69,7 @@ export interface CheckpointsDeps {
   gcAfterDrops?: number
   /** Failed and unprotected records kept per workspace (default 20). */
   maxFailedRecords?: number
-  /** The longest a snapshot looks for changes in repositories inside the folder, all of them together (default 2 s). */
+  /** The longest one look for changes in repositories inside the folder takes, all of them together (default 2 s). */
   innerLookMs?: number
 }
 
@@ -1165,7 +1165,7 @@ export class Checkpoints {
   /** Stores whose snapshot took too long, and when (on the clock that never jumps) to try again. Infinity while a try runs. */
   private readonly tooBig = new Map<string, number>()
   /** Repositories inside a folder that took too long to look into, and when to try again. */
-  private readonly tooManyFiles = new Map<string, number>()
+  private readonly slowInner = new Map<string, number>()
   /** Stores of folders with a file that its mode lets the user read and an access list does not. */
   private readonly careful = new Set<string>()
   /** Folders that are normally recorded in time and whose last snapshot was not. */
@@ -1420,6 +1420,14 @@ export class Checkpoints {
   private async addSource(ctx: Ctx, source: Source, careful: boolean, skipped: LeftOut[]): Promise<void> {
     const out = new Set(skipped.map((s) => s.path))
     const names: string[] = []
+    // Git takes none of the names when one of them is behind a link, for example `dist/lib/a.js` where `lib` is a link now.
+    const links = new Map<string, boolean>([['.', false]])
+    const behindLink = (path: string): boolean => {
+      const dir = dirname(path)
+      const known = links.get(dir) ?? (behindLink(dir) || lstatSync(join(ctx.root, dir)).isSymbolicLink())
+      links.set(dir, known)
+      return known
+    }
     let turn = performance.now()
     for (const path of source.files) {
       if (out.has(path)) continue
@@ -1431,6 +1439,7 @@ export class Checkpoints {
       let st: Stats
       try {
         st = lstatSync(file)
+        if (behindLink(path)) continue
       } catch {
         continue // gone, or in a folder that cannot be opened
       }
@@ -1447,7 +1456,7 @@ export class Checkpoints {
       await this.git(ctx, ['update-index', '--add', '--remove', '--replace', '-z', '--stdin'], { cfg, input: `${names.join('\0')}\0` })
     } catch (err) {
       if (err instanceof GitTimeoutError || err instanceof GitStoppedError || err instanceof GitKilledError) throw err
-      // For example a folder that is a link now. It changed nothing, and the rest of the snapshot is complete.
+      // For example a folder that became a link just now. It changed nothing, and the rest of the snapshot is complete.
       this.log(`Could not add the source in the build folders of ${ctx.root}`, err)
     }
   }
@@ -1912,7 +1921,7 @@ export class Checkpoints {
    * Of a repository inside the folder git records which commit it is at, and none of its files. So it counts as left out,
    * with that commit and the state of its files, which tell later whether a step changed something in it.
    */
-  private async innerRepositories(ctx: Ctx, look: Look): Promise<LeftOut[]> {
+  private async innerRepositories(ctx: Ctx, stop?: AbortSignal): Promise<LeftOut[]> {
     const index = await this.git(ctx, ['ls-files', '-s', '-z'])
     const found: { path: string; commit: string }[] = []
     for (let at = index.indexOf(GITLINK); at >= 0; at = index.indexOf(GITLINK, at + 1)) {
@@ -1920,15 +1929,17 @@ export class Checkpoints {
       const [info, path] = index.toString('utf8', at + GITLINK.length, index.indexOf(0, at)).split(/\t(.*)/s) as [string, string]
       found.push({ path: `${path}/`, commit: info })
     }
-    return this.lookInto(ctx, found, look)
+    return this.lookInto(ctx, found, stop)
   }
 
-  private lookInto(ctx: Ctx, dirs: { path: string; commit?: string }[], look: Look): Promise<LeftOut[]> {
+  /** Their time begins here: how long the project's own files took says nothing about them. */
+  private lookInto(ctx: Ctx, dirs: { path: string; commit?: string; reason?: string }[], stop?: AbortSignal): Promise<LeftOut[]> {
+    const look = this.look(stop)
     const slots = new Slots(STORE_JOBS)
     return Promise.all(
       dirs.map(async (dir): Promise<LeftOut> => {
         const state = await slots.run(() => false, () => this.repositoryState(ctx, dir.path, look))
-        return { ...dir, reason: OWN_REPOSITORY, kind: 'repository', ...looked(state) }
+        return { reason: OWN_REPOSITORY, ...dir, kind: 'repository', ...looked(state) }
       })
     )
   }
@@ -1941,10 +1952,10 @@ export class Checkpoints {
   private async repositoryState(ctx: Ctx, dir: string, look: Look): Promise<string | null> {
     const at = join(ctx.root, dir)
     const began = performance.now()
-    if (began >= look.until || began < (this.tooManyFiles.get(at) ?? 0)) return null
+    if (began >= look.until || began < (this.slowInner.get(at) ?? 0)) return null
     const giveUp = (): null => {
       // Not one that only came behind another. The next prompts do not wait for it again.
-      if (performance.now() - began >= this.innerLookMs / 2) this.tooManyFiles.set(at, performance.now() + TOO_BIG_RETRY_MS)
+      if (performance.now() - began >= this.innerLookMs / 2) this.slowInner.set(at, performance.now() + TOO_BIG_RETRY_MS)
       return null
     }
     const env = projectEnv(ctx)
@@ -2019,14 +2030,14 @@ export class Checkpoints {
    * many the folder holds at the least: those that are new or changed, or those the index knows and git found unchanged.
    * `files` has the new or changed ones with their sizes.
    */
-  private async skipOversize(ctx: Ctx, careful: boolean, look: Look): Promise<{ skipped: LeftOut[]; excludes: string[]; changed: number; atLeast: number; files: Map<string, number> }> {
+  private async skipOversize(ctx: Ctx, careful: boolean, stop?: AbortSignal): Promise<{ skipped: LeftOut[]; excludes: string[]; changed: number; atLeast: number; files: Map<string, number> }> {
     const known = indexEntries(join(ctx.shadowDir, 'index'))
     let there = 0
     const listing = await this.gitText(ctx, ['ls-files', '-z', '-m', '-o', '--exclude-standard'])
     const seen = new Set<string>()
     const big: LeftOut[] = []
     const unreadable: LeftOut[] = []
-    const empty: LeftOut[] = []
+    const empty: { path: string; reason: string }[] = []
     const files = new Map<string, number>()
     let turn = performance.now()
     for (const p of listing.split('\0')) {
@@ -2039,7 +2050,7 @@ export class Checkpoints {
       // The only folders git lists are repositories of their own.
       if (p.endsWith('/')) {
         if (!p.includes('\n') && (await this.isEmptyRepository(ctx, p))) {
-          empty.push({ path: p, reason: 'a git repository without a commit', kind: 'repository', ...looked(await this.repositoryState(ctx, p, look)) })
+          empty.push({ path: p, reason: 'a git repository without a commit' })
         } else there++
         continue
       }
@@ -2061,7 +2072,7 @@ export class Checkpoints {
       await this.git(ctx, ['rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', ...out.slice(i, i + LS_TREE_CHUNK)])
     }
     return {
-      skipped: [...big, ...unreadable, ...empty],
+      skipped: [...big, ...unreadable, ...(await this.lookInto(ctx, empty, stop))],
       excludes: [...out, ...empty.map((s) => s.path)].map(excludePattern),
       changed: seen.size - out.length - empty.length,
       atLeast: Math.max(there - out.length, known - seen.size),
@@ -2144,8 +2155,7 @@ export class Checkpoints {
     this.writeExclude(ctx, source.folders)
     await this.sweepPacks(ctx)
     this.sweepScratch(ctx)
-    const look = this.look(stop)
-    const { skipped, excludes, changed, atLeast, files } = await this.skipOversize(ctx, careful, look)
+    const { skipped, excludes, changed, atLeast, files } = await this.skipOversize(ctx, careful, stop)
     for (const name of SKIP_FOLDERS) {
       if (source.folders.has(`${name}/`)) continue
       try {
@@ -2177,7 +2187,7 @@ export class Checkpoints {
     // Side by side, since a prompt waits for both. Neither is left running when the other fails.
     const [tree, inner] = await Promise.allSettled([
       many ? this.writeManyTrees(ctx) : this.writeTree(ctx, join(ctx.shadowDir, 'index'), []),
-      this.innerRepositories(ctx, look)
+      this.innerRepositories(ctx, stop)
     ])
     if (tree.status === 'rejected') throw tree.reason
     if (inner.status === 'rejected') throw inner.reason
@@ -2205,7 +2215,7 @@ export class Checkpoints {
         opening.unrecorded = new Set([...ignored, ...skipped.map((s) => s.path)])
         // A folder of several repositories often ignores each of them. Work in one counts all the same.
         const own = ignored.filter((path) => path.endsWith('/') && existsSync(join(ctx.root, path, '.git')))
-        skipped.push(...(await this.lookInto(ctx, own.map((path) => ({ path })), this.look())))
+        skipped.push(...(await this.lookInto(ctx, own.map((path) => ({ path })))))
       }
       return { sha, files, skipped }
     })

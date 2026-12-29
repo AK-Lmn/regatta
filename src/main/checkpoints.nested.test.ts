@@ -181,12 +181,12 @@ describe('a git repository in the folder', () => {
 })
 
 describe('a repository in the folder that takes too long to look into', () => {
-  const SAID = 'Regatta did not look for changes in inner/, a git repository with too many files. A roll back leaves it as it is.'
-  /** A git that needs 20 seconds to list the files of a repository inside the folder. */
-  async function withSlowList(task: () => Promise<void>): Promise<void> {
+  const SAID = 'Regatta had no time to look for changes in inner/. A roll back leaves it as it is.'
+  /** A git that needs longer for some commands: 20 seconds to list the files of a repository inside the folder, if nothing else is said. */
+  async function withSlowGit(task: () => Promise<void>, slow = "*'ls-files -z -c -o'*) exec sleep 20;;"): Promise<void> {
     const bin = temp()
     const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
-    writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *'ls-files -z -c -o'*) exec sleep 20;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 })
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in ${slow} esac\nexec '${real}' "$@"\n`, { mode: 0o755 })
     const before = process.env['PATH']
     process.env['PATH'] = `${bin}${delimiter}${before}`
     try {
@@ -200,7 +200,7 @@ describe('a repository in the folder that takes too long to look into', () => {
     const { cwd, inner } = project()
     const base = temp()
     const c = make(base, { innerLookMs: 300 })
-    await withSlowList(async () => {
+    await withSlowGit(async () => {
       const began = performance.now()
       const step = await turn(c, cwd, () => {
         writeFileSync(join(cwd, 'page.txt'), 'agent\n')
@@ -219,9 +219,25 @@ describe('a repository in the folder that takes too long to look into', () => {
     })
   })
 
+  it('is not one that only had to wait for the files of the project', async () => {
+    const { cwd, inner } = project()
+    git(cwd, 'init', '-q', 'new')
+    const c = make(temp(), { innerLookMs: 1500 })
+    await withSlowGit(
+      async () => {
+        for (const name of ['inner/', 'new/']) {
+          const step = await turn(c, cwd, () => writeFileSync(join(name === 'new/' ? join(cwd, 'new') : inner, 'draft.txt'), 'agent\n'))
+          expect(leftOutFiles(step!)?.text).toContain(name)
+          expect(unseenSentence(step!)).toBeNull()
+        }
+      },
+      "*' add '*|*'ls-files -z -m -o'*) sleep 2;;"
+    )
+  })
+
   it('is not tried again at the next prompt, and stops when the app ends', async () => {
     const { cwd } = project()
-    await withSlowList(async () => {
+    await withSlowGit(async () => {
       const c = make(temp(), { innerLookMs: 1500 })
       await c.stepStart('s1', 'fake', cwd, 'one')
       await c.stepEnd('s1')
