@@ -126,8 +126,10 @@ const TOO_BIG_REASON =
 /** Marks a store made for a pane that has had no step yet. The time it was changed is when a pane was last opened there. */
 const UNUSED_MARK = 'unused.txt'
 const UNUSED_MS = 7 * 24 * 60 * 60_000
-/** Folders that hold dependencies or build output; they are never snapshotted. */
-const SKIP_FOLDERS = ['node_modules', 'dist', 'build', '.next', 'target']
+/** Folders that hold dependencies or build output. They are snapshotted only when the project's git tracks files in them. */
+const DEPENDENCIES = 'node_modules'
+const OUTPUT_FOLDERS = ['dist', 'build', '.next', 'target']
+const SKIP_FOLDERS = [DEPENDENCIES, ...OUTPUT_FOLDERS]
 /** The id git gives a tree without files. */
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const MAX_SKIPPED_RECORDED = 100
@@ -920,6 +922,13 @@ async function writersOf(files: string[]): Promise<Set<string>> {
   return writers
 }
 
+/** For a git that works on a repository of the project and not on the store. */
+function projectEnv(ctx: Ctx): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...ctx.env, GIT_NO_LAZY_FETCH: '1' }
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
+  return env
+}
+
 /** Escapes a path so it matches exactly one entry in an ignore file. */
 function excludePattern(p: string): string {
   let out = ''
@@ -1325,14 +1334,57 @@ export class Checkpoints {
     return (await this.git(ctx, args, extra)).toString('utf8')
   }
 
-  /** The ignore rules that are the same for every snapshot. What one snapshot leaves out besides is not written here. */
-  private writeExclude(ctx: Ctx): void {
-    const lines = ['# Regatta checkpoint rules', ...SKIP_FOLDERS.map((n) => `${n}/`)]
+  /** The ignore rules. What one snapshot leaves out besides is not written here. */
+  private writeExclude(ctx: Ctx, source: Set<string>): void {
+    const lines = ['# Regatta checkpoint rules', ...SKIP_FOLDERS.map((n) => `${n}/`), ...[...source].map((path) => `!${excludePattern(path)}`)]
     if (isInside(ctx.root, ctx.base)) {
       const rel = relative(ctx.root, ctx.base).split(sep).join('/')
       if (rel) lines.push(`/${rel}/`)
     }
     writeShared(join(ctx.gitDir, 'info', 'exclude'), `${lines.join('\n')}\n`)
+  }
+
+  /** Asks `git rev-parse` of the project's own repository. No lines without a repository, or without what was asked for. */
+  private async askProject(ctx: Ctx, ...args: string[]): Promise<string[]> {
+    try {
+      const out = await runGit(['-c', 'core.fsmonitor=false', 'rev-parse', ...args], 'rev-parse', { cwd: ctx.root, env: projectEnv(ctx), timeoutMs: this.gitTimeoutMs })
+      return out.toString('utf8').split('\n')
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * The folders named like build output in which the project's git tracks files, so they hold source: `src/build/`, or the
+   * `dist/` of a GitHub Action. As in `packedInProject` its index is only read as a list of names. A sparse one only its own
+   * repository can read, and `--sparse` keeps git from making a full one of it.
+   */
+  private async sourceFolders(ctx: Ctx): Promise<Set<string>> {
+    const source = new Set<string>()
+    const [prefix, path] = await this.askProject(ctx, '--show-prefix', '--git-path', 'index')
+    const index = resolve(ctx.root, path ?? '')
+    if (!path || !existsSync(index)) return source
+    const list = ['ls-files', '-z', '-c', '-i', '--full-name', ...OUTPUT_FOLDERS.flatMap((name) => ['-x', `${name}/`])]
+    let listing: Buffer
+    try {
+      listing = isSparseIndex(index)
+        ? await runGit(['-c', 'core.fsmonitor=false', ...list, '--sparse'], 'ls-files', { cwd: ctx.root, env: projectEnv(ctx), timeoutMs: this.gitTimeoutMs })
+        : await this.git(ctx, list, { env: { GIT_INDEX_FILE: index } })
+    } catch (err) {
+      if (err instanceof GitTimeoutError || err instanceof GitStoppedError) throw err
+      this.log(`Could not read which files the repository of ${ctx.root} tracks`, err)
+      return source
+    }
+    for (const file of listing.toString('utf8').split('\0')) {
+      if (!file.startsWith(prefix!)) continue
+      const names = file.slice(prefix!.length).split('/').slice(0, -1)
+      // An ignore file has one rule on each line.
+      if (file.includes('\n') || names.includes(DEPENDENCIES)) continue
+      names.forEach((name, i) => {
+        if (OUTPUT_FOLDERS.includes(name)) source.add(`${names.slice(0, i + 1).join('/')}/`)
+      })
+    }
+    return source
   }
 
   /** A second window of Regatta can be setting up the same store at this moment; git then fails on what is half there. */
@@ -1362,7 +1414,6 @@ export class Checkpoints {
     }
     mkdirSync(join(ctx.gitDir, 'info'), { recursive: true })
     writeShared(join(ctx.gitDir, 'info', 'attributes'), RAW_ATTRIBUTES)
-    this.writeExclude(ctx)
     // Objects, refs and the index are flushed to disk as git writes them (survives power loss).
     let config = ''
     try {
@@ -1675,17 +1726,7 @@ export class Checkpoints {
    */
   private async packedInProject(ctx: Ctx, files: Map<string, number>, git: StoreGit): Promise<Packed> {
     const none: Packed = { files: new Map(), folders: [], env: {} }
-    const env = { ...ctx.env }
-    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
-    const ask = async (...args: string[]): Promise<string[]> => {
-      try {
-        const out = await runGit(['-c', 'core.fsmonitor=false', 'rev-parse', ...args], 'rev-parse', { cwd: ctx.root, env, timeoutMs: this.gitTimeoutMs })
-        return out.toString('utf8').split('\n')
-      } catch {
-        return [] // no repository, or no commit
-      }
-    }
-    const where = await ask('--show-prefix', '--git-path', 'index', '--git-path', 'objects')
+    const where = await this.askProject(ctx, '--show-prefix', '--git-path', 'index', '--git-path', 'objects')
     if (where.length !== 4) return none
     const [prefix, index, objects] = [where[0]!, resolve(ctx.root, where[1]!), resolve(ctx.root, where[2]!)]
     // The list of object folders is separated by colons.
@@ -1704,7 +1745,7 @@ export class Checkpoints {
         if (files.has(path)) found.files.set(path, id)
       }
       if (found.files.size < PACK_FROM_FILES) return none
-      const [commit] = await ask('--verify', '--quiet', 'HEAD')
+      const [commit] = await this.askProject(ctx, '--verify', '--quiet', 'HEAD')
       const tree = commit && HEX.test(commit) ? await this.treeAt(git, `${commit}:${prefix.replace(/\/$/, '')}`, theirs) : null
       if (tree) {
         const folders = await git(['ls-tree', '-r', '-d', '-z', tree], { env: theirs })
@@ -1778,8 +1819,7 @@ export class Checkpoints {
   private async isEmptyRepository(ctx: Ctx, dir: string): Promise<boolean> {
     const at = join(ctx.root, dir)
     if (!existsSync(join(at, '.git'))) return false
-    const env = { ...ctx.env }
-    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
+    const env = projectEnv(ctx)
     return runGit(['-C', at, 'rev-parse', '--verify', '--quiet', 'HEAD'], 'rev-parse', { cwd: at, env, timeoutMs: this.gitTimeoutMs }).then(
       () => false,
       () => true
@@ -1810,8 +1850,7 @@ export class Checkpoints {
   /** The files of a repository inside the folder, as one value that changes when one of them does. */
   private async repositoryState(ctx: Ctx, dir: string): Promise<string> {
     const at = join(ctx.root, dir)
-    const env = { ...ctx.env }
-    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name]
+    const env = projectEnv(ctx)
     const args = ['-c', 'core.fsmonitor=false', '-C', at, 'ls-files', '-z', '-c', '-o', '--exclude-standard']
     let listing: string
     try {
@@ -2002,10 +2041,13 @@ export class Checkpoints {
 
   private async tryFolder(ctx: Ctx, careful: boolean, stop?: AbortSignal): Promise<Tree & { skipped: LeftOut[] }> {
     await this.ensureInit(ctx)
+    const source = await this.sourceFolders(ctx)
+    this.writeExclude(ctx, source)
     await this.sweepPacks(ctx)
     this.sweepScratch(ctx)
     const { skipped, excludes, changed, atLeast, files } = await this.skipOversize(ctx, careful)
     for (const name of SKIP_FOLDERS) {
+      if (source.has(`${name}/`)) continue
       try {
         if (lstatSync(join(ctx.root, name)).isDirectory()) skipped.push({ path: `${name}/`, reason: 'dependency or build folder, not checkpointed', kind: 'folder' })
       } catch {

@@ -129,7 +129,12 @@ mode, size or time of the last change differ between the two snapshots; for a re
 files. The panel names only those: a large video that is there at every turn says nothing. A turn that changed nothing else
 is recorded as not protected, since otherwise it would leave no step at all. If git says it could not open a folder at
 either end of the step, its contents stay out of the file list. A change in access is reported under the folder's name.
-Top-level dependency and build folders (`node_modules`, `dist`, ...) are never recorded and never marked as changed.
+Dependency and build folders (`node_modules`, `dist`, `build`, `.next`, `target`) are not recorded at any depth, and never marked as changed.
+
+**Source in a folder named like output.** When the project's git tracks a file in such a folder (`src/build/`, the `dist/` of a
+GitHub Action), it holds source and is recorded like any other, new files in it too. What the project ignores in it stays out,
+and so does `node_modules`, tracked or not. Regatta asks for this at each snapshot, with a `git ls-files` that only reads the
+index of the project.
 
 **A git repository inside the folder.** Git records which commit it is at and none of its files. So a submodule, a clone or
 a linked worktree is in `skipped` as `inner/ (a git repository of its own)`, and marked when the step changed a file in it or
