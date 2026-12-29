@@ -347,6 +347,24 @@ describe('one messy day', () => {
     expect(sessions.screenText(noisy.id)).toContain('done')
   })
 
+  it('14:00 the clock is set back twelve hours: a turn still ends, and the person is still told', async () => {
+    const [claude, plain] = one as [Pane, Pane]
+    await send(claude, 'ask before-clock.txt', () => state(claude) === 'waiting')
+    ahead -= 12 * HOUR
+    told = []
+    sessions.write(claude.id, '1')
+    await vi.waitUntil(() => state(claude) === 'idle')
+    await send(claude, 'ask after-clock.txt', () => state(claude) === 'waiting')
+    expect(told).toEqual(['Claude Code needs you'])
+    sessions.write(claude.id, '1')
+    await vi.waitUntil(() => state(claude) === 'idle')
+    // Before the next agent begins: two steps at once are nobody's to roll back.
+    const step = await stepOf(claude, 'ask after-clock.txt')
+    await send(plain, 'write plain-clock.txt')
+    await vi.waitUntil(() => steps(plain).some((s) => paths(s).includes('plain-clock.txt')), { timeout: 10_000 })
+    expect((await checkpoints.rollback(step.id)).verified).toBe(true)
+  })
+
   it('15:00 a merge that is not finished stays as it is through a turn and its roll back', async () => {
     const cwd = at('two')
     git(cwd, 'add', '-A')

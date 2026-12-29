@@ -125,11 +125,39 @@ export class ScheduleEngine {
   private async tick(caughtUp: boolean): Promise<void> {
     const now = this.clock()
     const timer = this.timer
+    this.planAgain(now)
     const due = this.schedules.filter((s) => s.enabled && s.nextRunAt != null && s.nextRunAt <= now && !this.running.has(s.id))
     for (const schedule of due) {
       if (this.timer !== timer) return
       await this.execute(schedule, caughtUp ? 'catchup' : 'scheduled')
     }
+  }
+
+  /**
+   * A next run further away than the one after the next was planned while the clock was ahead, and would leave the schedule
+   * silent until then. Nearer ones stay: planned again after a small step back, a run from a minute ago would come twice.
+   */
+  private planAgain(now: number): void {
+    let changed = false
+    const planned = this.schedules.map((s) => {
+      if (!s.enabled || s.nextRunAt == null || this.running.has(s.id)) return s
+      try {
+        const next = nextRunAfter(s.every, now)
+        if (s.nextRunAt <= nextRunAfter(s.every, next)) return s
+        changed = true
+        return { ...s, nextRunAt: next }
+      } catch {
+        return s
+      }
+    })
+    if (!changed) return
+    this.schedules = planned
+    try {
+      saveToDisk(this.deps.dataDir, planned)
+    } catch {
+      // The next start plans it again.
+    }
+    this.deps.emit(this.list())
   }
 
   private async execute(schedule: Schedule, trigger: 'manual' | 'catchup' | 'scheduled'): Promise<void> {

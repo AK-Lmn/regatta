@@ -21,6 +21,9 @@ export type NotificationFactory = (opts: {
 const RATE_LIMIT_MS = 10_000
 const LONG_TURN_MS = 20_000
 
+/** How far apart two times are, also when the clock was set back in between: then the first is the later one. */
+const apart = (a: number, b: number): number => Math.abs(a - b)
+
 interface LastNotify {
   at: number
   state: SessionState
@@ -58,7 +61,7 @@ export class Notifier {
         if (previous?.state === 'waiting') {
           const last = this.lastNotify.get(id)
           const t = this.now()
-          if (last && t - last.at < RATE_LIMIT_MS) break
+          if (last && apart(t, last.at) < RATE_LIMIT_MS) break
         }
         title = `${agentName} needs you`
         body = status.reason
@@ -69,7 +72,7 @@ export class Notifier {
         if (previous?.state !== 'working') break
         const started = this.workingSince.get(id)
         if (!started) break
-        const duration = this.now() - started
+        const duration = apart(this.now(), started)
         if (duration < LONG_TURN_MS) break
         title = `${agentName} is ready`
         body = `Finished its turn in ${folderName}.`
@@ -98,7 +101,7 @@ export class Notifier {
 
     const last = this.lastNotify.get(id)
     const t = this.now()
-    if (last && t - last.at < RATE_LIMIT_MS) return
+    if (last && apart(t, last.at) < RATE_LIMIT_MS) return
 
     this.lastNotify.set(id, { at: t, state: status.state })
     this.showNotification(title, body, () => this.deps.focusSession(id))

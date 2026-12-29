@@ -319,6 +319,39 @@ describe('running', () => {
     expect(after.nextRunAt).toBe(nextRunAfter({ kind: 'daily', time: '09:30' }, start + 10 * 86_400_000))
   })
 
+  it.each([
+    [{ kind: 'daily', time: '09:30' } as const],
+    [{ kind: 'hours', hours: 2 } as const]
+  ])('a time planned while the clock was a month ahead does not keep it silent (%o)', async (every) => {
+    const dataDir = tempDir()
+    const start = 1_700_000_000_000
+    const h = harness(dataDir, start + 30 * 86_400_000)
+    h.engine.save(crewSchedule({ every }))
+    // The clock is right again.
+    const later = harness(dataDir, start)
+    later.engine.start()
+    await vi.waitUntil(() => later.engine.list()[0]!.nextRunAt === nextRunAfter(every, start))
+    later.engine.stop()
+    expect(later.crewCalls).toEqual([])
+    expect(harness(dataDir, start).engine.list()[0]!.nextRunAt).toBe(nextRunAfter(every, start))
+  })
+
+  it('a small step back of the clock does not bring a daily run twice', async () => {
+    const dataDir = tempDir()
+    const every = { kind: 'daily', time: '09:30' } as const
+    const at = nextRunAfter(every, 1_700_000_000_000)
+    const h = harness(dataDir, at - 1000)
+    h.engine.save(crewSchedule({ every }))
+    h.setNow(at + 500)
+    h.engine.start()
+    await vi.waitUntil(() => h.crewCalls.length === 1)
+    h.engine.stop()
+    h.setNow(at - 60_000)
+    h.engine.start()
+    h.engine.stop()
+    expect(h.engine.list()[0]!.nextRunAt).toBe(nextRunAfter(every, at + 500))
+  })
+
   it('runNow leaves nextRunAt alone', async () => {
     const h = harness(tempDir())
     const created = h.engine.save(crewSchedule({ every: { kind: 'hours', hours: 1 } }))
