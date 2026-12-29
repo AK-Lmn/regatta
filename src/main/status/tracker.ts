@@ -13,6 +13,7 @@
 import type { AgentKind, SessionState, SessionStatus, SignalSource } from '../../shared/types'
 import { hasVisibleText } from './ansi'
 import { openDialog } from './dialogs'
+import { inputBoxOpen } from './input-box'
 import { looksLikeAgentPrompt, looksLikeShellPrompt, matchWaiting, matchWorking } from './patterns'
 
 export interface TrackerOptions {
@@ -166,6 +167,11 @@ export class StatusTracker {
     if (looksLikeShellPrompt(this.agent, lastLine)) return this.set('idle', 'shell prompt', 'output')
     if (!authority && looksLikeAgentPrompt(this.agent, lastLine)) {
       return this.set('idle', this.status.state === 'starting' ? 'at its prompt' : 'back at its prompt', 'output')
+    }
+    // The rich input boxes of Gemini, Qwen and the others in input-box.ts are no bare prompt, but they are
+    // just as ready. Dialogs, questions and working rows are all read first, so a box beside them loses.
+    if (!authority && inputBoxOpen(this.agent, screen.split('\n'))) {
+      return this.set('idle', this.status.state === 'starting' ? 'at its input box' : 'back at its input box', 'output')
     }
     return null
   }

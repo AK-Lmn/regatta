@@ -1,0 +1,179 @@
+// Screens the agents really draw, copied row by row out of their own repositories at the newest
+// release tag, and what Regatta must read them as. The source of each one stands above it.
+//
+// These are the screens behind the repairs of this branch:
+//   - a ready pane of Gemini CLI or Qwen Code (and Codex, and Claude Code with a hint) never went idle,
+//     because only a bare "> " row counted as ready although input-box.ts knows their input boxes
+//   - OpenCode writes "esc interrupt" without the "to", so a turn read as quiet, never as working
+
+import { describe, expect, it } from 'vitest'
+import type { AgentKind, SignalSource } from '../../shared/types'
+import { StatusTracker } from './tracker'
+
+const SIGNALS: Partial<Record<AgentKind, SignalSource>> = { codex: 'notify' }
+
+function tracker(agent: AgentKind, now: () => number = () => 1_000_000): StatusTracker {
+  return new StatusTracker(agent, SIGNALS[agent] ?? 'output', { now })
+}
+
+/** What a fresh pane is read as once its first screen is in. */
+function start(agent: AgentKind, screen: string): string {
+  const s = tracker(agent)
+  s.onScreen(screen)
+  return s.get().state
+}
+
+// Codex 0.180.0, codex-rs/tui/src/app/snapshots/...empty_state_animation_tests__fresh_thread_header.snap,
+// the rows of the composer and under it, at 80 columns (the snapshot's width).
+const CODEX_READY = `  >_ OpenAI Codex (v0.0.0)
+     /tmp/project
+
+› Ask Codex to do anything
+
+  GPT-5.6-Sol default · /tmp/project
+  ? for shortcuts`
+
+// Gemini CLI 0.74.1, packages/cli/src/ui/components/__snapshots__/InputPrompt.test.tsx.snap
+// ("on an empty line"): the row of rules, the placeholder row, the row of rules.
+const GEMINI_READY = `Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+
+${'─'.repeat(80)}
+ >   Type your message or @path/to/file
+${'─'.repeat(80)}`
+
+// Qwen Code 0.34.0, packages/cli/src/ui/components/__snapshots__/InputPrompt.test.tsx.snap
+// ("should not show inverted cursor when shell is focused"): two blank columns on the left.
+const QWEN_READY = `Tips: Use /compress when the conversation gets long.
+
+  ${'─'.repeat(76)}
+  >   Type your message or @path/to/file
+  ${'─'.repeat(76)}`
+
+// Qwen Code 0.34.0, the same file ("should render correctly in yolo mode").
+const QWEN_YOLO = `  ${'─'.repeat(76)}
+  *   Type your message or @path/to/file
+  ${'─'.repeat(76)}`
+
+// Claude Code is not open source; the rows stand in its public issues (input-box.ts names them).
+const CLAUDE_HINT = `╭─── Claude Code v2.1.47 ──╮
+│      Welcome back!       │
+╰──────────────────────────╯
+
+${'─'.repeat(80)}
+❯ Try "refactor <filepath>"
+${'─'.repeat(80)}
+  ? for shortcuts`
+
+// Gemini CLI 0.74.1, packages/cli/src/ui/components/LoadingIndicator.tsx line 81: while a turn runs the
+// row of the spinner ends in "(esc to cancel, 5s)", and the input box stays on the screen under it.
+const GEMINI_WORKING = `✻ Thinking... (esc to cancel, 5s)
+
+${'─'.repeat(80)}
+ >   Type your message or @path/to/file
+${'─'.repeat(80)}`
+
+// OpenCode 2.6.7, packages/cli-rs/parity/fixtures/E.2/running-reply/waiting.json, a capture the project
+// took of its own screen at 100 columns while a turn runs.
+const OPENCODE_RUNNING = ` ⠋ Run echo                      +
+
+  ┃
+  ┃  Run the shell command \`echo hello\` and then reply done
+  ┃
+
+  ┃
+  ┃
+  ┃
+  ┃
+  ╹${'▀'.repeat(93)}
+   [⋯] esc interrupt                                             shift+tab agents  ctrl+p commands`
+
+// The same project, fixtures/E.2/interrupt-undo/confirm.json: once esc is armed the hint grows.
+const OPENCODE_ARMED = OPENCODE_RUNNING.replace('esc interrupt', 'esc again to interrupt')
+
+// The same project, fixtures/E.15b/turn/running.json at 140 columns: the same words, more keys behind them.
+const OPENCODE_WIDE =
+  '   [⋯] esc interrupt               shift+tab agents  ctrl+p commands    ctrl+x ← focus prompt                                     ? see all'
+
+// The same project, fixtures/E.1/home/wide.json at 100 columns: ready, no turn running. The input box of
+// OpenCode proves nothing (input-box.ts), so the pane must not read as idle either.
+const OPENCODE_HOME = `                               █▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█
+                               █  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀
+                               ▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀
+
+             ┃
+             ┃
+             ┃
+             ┃
+             ╹${'▀'.repeat(76)}
+             /tmp/opencode/packages/tui:main           shift+tab agents  ctrl+p commands`
+
+describe('ready panes of agents with a rich input box', () => {
+  it.each([
+    ['codex', CODEX_READY],
+    ['gemini', GEMINI_READY],
+    ['qwen', QWEN_READY],
+    ['qwen', QWEN_YOLO],
+    ['claude', CLAUDE_HINT]
+  ] as Array<[AgentKind, string]>)('%s reads as idle, not starting or quiet (%#)', (agent, screen) => {
+    expect(start(agent, screen)).toBe('idle')
+  })
+
+  it.each([
+    ['gemini', GEMINI_READY],
+    ['qwen', QWEN_READY]
+  ] as Array<[AgentKind, string]>)('%s does not fall quiet once output stops (%#)', (agent, screen) => {
+    let at = 1_000_000
+    const s = tracker(agent, () => at)
+    s.onScreen(screen)
+    expect(s.get().state).toBe('idle')
+    at += 30_000
+    s.tick()
+    expect(s.get().state).toBe('idle')
+  })
+})
+
+describe('a working row beats the input box', () => {
+  it('gemini: the box under the spinner does not read as idle', () => {
+    expect(start('gemini', GEMINI_WORKING)).toBe('working')
+  })
+
+  it('gemini: idle again once the spinner row is gone', () => {
+    const s = tracker('gemini')
+    s.onInput('fix the tests\r')
+    s.onScreen(GEMINI_WORKING)
+    expect(s.get().state).toBe('working')
+    s.onScreen(GEMINI_READY)
+    expect(s.get().state).toBe('idle')
+  })
+})
+
+describe('opencode working rows', () => {
+  it.each([
+    ['a running turn at 100 columns', OPENCODE_RUNNING],
+    ['a running turn, esc armed', OPENCODE_ARMED],
+    ['a running turn at 140 columns', OPENCODE_WIDE]
+  ] as Array<[string, string]>)('opencode works: %s', (_name, screen) => {
+    expect(start('opencode', screen)).toBe('working')
+  })
+
+  it('the ready home screen reads neither as working nor as idle', () => {
+    const state = start('opencode', OPENCODE_HOME)
+    expect(state).not.toBe('working')
+    expect(state).not.toBe('idle')
+  })
+
+  it('a finished turn goes quiet once output stops, never back to working from the stale row', () => {
+    let at = 1_000_000
+    const s = tracker('opencode', () => at)
+    s.onInput('run echo and reply done\r')
+    s.onScreen(OPENCODE_RUNNING)
+    expect(s.get().state).toBe('working')
+    // The turn ends: the footer no longer shows the interrupt hint. Nothing proves idle here, so the
+    // pane falls quiet after the silence, which is honest, and it never reads as waiting.
+    s.onScreen(OPENCODE_HOME)
+    at += 30_000
+    s.tick()
+    expect(s.get().state).toBe('quiet')
+  })
+})
