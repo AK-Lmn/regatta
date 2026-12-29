@@ -2504,7 +2504,7 @@ export class Checkpoints {
     const { id, sessionId, agent, label, startedAt, start, root, rootId, rootMade } = reg
     this.noted.add(id)
     try {
-      writeShared(this.openNote(reg.shadowDir, id), JSON.stringify({ id, sessionId, agent, label, startedAt, start, cwd: root, rootId, rootMade }))
+      writeShared(this.openNote(reg.shadowDir, id), JSON.stringify({ pid: process.pid, id, sessionId, agent, label, startedAt, start, cwd: root, rootId, rootMade }))
     } catch (err) {
       this.log(`Could not note that a step is open in ${reg.shadowDir}`, err)
     }
@@ -2516,17 +2516,20 @@ export class Checkpoints {
    * in the list nor at the roll back of a step before it.
    */
   private listCutOff(shadowDir: string): void {
-    let notes: string[] = []
+    let found: string[] = []
+    const notes: string[] = []
     const cutOff: StoredStep[] = []
     try {
-      notes = readdirSync(shadowDir).filter((name) => /^open-.+\.json$/.test(name) && !this.noted.has(name.slice(5, -5)))
+      found = readdirSync(shadowDir).filter((name) => /^open-.+\.json$/.test(name) && !this.noted.has(name.slice(5, -5)))
     } catch (err) {
       this.log(`Could not look for open steps in ${shadowDir}`, err)
     }
-    if (notes.length === 0) return
-    for (const name of notes) {
+    for (const name of found) {
       try {
-        const raw = JSON.parse(readFileSync(join(shadowDir, name), 'utf8')) as Partial<OpenStep>
+        const raw = JSON.parse(readFileSync(join(shadowDir, name), 'utf8')) as Partial<OpenStep> & { pid?: number }
+        // That Regatta records the end itself.
+        if (raw.pid && raw.pid !== process.pid && isRunning(raw.pid)) continue
+        notes.push(name)
         const text = 'Regatta ended before this turn did'
         const failed = `Checkpoint end failed: ${text}`
         const checked = this.validateStep({ ...raw, end: '', files: [], endedAt: raw.startedAt, failed, blockedReason: brokenReason(text) }, shadowDir, '')
@@ -2534,8 +2537,10 @@ export class Checkpoints {
         if ('step' in checked && !this.allSteps.has(checked.step.id)) cutOff.push(checked.step)
       } catch (err) {
         this.log(`Could not read ${name} in ${shadowDir}`, err)
+        notes.push(name)
       }
     }
+    if (notes.length === 0) return
     for (const step of cutOff.sort((x, y) => x.startedAt - y.startedAt)) this.allSteps.set(step.id, { ...step, order: this.nextOrder() })
     if (this.saveSteps(shadowDir)) for (const name of notes) this.dropNote(join(shadowDir, name))
   }

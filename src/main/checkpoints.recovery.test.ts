@@ -266,6 +266,27 @@ describe('a turn that Regatta did not see the end of', () => {
     expect(readdirSync(shadowDirOf(first.base)).filter((name) => name.startsWith('open-'))).toEqual([])
   })
 
+  it('is not listed while the Regatta it belongs to still runs', async () => {
+    const cwd = workspace()
+    const first = make()
+    await first.c.stepStart('s1', 'fake', cwd, 'at work')
+    const dir = shadowDirOf(first.base)
+    const note = join(dir, readdirSync(dir).find((name) => name.startsWith('open-'))!)
+    const setPid = (pid: number): void => writeFileSync(note, JSON.stringify({ ...JSON.parse(readFileSync(note, 'utf8')), pid }))
+    // The process that started this one runs as long as the test does.
+    setPid(process.ppid)
+    expect(make({}, first.base).c.project(cwd)).toEqual([])
+    expect(existsSync(note)).toBe(true)
+
+    // The other one saves its step, and what this one does next in the folder leaves it there.
+    const second = make({}, first.base)
+    second.c.project(cwd)
+    writeFileSync(join(cwd, 'a.txt'), 'a agent\n')
+    await first.c.stepEnd('s1')
+    await turn(second.c, 's2', cwd, 'next', () => writeFileSync(join(cwd, 'c.txt'), 'c agent\n'))
+    expect(make({}, first.base).c.project(cwd).map((s) => [s.label, s.failed]).sort()).toEqual([['at work', undefined], ['next', undefined]])
+  })
+
   it('leaves no note once its end is saved, or when it changed nothing', async () => {
     const cwd = workspace()
     const { c, base } = make()

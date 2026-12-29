@@ -141,8 +141,8 @@ came, the store is removed the next time a pane opens anywhere.
 **Quitting in the middle of a turn.** The panes close, so their turns end there. Quitting waits for their closing snapshots,
 as part of the 6 seconds it gives everything at most. Cut short, the turn would be a failed checkpoint after the restart.
 
-**A crash in the middle of a turn.** While a step is open, a file `open-<id>.json` in the store says so. A start that finds one
-lists that turn as failed: "Regatta ended before this turn did". It cannot be rolled back, since a snapshot taken now could
+**A crash in the middle of a turn.** While a step is open, a file `open-<id>.json` in the store says so, with the process id of
+its Regatta. A start that finds one of a process that does not run any more lists that turn as failed: "Regatta ended before this turn did". It cannot be rolled back, since a snapshot taken now could
 hold work of the user. But the list shows it, and the preview of an earlier step names it.
 
 **A snapshot that takes too long.** After a second the pane says what the prompt waits for, also when Claude Code has the prompt
