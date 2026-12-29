@@ -65,7 +65,7 @@ describe('HookServer', () => {
     const server = new HookServer(() => {})
     await server.start()
     servers.push(server)
-    const hooks = JSON.parse(server.claudeSettings('abc')).hooks as Record<string, { hooks: { command: string; timeout?: number }[] }[]>
+    const hooks = JSON.parse(server.claudeSettings('abc', '2.1.358 (Claude Code)')).hooks as Record<string, { hooks: { command: string; timeout?: number }[] }[]>
     for (const [event, entries] of Object.entries(hooks)) {
       const command = entries[0]!.hooks[0]!.command
       if (event === 'UserPromptSubmit' || event === 'Stop') {
@@ -73,5 +73,20 @@ describe('HookServer', () => {
         expect(entries[0]!.hooks[0]!.timeout).toBeGreaterThan(30)
       } else expect(command).toContain('curl -s -m 2 ')
     }
+  })
+
+  it.each([
+    ['2.1.358 (Claude Code)', ['StopFailure', 'Interrupt']],
+    ['2.1.335 (Claude Code)', ['StopFailure', 'Interrupt']],
+    ['3.0.0', ['StopFailure', 'Interrupt']],
+    ['2.1.334 (Claude Code)', ['StopFailure']],
+    ['2.1.77 (Claude Code)', []],
+    ['1.9.400', []],
+    ['0.0.0 (e2e stand-in)', []],
+    [null, []]
+  ])('asks Claude Code %s only for the ends of a turn it knows', (version, ends) => {
+    const hooks = JSON.parse(new HookServer(() => {}).claudeSettings('abc', version)).hooks as Record<string, unknown>
+    expect(Object.keys(hooks).filter((event) => ['StopFailure', 'Interrupt'].includes(event))).toEqual(ends)
+    expect(hooks).toHaveProperty('Stop')
   })
 })

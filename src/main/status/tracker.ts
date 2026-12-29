@@ -255,6 +255,14 @@ export class StatusTracker {
       }
       case 'Stop':
         return this.set('idle', 'turn finished', 'hook')
+      case 'Interrupt':
+        return this.set('idle', 'interrupted', 'hook')
+      case 'StopFailure': {
+        // It does not go on by itself. At its usage limit the screen has said so already, with the time it ends.
+        if (this.status.state === 'waiting') return null
+        const said = String(p['last_assistant_message'] ?? '').trim().split('\n')[0]!.slice(0, 200)
+        return this.set('waiting', said || 'stopped by an error', 'hook')
+      }
       case 'SessionEnd':
         return this.set('idle', 'session ended', 'hook')
       case 'notify':

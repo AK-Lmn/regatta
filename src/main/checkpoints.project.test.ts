@@ -321,7 +321,7 @@ describe('steps come off in order', () => {
     await c.rollback(one)
     expect(c.project(cwd).map((s) => [s.label, s.unsaved, s.waitsFor?.label])).toEqual([['two', true, undefined], ['one', undefined, 'two']])
     const { c: again } = start(base)
-    const [step] = again.project(cwd)
+    const step = again.project(cwd).find((s) => s.id === one)
     expect(step).toMatchObject({ label: 'one', rolledBack: true, staying: [{ files: 1 }] })
     expect([step!.waiting, step!.waitsFor]).toEqual([undefined, undefined])
     // Its work is still on disk and stays. It is not from this step, and nobody is named for it.

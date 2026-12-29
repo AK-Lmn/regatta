@@ -41,6 +41,21 @@ const SAVING_SHOWN_MS = 1000
 /** The hook answer must come before the agent's own 30 second wait for it ends. */
 const HOOK_START_CEILING_MS = 25_000
 
+/** The hooks that end a turn of Claude Code: one of the first three for each turn, and the last when it closes. */
+const TURN_ENDS = ['Stop', 'StopFailure', 'Interrupt', 'SessionEnd']
+
+/**
+ * Claude Code does not wait for these two hooks. They can come when the next prompt is at work already, or be about a helper
+ * agent, while the turn goes on.
+ */
+const LATE_ENDS = ['StopFailure', 'Interrupt']
+
+/** Whether this end is known to be about another turn or a helper. */
+function isOfAnotherTurn(event: string, payload: Record<string, unknown>, promptId: unknown): boolean {
+  if (!LATE_ENDS.includes(event)) return false
+  return Boolean(payload['agent_id'] || (promptId && payload['prompt_id'] && payload['prompt_id'] !== promptId))
+}
+
 /** Extra control for input that must not reach the pane after it was cancelled. */
 export interface WriteControl {
   /** Checked again after time in the queue, so cancelled input never reaches the pane. */
@@ -116,6 +131,13 @@ interface Session {
   hookCapable: boolean
   /** A hook event has arrived, so the hooks are known to work and now mark the step boundaries. */
   hookSeen: boolean
+  /** The id Claude Code gave the last prompt. Older versions give none. */
+  promptId?: unknown
+  /** Only an end for an earlier prompt in this same step proves that a boundary was missed. */
+  stepPrompts?: Set<unknown>
+  missedEnd?: boolean
+  /** Prompts that hooks reported in the open step. */
+  promptsInStep?: number
   /** Input held back until the opening checkpoint exists, in order. */
   inputQueue: QueuedInput[]
   draining: boolean
@@ -186,7 +208,7 @@ export interface SessionDeps {
     /** The key was the answer. */
     answered?: (sessionId: string) => void
     /** `unanswered`: the key was no answer. */
-    end: (sessionId: string, unanswered: boolean) => Promise<void> | void
+    end: (sessionId: string, unanswered: boolean, missedEnd: boolean) => Promise<void> | void
     /** The agent was let run before the opening snapshot finished: record the step as unprotected. */
     unprotected?: (sessionId: string, reason: string) => void
     /** Gives the open step its real label (the prompt a hook reported). */
@@ -233,13 +255,15 @@ export class SessionManager {
     return this.sessions.get(id)?.info
   }
 
-  async create(opts: CreateSessionOptions, root = this.deps.workspaceRoot()): Promise<SessionInfo> {
+  async create(opts: CreateSessionOptions, project?: string): Promise<SessionInfo> {
     if (this.disposed) throw new Error('Regatta is quitting, so no new pane was started.')
     const agent = this.deps.agents().find((a) => a.kind === opts.agent)
     if (!agent) throw new Error(`Unknown agent: ${opts.agent}`)
     if (!agent.installed || !agent.path) throw new Error(`${agent.name} is not installed (could not find "${agent.command}" on PATH)`)
 
     const id = randomUUID().slice(0, 8)
+    // A pane with a folder of its own does not need the project, which may be gone.
+    const root = opts.cwd && !opts.isolate ? opts.cwd : (project ?? this.deps.workspaceRoot())
     let cwd = opts.cwd || root
     let worktree: WorktreeInfo | null = null
     if (opts.isolate) {
@@ -318,7 +342,7 @@ export class SessionManager {
     const { info, opts } = session
     const args = [...agent.args, ...(opts.args ?? [])]
     if (agent.kind === 'shell') args.push('-l')
-    if (agent.signals === 'hooks' && agent.kind === 'claude') args.push('--settings', this.deps.hooks.claudeSettings(info.id))
+    if (agent.signals === 'hooks' && agent.kind === 'claude') args.push('--settings', this.deps.hooks.claudeSettings(info.id, agent.version))
     if (agent.signals === 'notify' && agent.kind === 'codex') args.push(...this.deps.hooks.codexArgs(info.id))
     // Last: Claude's --mcp-config takes several values, so nothing positional may follow it.
     args.push(...(this.deps.extraArgs?.(agent.kind) ?? []))
@@ -606,6 +630,10 @@ export class SessionManager {
 
   private endStep(session: Session, unanswered = this.isUnanswered(session)): Promise<void> {
     if (!session.stepOpen) return Promise.resolve()
+    const missedEnd = session.missedEnd === true
+    session.stepPrompts = undefined
+    session.missedEnd = false
+    session.promptsInStep = 0
     session.stepOpen = false
     session.asked = null
     const steps = this.deps.steps
@@ -614,7 +642,7 @@ export class SessionManager {
     if (session.stepFor) steps.relabel?.(session.info.id, BETWEEN)
     session.stepFor = null
     return Promise.resolve()
-      .then(() => steps.end(session.info.id, unanswered))
+      .then(() => steps.end(session.info.id, unanswered, missedEnd))
       .catch(() => undefined)
   }
 
@@ -896,7 +924,18 @@ export class SessionManager {
       const transcript = (payload as Record<string, unknown>)['transcript_path']
       if (typeof transcript === 'string' && transcript) s.info.transcriptPath = transcript
     }
+    const fields = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>
+    if (isOfAnotherTurn(event, fields, s.promptId)) {
+      if (!fields['agent_id'] && s.stepPrompts?.has(fields['prompt_id'])) s.missedEnd = true
+      return
+    }
+    // Older versions give no ids. With several prompts in the step nothing says which of them this ended.
+    if (LATE_ENDS.includes(event) && !(s.promptId && fields['prompt_id']) && s.stepOpen && (s.promptsInStep ?? 0) > 1) {
+      s.missedEnd = true
+      return
+    }
     if (event === 'UserPromptSubmit' && typeof payload === 'object' && payload !== null) {
+      s.promptId = fields['prompt_id']
       const prompt = (payload as Record<string, unknown>)['prompt']
       if (typeof prompt === 'string' && prompt.trim()) s.lastPrompt = prompt.trim().slice(0, MAX_PROMPT)
     }
@@ -913,9 +952,11 @@ export class SessionManager {
       const wasOpen = s.stepOpen
       s.stepUnnamed = false
       const ready = this.startWithCeiling(s, Math.min(this.deps.stepCeilingMs ?? STEP_START_CEILING_MS, HOOK_START_CEILING_MS))
+      if (s.promptId) (s.stepPrompts ??= new Set()).add(s.promptId)
+      s.promptsInStep = (s.promptsInStep ?? 0) + 1
       if (wasOpen && s.lastPrompt) this.deps.steps.relabel?.(s.info.id, s.lastPrompt.slice(0, STEP_LABEL))
       return ready
-    } else if (event === 'Stop' || event === 'SessionEnd') return this.endStep(s)
+    } else if (TURN_ENDS.includes(event)) return this.endStep(s)
     // Claude Code is only ready now, so a step from before is of its question whether to trust the folder. Left open, it would
     // take in what the user changes until the first prompt. Later ones come in the middle of a turn too, after a compact.
     else if (event === 'SessionStart' && firstHook) void this.endStep(s)

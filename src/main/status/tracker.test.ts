@@ -23,6 +23,14 @@ describe('StatusTracker: shell', () => {
 })
 
 describe('StatusTracker: Claude Code with hooks', () => {
+  it('keeps the time of a usage limit when the hook reports the same error', () => {
+    const s = new StatusTracker('claude', 'hooks')
+    s.onHook('UserPromptSubmit', {})
+    s.onLimit('resets 6:30 PM')
+    expect(s.onHook('StopFailure', { error: 'rate_limit', last_assistant_message: 'API Error: Rate limit reached' })).toBeNull()
+    expect(s.get()).toMatchObject({ state: 'waiting', reason: 'hit its usage limit (resets 6:30 PM)' })
+  })
+
   it('follows hooks and catches permission prompts', () => {
     const c = clock()
     const s = new StatusTracker('claude', 'hooks', { now: c.now })
