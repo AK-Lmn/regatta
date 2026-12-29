@@ -34,6 +34,9 @@ const SAVING_SHOWN_MS = 1000
 /** The hook answer must come before the agent's own 30 second wait for it ends. */
 const HOOK_START_CEILING_MS = 25_000
 
+/** The hooks that end a turn of Claude Code: one of the first three for each turn, and the last when it closes. */
+const TURN_ENDS = ['Stop', 'StopFailure', 'Interrupt', 'SessionEnd']
+
 /** Extra control for input that must not reach the pane after it was cancelled. */
 export interface WriteControl {
   /** Checked again after time in the queue, so cancelled input never reaches the pane. */
@@ -281,7 +284,7 @@ export class SessionManager {
     const { info, opts } = session
     const args = [...agent.args, ...(opts.args ?? [])]
     if (agent.kind === 'shell') args.push('-l')
-    if (agent.signals === 'hooks' && agent.kind === 'claude') args.push('--settings', this.deps.hooks.claudeSettings(info.id))
+    if (agent.signals === 'hooks' && agent.kind === 'claude') args.push('--settings', this.deps.hooks.claudeSettings(info.id, agent.version))
     if (agent.signals === 'notify' && agent.kind === 'codex') args.push(...this.deps.hooks.codexArgs(info.id))
     // Last: Claude's --mcp-config takes several values, so nothing positional may follow it.
     args.push(...(this.deps.extraArgs?.(agent.kind) ?? []))
@@ -828,7 +831,7 @@ export class SessionManager {
       const ready = this.startWithCeiling(s, Math.min(this.deps.stepCeilingMs ?? STEP_START_CEILING_MS, HOOK_START_CEILING_MS))
       if (wasOpen && s.lastPrompt) this.deps.steps.relabel?.(s.info.id, s.lastPrompt.slice(0, STEP_LABEL))
       return ready
-    } else if (event === 'Stop' || event === 'SessionEnd') return this.endStep(s)
+    } else if (TURN_ENDS.includes(event)) return this.endStep(s)
   }
 
   private tickAll(): void {

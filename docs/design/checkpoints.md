@@ -157,7 +157,9 @@ Git is asked to stop (SIGTERM) so it can remove its own `index.lock`. If it stil
 A step is one turn of one session.
 
 - Agents with hooks (Claude Code): start on `UserPromptSubmit` (the payload's prompt becomes the step
-  label), end on `Stop`.
+  label), end on `Stop`. A turn that Escape or an error of the server ends has no `Stop`: `Interrupt` (Claude Code 2.1.335)
+  or `StopFailure` (2.1.78) ends the step then. Older versions do not report it, so there the step goes on until the next
+  `Stop`.
 - Other agents: start when the user presses Enter in the pane, end when the status leaves `working`.
 - Every Enter that starts or joins a step waits until the opening snapshot of its step is there, however it arrives: a key, a paste, a broadcast, a
   hand-over. What comes after it waits behind it, in order. An agent that writes at once would otherwise change files that are

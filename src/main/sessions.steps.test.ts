@@ -640,6 +640,25 @@ describe('finding 16: Claude Code steps follow hooks, not status changes', () =>
     expect(steps.start).toHaveBeenCalledTimes(2)
   })
 
+  it.each([
+    ['Interrupt', { source: 'user', reason: 'stop' }, 'idle', 'interrupted'],
+    ['StopFailure', { error: 'server_error', last_assistant_message: 'API Error: Overloaded' }, 'waiting', 'API Error: Overloaded'],
+    ['StopFailure', { error: 'unknown' }, 'waiting', 'stopped by an error']
+  ])('%s ends the step as well, and the next prompt gets one of its own', async (event, payload, state, reason) => {
+    const { manager, steps, calls } = setup(agent('claude', 'hooks'), () => {})
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    manager.onHook(id, 'UserPromptSubmit', { prompt: 'first' })
+    await flush()
+    manager.onHook(id, event, payload)
+    expect(manager.get(id)?.status).toMatchObject({ state, reason })
+    await flush()
+    manager.onHook(id, 'UserPromptSubmit', { prompt: 'second' })
+    await flush()
+    expect(calls).toEqual(['start', 'end', 'start'])
+    expect(steps.start.mock.calls[1]?.[3]).toBe('second')
+    expect(manager.get(id)?.status.state).toBe('working')
+  })
+
   it('opens the step on Enter before the prompt is delivered, then adopts the hook label', async () => {
     const gate = deferred()
     const { manager, steps } = setup(agent('claude', 'hooks'), () => gate.promise)

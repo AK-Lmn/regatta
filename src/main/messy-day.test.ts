@@ -257,6 +257,37 @@ describe('one messy day', () => {
     }
   })
 
+  it('9:30 Escape ends a turn of Claude Code, and what the person writes after it is theirs', async () => {
+    const [claude, other] = one as [Pane, Pane]
+    await send(claude, 'slow stopped.txt')
+    await vi.waitUntil(() => state(claude) === 'working')
+    sessions.write(claude.id, '\x1b')
+    await vi.waitUntil(() => sessions.screenText(claude.id).includes('Interrupted'))
+    await vi.waitUntil(() => state(claude) !== 'working', { timeout: 8000 })
+    expect(paths(await stepOf(claude, 'slow stopped.txt'))).toEqual(['stopped.txt'])
+    // The other agent has long been done, and this one does nothing any more.
+    expect((await checkpoints.rollback((await stepOf(other, 'write morning-1')).id)).refused).toBeUndefined()
+    expect((await checkpoints.redo((await stepOf(other, 'write morning-1')).id)).refused).toBeUndefined()
+
+    appendFileSync(join(claude.cwd, 'notes.md'), 'by hand after the stop\n')
+    await send(claude, 'write after-stop.txt')
+    const next = await stepOf(claude, 'write after-stop.txt')
+    expect(paths(next)).toEqual(['after-stop.txt'])
+    await checkpoints.rollback(next.id)
+    expect(file(claude, 'notes.md')).toBe('morning\nby hand after the stop\n')
+    expect(file(claude, 'after-stop.txt')).toBeNull()
+  })
+
+  it('9:45 the server cannot be reached: the turn of Claude Code ends, and is a step of its own', async () => {
+    const claude = two[0]!
+    await send(claude, 'offline no-net.txt')
+    await vi.waitUntil(() => sessions.screenText(claude.id).includes('API Error'))
+    await vi.waitUntil(() => state(claude) !== 'working', { timeout: 8000 })
+    expect(paths(await stepOf(claude, 'offline no-net.txt'))).toEqual(['no-net.txt'])
+    await send(claude, 'write back.txt')
+    expect(paths(await stepOf(claude, 'write back.txt'))).toEqual(['back.txt'])
+  })
+
   it('10:00 the network is gone: the turn ends and is a step', async () => {
     const plain = two[1]!
     await send(plain, 'offline plain-no-net.txt')
@@ -363,7 +394,7 @@ describe('one messy day', () => {
   })
 
   it('18:00 nothing a person wrote is gone', () => {
-    expect(readFileSync(at('one', 'notes.md'), 'utf8')).toBe('morning\n')
+    expect(readFileSync(at('one', 'notes.md'), 'utf8')).toBe('morning\nby hand after the stop\n')
     expect(readFileSync(at('two', 'notes.md'), 'utf8')).toBe('main\n')
   })
 })
