@@ -1,6 +1,6 @@
 // A step that opens because a key might be the answer to a question. Until that is known it takes no roll back from another agent.
 
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, expect, it, vi } from 'vitest'
@@ -29,14 +29,19 @@ function setup() {
   return {
     c,
     changed,
+    afterCrash: () => {
+      const copy = temp()
+      cpSync(base, copy, { recursive: true })
+      return new Checkpoints({ baseDir: () => copy, emitChanged: () => {} }).project(cwd)
+    },
     write: (name: string) => writeFileSync(join(cwd, name), 'new'),
     read: (name: string) => (existsSync(join(cwd, name)) ? readFileSync(join(cwd, name), 'utf8') : null),
     work: () => c.stepStart('a', 'fake', cwd, 'work'),
     key: () => c.stepStart('b', 'fake', cwd, 'key', true),
     /** Each step with whether it is shared, the newest first. Another start of Regatta reads the same, unless it says otherwise. */
-    steps: (restarted?: unknown[]) => {
+    steps: () => {
       const list = (from: Checkpoints) => from.project(cwd).map((s) => [s.label, s.shared === true && s.blockedReason !== undefined])
-      expect(list(open())).toEqual(restarted ?? list(c))
+      expect(list(open())).toEqual(list(c))
       return list(c)
     }
   }
@@ -85,7 +90,11 @@ it.each<[string, (t: Setup) => Promise<void>]>([
     t.write('mine')
     await t.c.stepEnd('a')
     // When Regatta ends now, nobody ever finds out.
-    expect(t.steps([['work', true]])).toEqual([['work', false]])
+    const recovered = t.afterCrash()
+    expect(recovered).toHaveLength(2)
+    expect(recovered.find((s) => s.label === 'work')?.shared).toBe(true)
+    expect(recovered.find((s) => s.label === 'key')?.failed).toContain('before this turn was saved')
+    expect(t.c.list('a')[0]?.shared).toBeFalsy()
     // Not before it is known what the key was.
     expect((await t.c.rollback(t.c.list('a')[0]!.id)).refused).toContain('still working')
     t.c.stepAnswered('b')

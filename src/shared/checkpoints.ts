@@ -12,7 +12,7 @@ export interface StepFile {
 export interface SkippedItem {
   path: string
   reason: string
-  kind?: 'size' | 'unreadable' | 'repository' | 'folder'
+  kind?: 'size' | 'unreadable' | 'repository' | 'folder' | 'ignored'
   /** It was made, changed or removed during the step. Never set for a dependency or build folder: Regatta does not look inside. */
   changed?: boolean
   /** A repository in which Regatta did not look whether a file changed, since there was no time for it. */

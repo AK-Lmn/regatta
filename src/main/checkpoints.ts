@@ -43,7 +43,7 @@ import {
   writeSync,
   type Stats
 } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { lstat as lstatAsync, realpath as realpathAsync, rm, stat as statAsync } from 'node:fs/promises'
 import { availableParallelism, constants as osConstants, homedir, setPriority } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { withoutRepoRouting } from './env'
@@ -69,6 +69,8 @@ export interface CheckpointsDeps {
   gcAfterDrops?: number
   /** Failed and unprotected records kept per workspace (default 20). */
   maxFailedRecords?: number
+  /** Records of turns that only changed hand-written ignored files, kept beside the others (default 5). */
+  maxIgnoredOnlyRecords?: number
   /** The longest one look for changes in repositories inside the folder takes, all of them together (default 2 s). */
   innerLookMs?: number
 }
@@ -140,7 +142,14 @@ const OWN_REPOSITORY = 'a git repository of its own'
 const DEFAULT_INNER_LOOK_MS = 2000
 /** How `git ls-files -s` begins the line of such a repository. */
 const GITLINK = '160000 '
-const SKIPPED_KINDS: unknown[] = ['size', 'unreadable', 'repository', 'folder']
+const SKIPPED_KINDS: unknown[] = ['size', 'unreadable', 'repository', 'folder', 'ignored']
+const IGNORED = 'ignored by git'
+/** The whole extra look at ignored files: its git listing when there is one, and all metadata together. */
+const IGNORED_LOOK_MS = 200
+/** More matches are a generated fixture or output tree, not a few secrets a person keeps: the look says nothing. */
+const IGNORED_SCAN_FILES = 200
+const IGNORED_SCAN_JOBS = 4
+const ENV_EXAMPLES = new Set(['.env.example', '.env.sample', '.env.template'])
 /** Shadow repository attributes: store raw bytes whatever the project's .gitattributes asks for. */
 const RAW_ATTRIBUTES = '* -text -eol -filter -ident -working-tree-encoding\n'
 const EXEC_BITS_SUPPORTED = process.platform !== 'win32'
@@ -174,6 +183,12 @@ interface Look {
   signal: AbortSignal
 }
 
+/** The extra look at hand-written ignored files. `complete` false means it says nothing at all. */
+interface IgnoredScan {
+  items: LeftOut[]
+  complete: boolean
+}
+
 /** What git tracks in folders named like build output, and those folders. */
 interface Source {
   folders: Set<string>
@@ -202,14 +217,17 @@ interface OpenStep {
   skipped: LeftOut[]
   /** What was on disk but left out of the start snapshot (ignored files, `dir/` for ignored folders). */
   unrecorded?: Set<string>
-  /** Device and inode of the workspace folder when the step registered. */
+  /** Device and inode of the workspace folder when the step registered, and when it was made. */
   rootId: string
-  /** Set when the opening snapshot failed or was too slow: the step is recorded but never restorable. */
+  rootMade?: number
+  /** Set when a snapshot failed, took too long, or missed a turn boundary. Rollback is unsafe. */
   unprotected: string | null
   /** The turn is over: its end is being recorded, or the next step has begun. */
   over?: boolean
   /** Set when the step could not even be registered (storage inside the workspace, unreadable folder). */
   refusal?: CheckpointError
+  /** Whether the extra look at hand-written ignored files finished at the start. */
+  ignoredComplete?: boolean
 }
 
 interface StoredStep extends CheckpointStep {
@@ -243,6 +261,10 @@ interface StoredStep extends CheckpointStep {
   laterPaths?: string[]
   /** Device and inode of the workspace folder when the step was recorded. */
   rootId?: string
+  /** Only tells of changes to hand-written ignored files: no real or failed step may make room for it. */
+  noticeOnly?: boolean
+  /** When that folder was made. With the inode it says that this is the folder, whatever number its disk has now. */
+  rootMade?: number
 }
 
 class ShadowQueue {
@@ -589,6 +611,43 @@ function stateOf(st: Stats): string {
   return `${st.dev}:${st.ino}:${st.mode}:${st.size}:${st.mtimeMs}`
 }
 
+/** The few ignored names this feature looks at. Examples are usually copies that a tool can make again. */
+function keptByHandName(path: string): boolean {
+  if (path.endsWith('/')) return false
+  const base = path.slice(path.lastIndexOf('/') + 1)
+  if (base.startsWith('.env')) return !ENV_EXAMPLES.has(base)
+  if (base === '.dev.vars') return true
+  return base.startsWith('.dev.vars.') && !/\.(example|sample|template)$/.test(base)
+}
+
+/** Metadata that cannot be read is unknown, never proof that the file is missing. */
+function metadataError(err: unknown): string {
+  const code = errCode(err)
+  return code === 'ENOENT' || code === 'ENOTDIR' ? 'gone' : `unreadable:${code ?? 'error'}`
+}
+
+/**
+ * Whether two metadata states prove a change. One that cannot be read proves nothing. A link's own metadata is
+ * enough when the link itself was replaced; what it leads to is compared only when both sides could be read.
+ */
+function ignoredStateChanged(now: string | undefined, before: string | undefined): boolean {
+  if (!now || !before || now === before) return false
+  if (now === 'gone' || before === 'gone') return true
+  const splitLink = (state: string): [string, string] | null => {
+    const at = state.indexOf('>')
+    return at < 0 ? null : [state.slice(0, at), state.slice(at + 1)]
+  }
+  const nowLink = splitLink(now)
+  const beforeLink = splitLink(before)
+  if (nowLink && beforeLink) {
+    if (nowLink[0] !== beforeLink[0]) return true
+    if (nowLink[1].startsWith('unreadable:') || beforeLink[1].startsWith('unreadable:')) return false
+    return nowLink[1] !== beforeLink[1]
+  }
+  if (now.startsWith('unreadable:') || before.startsWith('unreadable:')) return false
+  return true
+}
+
 /**
  * How many files a git index holds, from its header. No file counts as none: git takes a missing index for an empty one,
  * so a snapshot of a whole project would come out empty without an error.
@@ -735,6 +794,25 @@ function isRunning(pid: number): boolean {
     return errCode(err) !== 'ESRCH'
   }
 }
+
+/** A PID can belong to somebody else after a restart. A failed lookup must never take a live turn away. */
+function processStart(pid: number): string | undefined {
+  try {
+    if (process.platform === 'linux') {
+      // Field 22 counts ticks from boot. The command in parentheses can contain spaces and parentheses.
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]
+      return ticks ? `${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}:${ticks}` : undefined
+    }
+    return execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+      encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC' }, timeout: 1000, stdio: ['ignore', 'pipe', 'ignore']
+    }).trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+let ownStart: string | undefined
 
 /** The git blob id of some bytes, computed here (the shadow repository always uses SHA-1 objects). */
 function blobOid(content: Buffer): string {
@@ -961,8 +1039,11 @@ function excludePattern(p: string): string {
 }
 
 const refOf = (id: string, role: string): string => `refs/regatta/s/${id}/${role}`
+const brokenReason = (text: string): string => `Regatta could not record the end of this step (${text}), so it cannot be rolled back.`
 /** Failed and unprotected records kept per workspace; they carry no snapshots worth keeping. */
 const MAX_FAILED_RECORDS = 20
+/** Turns that only changed hand-written ignored files carry no undo either; their few records are only there so the loss is visible. */
+const MAX_IGNORED_ONLY_RECORDS = 5
 
 /** A file that is being hashed was written to by someone else: a real conflict, not a failure. */
 class ChangedWhileReading extends Error {}
@@ -970,6 +1051,17 @@ class ChangedWhileReading extends Error {}
 function rootIdOf(root: string): string {
   const st = statSync(root)
   return `${st.dev}:${st.ino}`
+}
+
+/**
+ * The id of the folder if it is the one this step was recorded in, or null. The system gives a disk another number when it is
+ * connected again and others were there first, so with another number the inode and the time the folder was made decide.
+ */
+function sameRoot(step: StoredStep, root: string): string | null {
+  const st = statSync(root)
+  const id = `${st.dev}:${st.ino}`
+  const back = step.rootMade !== undefined && st.birthtimeMs === step.rootMade && step.rootId?.split(':')[1] === String(st.ino)
+  return id === step.rootId || back ? id : null
 }
 
 interface Journal {
@@ -1119,7 +1211,8 @@ const isOrder = (n: unknown): n is number => Number.isInteger(n) && Math.abs(n a
 const newestFirst = (a: StoredStep, b: StoredStep): number => (b.order ?? Infinity) - (a.order ?? Infinity) || b.endedAt - a.endedAt
 
 /** A turn that may have changed any file, and nobody knows which. Not one that only changed files checkpoints leave out. */
-const isUnrecorded = (step: StoredStep): boolean => step.failed !== undefined || (step.unprotected !== undefined && !step.skippedChanged)
+const isUnrecorded = (step: StoredStep): boolean =>
+  step.failed !== undefined || (step.unprotected !== undefined && !step.skippedChanged && step.noticeOnly !== true)
 
 /** Whether a roll back of this step is on offer at all. */
 const canComeOff = (step: StoredStep): boolean =>
@@ -1197,6 +1290,10 @@ export class Checkpoints {
   private hadStorage = false
   /** Stores with an operation record of this run. Only that of an earlier run tells of a crash. */
   private readonly ownJournals = new Set<string>()
+  /** Stores whose recovered steps still need a save. Retry at the next look, even if the list has not changed. */
+  private readonly retryRecovery = new Set<string>()
+  /** Notes this run wrote or validated for recovery. Never remove an unreadable note on a later save. */
+  private readonly noted = new Set<string>()
 
   private readonly maxSteps: number
   private readonly maxFileBytes: number
@@ -1204,6 +1301,7 @@ export class Checkpoints {
   private readonly retryDelayMs: number
   private readonly gcAfterDrops: number
   private readonly maxFailedRecords: number
+  private readonly maxIgnoredOnlyRecords: number
   private readonly innerLookMs: number
 
   constructor(private readonly deps: CheckpointsDeps) {
@@ -1213,6 +1311,7 @@ export class Checkpoints {
     this.retryDelayMs = deps.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS
     this.gcAfterDrops = deps.gcAfterDrops ?? DEFAULT_GC_AFTER_DROPS
     this.maxFailedRecords = deps.maxFailedRecords ?? MAX_FAILED_RECORDS
+    this.maxIgnoredOnlyRecords = deps.maxIgnoredOnlyRecords ?? MAX_IGNORED_ONLY_RECORDS
     this.innerLookMs = deps.innerLookMs ?? DEFAULT_INNER_LOOK_MS
   }
 
@@ -2004,6 +2103,117 @@ export class Checkpoints {
     return hash.digest('hex')
   }
 
+  /** Resolves `work` only while the extra look has time left. The work itself may finish later; nobody waits for that. */
+  private async within<T>(work: Promise<T>, until: number): Promise<T | null> {
+    const left = until - performance.now()
+    if (left <= 0) {
+      // It has begun, so its error must not go unhandled.
+      work.catch(() => undefined)
+      return null
+    }
+    let timer: NodeJS.Timeout | undefined
+    try {
+      return await Promise.race([
+        work,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), left)
+        })
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  /** Never opens the file: it can hold a secret. Written again with the same content, it still counts as changed. */
+  private async ignoredState(ctx: Ctx, path: string, until: number): Promise<string | null> {
+    const abs = join(ctx.root, path)
+    let st: Stats | null
+    try {
+      st = await this.within(lstatAsync(abs), until)
+    } catch (err) {
+      return metadataError(err)
+    }
+    if (st === null) return null
+    if (st.isFile()) return stateOf(st)
+    if (!st.isSymbolicLink()) return `other:${st.mode}`
+    let resolved: string
+    try {
+      const target = await this.within(realpathAsync(abs), until)
+      if (target === null) return null
+      resolved = target
+    } catch (err) {
+      const code = errCode(err)
+      const targetState = code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : `unreadable:${code ?? 'error'}`
+      return `${stateOf(st)}>${targetState}`
+    }
+    // A target in the project is recorded, or not, for itself. Counting it here too would blame the link for a rollback that can restore it.
+    if (isInside(ctx.root, resolved)) return stateOf(st)
+    let targetState: string
+    try {
+      const target = await this.within(statAsync(abs), until)
+      if (target === null) return null
+      targetState = stateOf(target)
+    } catch (err) {
+      const code = errCode(err)
+      targetState = code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : `unreadable:${code ?? 'error'}`
+    }
+    return `${stateOf(st)}>${targetState}`
+  }
+
+  /**
+   * The extra look at the few ignored files a person usually writes by hand. It is best effort in every part:
+   * a failed or unfinished listing or metadata look returns no items, never a partial truth.
+   */
+  private async scanIgnored(ctx: Ctx, names?: string[], namesComplete = true): Promise<IgnoredScan> {
+    const until = performance.now() + IGNORED_LOOK_MS
+    try {
+      if (!namesComplete) return { items: [], complete: false }
+      let paths = names
+      if (paths === undefined) {
+        const timeoutMs = Math.max(1, Math.ceil(until - performance.now()))
+        // Read-only and best effort, so it must not keep the store locked if it outlives the time it is given.
+        const unlocked = { ...ctx, storeLock: undefined }
+        const warnings = { start: 'warning: could not open directory', lines: [] as string[] }
+        const work = this.git(unlocked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'], { timeoutMs, env: { LC_ALL: 'C' }, warnings }).then(
+          (out) => (warnings.lines.length > 0 ? null : out.toString('utf8')),
+          () => null
+        )
+        const listing = await this.within(work, until)
+        if (typeof listing !== 'string') return { items: [], complete: false }
+        paths = listing.split('\0').filter(Boolean)
+      }
+      const wanted: string[] = []
+      for (const path of paths) if (keptByHandName(path)) wanted.push(path)
+      if (wanted.length === 0) return { items: [], complete: true }
+      if (wanted.length > IGNORED_SCAN_FILES) return { items: [], complete: false }
+      const items: (LeftOut | undefined)[] = new Array(wanted.length)
+      let next = 0
+      let incomplete = false
+      const worker = async (): Promise<void> => {
+        while (next < wanted.length) {
+          if (performance.now() >= until) {
+            incomplete = true
+            return
+          }
+          const index = next++
+          const state = await this.ignoredState(ctx, wanted[index]!, until)
+          if (state === null) {
+            incomplete = true
+            return
+          }
+          items[index] = { path: wanted[index]!, reason: IGNORED, kind: 'ignored', state }
+        }
+      }
+      const workers: Promise<void>[] = []
+      for (let i = 0; i < Math.min(IGNORED_SCAN_JOBS, wanted.length); i++) workers.push(worker())
+      await Promise.all(workers)
+      if (incomplete) return { items: [], complete: false }
+      return { items: items.filter((item): item is LeftOut => item !== undefined), complete: true }
+    } catch {
+      return { items: [], complete: false }
+    }
+  }
+
   private fileState(abs: string): string {
     try {
       return stateOf(lstatSync(abs))
@@ -2012,23 +2222,46 @@ export class Checkpoints {
     }
   }
 
-  /** What the step's two snapshots left out, each named once. What changed in between comes first, and there what cannot be read. */
-  private async leftOutBy(ctx: Ctx, before: LeftOut[], after: LeftOut[]): Promise<{ skipped: SkippedItem[]; changed: number }> {
-    const start = new Map(before.map((s) => [s.path, s]))
+  /**
+   * What the step's two snapshots left out, each named once. What changed in between comes first, and there what cannot be read.
+   * An ignored file is only in here when both looks finished, it changed, and it is not among the `files` of the step.
+   */
+  private async leftOutBy(
+    ctx: Ctx,
+    before: LeftOut[],
+    after: LeftOut[],
+    files: StepFile[],
+    ignoredUsable: boolean
+  ): Promise<{ skipped: SkippedItem[]; changed: number }> {
+    const use = (item: LeftOut): boolean => item.kind !== 'ignored' || ignoredUsable
+    const beforeUsable = before.filter(use)
+    const afterUsable = after.filter(use)
+    const start = new Map(beforeUsable.map((s) => [s.path, s]))
+    const recorded = new Set(files.map((f) => f.path))
     const items = new Map<string, SkippedItem>()
     const add = (item: LeftOut, was: Pick<LeftOut, 'state' | 'commit' | 'unseen'> | undefined): void => {
       const unseen = item.unseen || was?.unseen
-      const changed = item.kind !== 'folder' && (!was || item.commit !== was.commit || (!unseen && item.state !== was.state))
+      const stateChanged =
+        item.kind === 'ignored' ? ignoredStateChanged(item.state, was?.state) : was !== undefined && !unseen && item.state !== was.state
+      const changed = item.kind !== 'folder' && (!was || item.commit !== was.commit || stateChanged)
       items.set(item.path, { path: item.path, reason: item.reason, kind: item.kind, ...(changed ? { changed } : unseen ? { unseen } : {}) })
     }
-    for (const item of after) add(item, start.get(item.path))
+    for (const item of afterUsable) add(item, start.get(item.path))
     const look = this.look()
-    for (const item of before) {
-      if (items.has(item.path)) continue
-      add(item, item.kind === 'repository' ? looked(await this.repositoryState(ctx, item.path, look)) : { state: this.fileState(join(ctx.root, item.path)) })
+    const seen = new Set(afterUsable.map((s) => s.path))
+    for (const item of beforeUsable) {
+      if (seen.has(item.path)) continue
+      if (item.kind === 'repository') add(item, looked(await this.repositoryState(ctx, item.path, look)))
+      else if (item.kind === 'ignored') add(item, { state: 'gone' })
+      else add(item, { state: this.fileState(join(ctx.root, item.path)) })
     }
-    const order: SkippedItem['kind'][] = ['unreadable', 'repository', 'size', 'folder']
-    const rank = (s: SkippedItem): number => (s.changed ? 0 : s.unseen ? 1 : 2) * order.length + order.indexOf(s.kind)
+    for (const [path, item] of items) {
+      if (item.kind === 'ignored' && (!item.changed || recorded.has(path))) items.delete(path)
+    }
+    const order: SkippedItem['kind'][] = ['unreadable', 'repository', 'size', 'folder', 'ignored']
+    // Changed and unseen evidence of the older kinds stays in front; ignored names follow before entries that did not change.
+    const rank = (s: SkippedItem): number =>
+      s.kind === 'ignored' ? order.length + order.indexOf('ignored') : (s.changed ? 0 : s.unseen ? 1 : 2) * order.length + order.indexOf(s.kind)
     const skipped = [...items.values()].sort((a, b) => rank(a) - rank(b))
     return { skipped, changed: skipped.filter((s) => s.changed).length }
   }
@@ -2211,22 +2444,45 @@ export class Checkpoints {
   }
 
   /** Records the folder as it is now: a parentless commit kept alive by `ref`. */
-  private snapshot(ctx: Ctx, label: string, ref: string, opening?: Registration): Promise<{ sha: string; files: number; skipped: LeftOut[] }> {
+  private snapshot(
+    ctx: Ctx,
+    label: string,
+    ref: string,
+    opening?: Registration,
+    noticeIgnored = false
+  ): Promise<{ sha: string; files: number; skipped: LeftOut[]; ignoredComplete?: boolean }> {
     return this.writeFolder(ctx, undefined, async (locked, { tree, files, skipped }) => {
       const sha = (await this.gitText(locked, ['commit-tree', tree, '-m', label])).trim()
       if (!HEX.test(sha)) throw new Error('git did not return a commit id')
       await this.git(locked, ['update-ref', ref, sha])
       rmSync(join(ctx.shadowDir, UNUSED_MARK), { force: true })
+      let ignored: string[] | undefined
+      let namesComplete = true
       if (opening) {
         // Use the same index for ignored names, so rollback never deletes a file that was already there.
-        const listing = await this.gitText(locked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'])
-        const ignored = listing.split('\0').filter(Boolean)
-        opening.unrecorded = new Set([...ignored, ...skipped.map((s) => s.path)])
+        const warnings = { start: 'warning: could not open directory', lines: [] as string[] }
+        const listing = (
+          await this.git(locked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'], { env: { LC_ALL: 'C' }, warnings })
+        ).toString('utf8')
+        ignored = listing.split('\0').filter(Boolean)
+        namesComplete = warnings.lines.length === 0
+        opening.unrecorded = new Set(ignored)
+        for (const item of skipped) opening.unrecorded.add(item.path)
+      }
+      // At the end this begins with a listing of its own. Both parts together have a short fixed budget.
+      const looking = noticeIgnored ? this.scanIgnored(locked, ignored, namesComplete) : null
+      if (opening && ignored) {
         // A folder of several repositories often ignores each of them. Work in one counts all the same.
         const own = ignored.filter((path) => path.endsWith('/') && existsSync(join(ctx.root, path, '.git')))
         skipped.push(...(await this.lookInto(ctx, own.map((path) => ({ path })))))
       }
-      return { sha, files, skipped }
+      let ignoredComplete: boolean | undefined
+      if (looking) {
+        const scan = await looking.catch(() => ({ items: [], complete: false }))
+        ignoredComplete = scan.complete
+        for (const item of scan.items) skipped.push(item)
+      }
+      return { sha, files, skipped, ...(ignoredComplete !== undefined ? { ignoredComplete } : {}) }
     })
   }
 
@@ -2351,10 +2607,12 @@ export class Checkpoints {
     if (failed !== undefined) step.failed = failed
     if (unprotected !== undefined) step.unprotected = unprotected
     if (typeof r['rootId'] === 'string' && /^\d+:\d+$/.test(r['rootId'])) step.rootId = r['rootId']
+    if (typeof r['rootMade'] === 'number' && r['rootMade'] > 0) step.rootMade = r['rootMade']
     if (typeof r['blockedReason'] === 'string') step.blockedReason = r['blockedReason']
     else if (step.shared) step.blockedReason = SHARED_REASON
     if (skipped.length > 0) step.skipped = skipped
     if (Number.isSafeInteger(r['skippedChanged']) && (r['skippedChanged'] as number) > 0) step.skippedChanged = r['skippedChanged'] as number
+    if (r['noticeOnly'] === true) step.noticeOnly = true
     if (Array.isArray(r['leftOutPaths'])) step.leftOutPaths = r['leftOutPaths'].filter(isSafeRelativePath)
     return { step }
   }
@@ -2423,7 +2681,10 @@ export class Checkpoints {
     }
     this.hadStorage = true
     for (const path of this.unread.keys()) if (!this.stores.has(path)) this.unread.delete(path)
-    for (const shadowDir of this.stores) this.readStore(shadowDir)
+    for (const shadowDir of this.stores) {
+      if (this.retryRecovery.has(shadowDir)) this.saveSteps(shadowDir)
+      else this.readStore(shadowDir)
+    }
   }
 
   /** Reads the list of one store if this run does not know what is there. False when it cannot be read: then nothing may replace it. */
@@ -2480,6 +2741,7 @@ export class Checkpoints {
       })
     }
     if (first && !this.ownJournals.has(shadowDir)) this.reconcileJournal(shadowDir)
+    if (first) this.listCutOff(shadowDir)
     return true
   }
 
@@ -2535,10 +2797,13 @@ export class Checkpoints {
       const mark = markOf(tmp)
       renameSync(tmp, stepsFile)
       this.read.set(shadowDir, mark)
+      this.retryRecovery.delete(shadowDir)
       for (const [id, from] of this.dropped) if (from === shadowDir) this.dropped.delete(id)
       if (this.finishedOps.delete(shadowDir)) this.clearJournal(shadowDir)
       for (const step of this.allSteps.values()) {
-        if (step.shadowDir === shadowDir && this.unsaved.delete(step.id)) this.deps.emitChanged(step.sessionId)
+        if (step.shadowDir !== shadowDir || !this.unsaved.delete(step.id)) continue
+        if (this.noted.delete(step.id)) this.dropNote(this.openNote(shadowDir, step.id))
+        this.deps.emitChanged(step.sessionId)
       }
       fsyncDir(shadowDir)
       return true
@@ -2558,14 +2823,16 @@ export class Checkpoints {
     this.dropped.set(step.id, step.shadowDir)
   }
 
-  /** Drops the oldest steps beyond the limit from memory and releases their snapshots. */
+  /** Drops the oldest steps beyond the limit from memory and releases their snapshots. Ignored-only notes have their own. */
   private async trim(ctx: Ctx): Promise<void> {
     const mine = [...this.allSteps.values()].filter((s) => s.shadowDir === ctx.shadowDir)
     mine.sort(newestFirst)
-    const gone = mine.slice(this.maxSteps)
+    const steps = mine.filter((s) => s.noticeOnly !== true)
+    const gone = steps.slice(this.maxSteps)
     // Failed and unprotected records carry no snapshots worth keeping, so only the newest few stay.
-    const broken = mine.slice(0, this.maxSteps).filter((s) => s.failed !== undefined || s.unprotected !== undefined)
+    const broken = steps.slice(0, this.maxSteps).filter((s) => s.failed !== undefined || s.unprotected !== undefined)
     gone.push(...broken.slice(this.maxFailedRecords))
+    gone.push(...mine.filter((s) => s.noticeOnly === true).slice(this.maxIgnoredOnlyRecords))
     if (gone.length === 0) return
     for (const s of gone) this.drop(s)
     await this.dropRefs(ctx, gone.map((s) => s.id))
@@ -2589,6 +2856,7 @@ export class Checkpoints {
 
   /** Synchronous: registers a step before any await so overlapping steps always see each other. Never throws. */
   private register(sessionId: string, agent: AgentKind, cwd: string, label: string, maybe: boolean): Registration {
+    let made: number | undefined
     const make = (root: string, shadowDir: string, rootId: string, refusal?: CheckpointError): Registration => ({
       id: randomUUID(),
       sessionId,
@@ -2601,6 +2869,7 @@ export class Checkpoints {
       shared: false,
       skipped: [],
       rootId,
+      ...(made ? { rootMade: made } : {}),
       unprotected: refusal ? refusal.message : null,
       refusal,
       maybe,
@@ -2646,6 +2915,8 @@ export class Checkpoints {
     let rootId: string
     try {
       rootId = rootIdOf(root)
+      // 0 where the disk does not keep that time.
+      made = statSync(root).birthtimeMs
     } catch (err) {
       return track(make(root, '', '', new CheckpointError(`Checkpoints are off: the folder ${root} cannot be read (${errText(err)})`)))
     }
@@ -2707,8 +2978,83 @@ export class Checkpoints {
     return true
   }
 
+  /** The note that a step is open. Found at the next start, it tells of a turn that Regatta did not see the end of. */
+  private openNote(shadowDir: string, id: string): string {
+    return join(shadowDir, `open-${id}.json`)
+  }
+
+  private dropNote(file: string): void {
+    try {
+      rmSync(file, { force: true })
+    } catch (err) {
+      this.log(`Could not remove ${file}`, err)
+    }
+  }
+
+  private noteOpen(reg: Registration): void {
+    const { id, sessionId, agent, label, startedAt, start, root, rootId, rootMade } = reg
+    const owner = ownStart ??= processStart(process.pid)
+    try {
+      writeShared(this.openNote(reg.shadowDir, id), JSON.stringify({ pid: process.pid, owner, id, sessionId, agent, label, startedAt, start, cwd: root, rootId, rootMade }))
+      this.noted.add(id)
+    } catch (err) {
+      this.log(`Could not note that a step is open in ${reg.shadowDir}`, err)
+    }
+  }
+
+  /** A snapshot after a crash could include the person's own work. Keep a warning instead. */
+  private listCutOff(shadowDir: string): void {
+    let found: string[]
+    try {
+      found = readdirSync(shadowDir).filter((name) => /^open-.+\.json$/.test(name) && !this.noted.has(name.slice(5, -5)))
+    } catch (err) {
+      this.log(`Could not look for open steps in ${shadowDir}`, err)
+      return
+    }
+    const cutOff: StoredStep[] = []
+    for (const name of found) {
+      const file = join(shadowDir, name)
+      try {
+        const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<OpenStep> & { pid?: number; owner?: string }
+        const { pid, owner } = raw
+        const text = 'Regatta ended before this turn was saved'
+        const failed = `Checkpoint end failed: ${text}`
+        const checked = this.validateStep({ ...raw, end: '', files: [], endedAt: raw.startedAt, failed, blockedReason: brokenReason(text) }, shadowDir, '')
+        if ('reason' in checked || !checked.step.start || !checked.step.rootId ||
+            (raw.rootMade !== undefined && !checked.step.rootMade) || file !== this.openNote(shadowDir, checked.step.id) ||
+            (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 0)) ||
+            (owner !== undefined && (!pid || typeof owner !== 'string' || !owner.trim()))) {
+          this.log(`Left an invalid open step in ${file}`)
+          continue
+        }
+        if (pid && pid !== process.pid && isRunning(pid)) {
+          const current = owner && processStart(pid)
+          if (!current || current === owner) continue
+        }
+        const known = this.allSteps.get(checked.step.id)
+        if (!known) cutOff.push(checked.step)
+        else if (known.shadowDir === shadowDir && !this.unsaved.has(known.id)) this.dropNote(file)
+      } catch (err) {
+        this.log(`Could not read ${file}`, err)
+      }
+    }
+    if (!cutOff.length) return
+    for (const step of cutOff.sort((x, y) => x.startedAt - y.startedAt)) {
+      this.allSteps.set(step.id, { ...step, order: this.nextOrder() })
+      this.noted.add(step.id)
+      this.unsaved.add(step.id)
+    }
+    if (!this.saveSteps(shadowDir)) this.retryRecovery.add(shadowDir)
+  }
+
   /** Records a step that can never be restored, so the panel can say why. Replaces any earlier record with the same id. */
-  private recordBroken(open: Registration, kind: 'failed' | 'unprotected', text: string, leftOut: Pick<StoredStep, 'skipped' | 'skippedChanged'> = {}): void {
+  private recordBroken(
+    open: Registration,
+    kind: 'failed' | 'unprotected',
+    text: string,
+    leftOut: Pick<StoredStep, 'skipped' | 'skippedChanged'> = {},
+    noticeOnly = false
+  ): void {
     this.ensureLoaded()
     const step: StoredStep = {
       id: open.id,
@@ -2724,14 +3070,16 @@ export class Checkpoints {
       cwd: open.root,
       shadowDir: open.shadowDir,
       rootId: open.rootId,
+      ...(open.rootMade ? { rootMade: open.rootMade } : {}),
       blockedReason:
         kind === 'failed'
-          ? `Regatta could not record the end of this step (${text}), so it cannot be rolled back.`
+          ? brokenReason(text)
           : `This turn is not protected: ${text}`,
       ...leftOut
     }
     if (kind === 'failed') step.failed = `Checkpoint end failed: ${text}`
     else step.unprotected = text
+    if (noticeOnly) step.noticeOnly = true
     if (open.shared) step.shared = true
     this.allSteps.set(step.id, step)
     this.pruneBroken(open.shadowDir)
@@ -2739,14 +3087,14 @@ export class Checkpoints {
     this.deps.emitChanged(open.sessionId)
   }
 
-  /** Keeps only the newest failed and unprotected records, never touching live steps or an unfinished operation. */
+  /** Keeps only the newest failed and unprotected records, and the few ignored-only notes beside them. */
   private pruneBroken(shadowDir: string): void {
     const live = new Set([...this.regs].map((r) => r.id))
     const unfinished = this.pendingJournalStep(shadowDir)
-    const broken = [...this.allSteps.values()]
-      .filter((s) => s.shadowDir === shadowDir && (s.failed !== undefined || s.unprotected !== undefined))
-      .sort(newestFirst)
-    const gone = broken.slice(this.maxFailedRecords).filter((s) => !live.has(s.id) && s.id !== unfinished)
+    const all = [...this.allSteps.values()].filter((s) => s.shadowDir === shadowDir).sort(newestFirst)
+    const broken = all.filter((s) => s.noticeOnly !== true && (s.failed !== undefined || s.unprotected !== undefined))
+    const notes = all.filter((s) => s.noticeOnly === true)
+    const gone = [...broken.slice(this.maxFailedRecords), ...notes.slice(this.maxIgnoredOnlyRecords)].filter((s) => !live.has(s.id) && s.id !== unfinished)
     if (gone.length === 0) return
     for (const s of gone) this.drop(s)
     const sample = gone[0]!
@@ -2885,10 +3233,12 @@ export class Checkpoints {
           // The folder proved too big while this one waited for its turn.
           if (Number.isFinite(this.tooBig.get(reg.shadowDir))) throw new CheckpointError(TOO_BIG_REASON)
           const ctx = this.ctxFor(reg.root, reg.shadowDir, this.realBase())
-          const snap = await this.snapshot(ctx, 'step start', refOf(reg.id, 'start'), reg)
+          const snap = await this.snapshot(ctx, 'step start', refOf(reg.id, 'start'), reg, true)
           reg.start = snap.sha
           reg.skipped = snap.skipped
+          reg.ignoredComplete = snap.ignoredComplete
           reg.startedAt = Date.now()
+          if (!reg.unprotected) this.noteOpen(reg)
         })
         this.openSteps.set(sessionId, reg)
       } catch (err) {
@@ -2912,12 +3262,13 @@ export class Checkpoints {
    * The session's current step ended. `unanswered`: the key it was opened for was no answer, so it leaves nothing. If that is
    * not known, it was a step when any file changed meanwhile, whoever did that: rather one roll back too few than work lost.
    */
-  async stepEnd(sessionId: string, unanswered = false): Promise<void> {
+  async stepEnd(sessionId: string, unanswered = false, missedEnd = false): Promise<void> {
     if (unanswered) for (const reg of this.stepsOf(sessionId)) if (!reg.over) reg.unanswered = reg.maybe
     this.turnIsOver(sessionId)
     return this.sessionOp(sessionId, async () => {
       const open = this.openSteps.get(sessionId)
       if (!open) return
+      if (missedEnd) open.unprotected ??= 'two prompts shared this step, so rolling it back could remove your edits between them'
       await this.finishOpen(open)
     })
   }
@@ -2945,7 +3296,7 @@ export class Checkpoints {
       if (record) {
         record.label = label
         this.saveSteps(record.shadowDir)
-      }
+      } else if (reg.start !== null) this.noteOpen(reg)
       if (notice || record) this.deps.emitChanged(sessionId)
     }
   }
@@ -3043,11 +3394,12 @@ export class Checkpoints {
       let endSha: string
       let files: StepFile[]
       let after: LeftOut[]
+      let endIgnoredComplete = false
       let replaced = 0
       try {
         const done = await this.withRetries(
           async () => {
-            const snap = await this.snapshot(ctx, 'step end', refOf(open.id, 'end'))
+            const snap = await this.snapshot(ctx, 'step end', refOf(open.id, 'end'), undefined, true)
             const diff = await this.gitText(ctx, ['diff', '--numstat', '--no-renames', '-z', open.start!, snap.sha])
             return { snap, files: mergeFiles(parseNumstat(diff)) }
           },
@@ -3056,6 +3408,7 @@ export class Checkpoints {
         endSha = done.snap.sha
         files = done.files
         after = done.snap.skipped
+        endIgnoredComplete = done.snap.ignoredComplete === true
       } catch (err) {
         // The end could not be recorded. Completing it later would absorb whatever the user did in the
         // meantime, so the step stays failed for good.
@@ -3073,7 +3426,7 @@ export class Checkpoints {
         await this.dropRefs(ctx, [open.id])
         return
       }
-      const all = await this.leftOutBy(ctx, open.skipped, after)
+      const all = await this.leftOutBy(ctx, open.skipped, after, files, open.ignoredComplete === true && endIgnoredComplete)
       // Git can omit a folder entirely or leave its old index entries in place. Neither side of
       // such a diff proves a change. Keep these paths out of the step, including for older readers.
       const unreadable = new Set(all.skipped.filter((s) => s.kind === 'unreadable' && s.path.endsWith('/')).map((s) => s.path))
@@ -3084,7 +3437,8 @@ export class Checkpoints {
       }
       if (files.length === 0 && all.changed > 0) {
         // The turn did change something, so it must not pass as one that changed nothing.
-        this.recordBroken(open, 'unprotected', `it changed only files that checkpoints leave out, ${leftOutFiles(leftOut)!.text}`, leftOut)
+        const onlyIgnored = all.skipped.filter((s) => s.changed).every((s) => s.kind === 'ignored')
+        this.recordBroken(open, 'unprotected', `only changes to excluded files were detected, ${leftOutFiles(leftOut)!.text}`, leftOut, onlyIgnored)
         await this.dropRefs(ctx, [open.id])
         return
       }
@@ -3108,6 +3462,7 @@ export class Checkpoints {
         cwd: open.root,
         shadowDir: open.shadowDir,
         rootId: open.rootId,
+        ...(open.rootMade ? { rootMade: open.rootMade } : {}),
         ...leftOut
       }
       if (open.shared) {
@@ -3123,6 +3478,9 @@ export class Checkpoints {
       await this.trim(ctx)
       if (!this.saveSteps(open.shadowDir)) this.unsaved.add(step.id)
       this.deps.emitChanged(open.sessionId)
+    }).finally(() => {
+      // Without its record the note stays: if that never gets saved, the next start knows of this turn.
+      if (!this.unsaved.has(open.id) && this.noted.delete(open.id)) this.dropNote(this.openNote(open.shadowDir, open.id))
     })
   }
 
@@ -3749,7 +4107,7 @@ export class Checkpoints {
     try {
       const root = realpathSync(step.cwd)
       const base = this.realBase()
-      if (!step.rootId || root !== step.cwd || rootIdOf(root) !== step.rootId) return
+      if (!step.rootId || root !== step.cwd || !sameRoot(step, root)) return
       for (const dir of new Set(paths.map((path) => path.slice(0, path.lastIndexOf('/') + 1)))) {
         if (dir) {
           const folder = this.gate(root, base, dir.slice(0, -1))
@@ -3894,11 +4252,13 @@ export class Checkpoints {
     let root: string
     let folder: string
     let base: string
+    let rootId: string | null
     try {
       root = realpathSync(step.cwd)
       folder = onDisk(root)
       base = this.realBase()
-      if (step.rootId && (root !== step.cwd || rootIdOf(root) !== step.rootId)) {
+      rootId = sameRoot(step, root)
+      if (root !== step.cwd || !rootId) {
         return refuse('Nothing was changed: the project folder is not the one this step was recorded in (it was moved, replaced or is now a link).')
       }
     } catch (err) {
@@ -3909,7 +4269,7 @@ export class Checkpoints {
     if (this.anyActive(folder)) return refuse(ACTIVE_REASON)
 
     const ctx = this.ctxFor(root, step.shadowDir, base)
-    ctx.rootId = step.rootId
+    ctx.rootId = rootId
     const fromSha = dir === 'rollback' ? step.end : step.start
     const toSha = dir === 'rollback' ? step.start : step.end
     const outcome = new Map<string, RollbackFile>()

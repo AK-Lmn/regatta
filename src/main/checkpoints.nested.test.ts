@@ -100,7 +100,7 @@ describe('a git repository in the folder', () => {
     expect(step).toMatchObject({
       files: [],
       skippedChanged: 1,
-      blockedReason: 'This turn is not protected: it changed only files that checkpoints leave out, inner/ (a git repository of its own)'
+      blockedReason: 'This turn is not protected: only changes to excluded files were detected, inner/ (a git repository of its own)'
     })
     expect((await c.rollback(step!.id)).refused).toContain('This turn is not protected')
     expect(readFileSync(join(inner, 'src', 'a.txt'), 'utf8')).toBe('agent\n')

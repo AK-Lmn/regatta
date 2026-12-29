@@ -667,7 +667,7 @@ describe('what a step says about files it left out', () => {
     const step = await turn(c, cwd, () => put(cwd, large('b.mov')), false)
     expect(step).toMatchObject({
       files: [],
-      unprotected: 'it changed only files that checkpoints leave out, b.mov (larger than 1000 bytes)',
+      unprotected: 'only changes to excluded files were detected, b.mov (larger than 1000 bytes)',
       skippedChanged: 1
     })
     expect((await c.rollback(step!.id)).refused).toContain('This turn is not protected')
@@ -686,7 +686,7 @@ describe('what a step says about files it left out', () => {
     expect(leftOutFiles(step!)).toEqual({ text: 'inner/ (a git repository without a commit)', count: 1 })
     // The same when it is the only thing the turn changed: the panel must not stay silent.
     const only = await turn(c, cwd, () => writeFileSync(join(inner, 'src', 'b.txt'), 'agent\n'), false)
-    expect(only).toMatchObject({ files: [], blockedReason: 'This turn is not protected: it changed only files that checkpoints leave out, inner/ (a git repository without a commit)' })
+    expect(only).toMatchObject({ files: [], blockedReason: 'This turn is not protected: only changes to excluded files were detected, inner/ (a git repository without a commit)' })
   })
 
   it('keeps to the ignore file the user has for all projects, also when it leaves out a large file', async () => {
