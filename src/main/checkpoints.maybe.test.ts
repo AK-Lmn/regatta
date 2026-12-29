@@ -33,10 +33,10 @@ function setup() {
     read: (name: string) => (existsSync(join(cwd, name)) ? readFileSync(join(cwd, name), 'utf8') : null),
     work: () => c.stepStart('a', 'fake', cwd, 'work'),
     key: () => c.stepStart('b', 'fake', cwd, 'key', true),
-    /** Each step with whether it is shared, the newest first, as another start of Regatta reads it too. */
-    steps: () => {
+    /** Each step with whether it is shared, the newest first. Another start of Regatta reads the same, unless it says otherwise. */
+    steps: (restarted?: unknown[]) => {
       const list = (from: Checkpoints) => from.project(cwd).map((s) => [s.label, s.shared === true && s.blockedReason !== undefined])
-      expect(list(open())).toEqual(list(c))
+      expect(list(open())).toEqual(restarted ?? list(c))
       return list(c)
     }
   }
@@ -84,7 +84,8 @@ it.each<[string, (t: Setup) => Promise<void>]>([
   ['after the work was saved', async (t) => {
     t.write('mine')
     await t.c.stepEnd('a')
-    expect(t.steps()).toEqual([['work', false]])
+    // When Regatta ends now, nobody ever finds out.
+    expect(t.steps([['work', true]])).toEqual([['work', false]])
     // Not before it is known what the key was.
     expect((await t.c.rollback(t.c.list('a')[0]!.id)).refused).toContain('still working')
     t.c.stepAnswered('b')

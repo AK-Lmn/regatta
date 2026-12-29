@@ -168,7 +168,8 @@ A step is one turn of one session.
   the step closes. The next key that can be one gets a new step.
 - Such a step is a guess until the question is gone, so it does not make the step of another agent in the folder a shared one
   before that, and is not made one itself. Nothing is rolled back there meanwhile. When the question goes, both are shared, also
-  when the other step is over and saved by then. When the question stays, there are two cases:
+  when the other step is over and saved by then. If Regatta ends before it is known, a step that was saved by then counts as
+  shared after the restart. When the question stays, there are two cases:
   - All of the screen is as it was before the key, but for the pointer, and the question is a dialog that is known row by row
     (`dialogs.ts`). These go when they have their answer, so the key was none, and the step leaves nothing behind.
   - Otherwise the agent may be at work behind a question that stays on the screen. If any file changed since the key, whoever

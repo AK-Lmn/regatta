@@ -192,6 +192,8 @@ interface OpenStep {
 interface StoredStep extends CheckpointStep {
   cwd: string
   shadowDir: string
+  /** It was not known yet whether another agent worked here at the same time. When Regatta ends before that, it counts as shared. */
+  unsettled?: boolean
   rewoundPaths?: string[]
   /** Completed redo writes, distinct from files that were never rewound. */
   restoredPaths?: string[]
@@ -2145,7 +2147,7 @@ export class Checkpoints {
     if (isOrder(r['rolledBackOrder'])) step.rolledBackOrder = r['rolledBackOrder']
     if (Array.isArray(r['laterPaths'])) step.laterPaths = r['laterPaths'].filter(isSafeRelativePath)
     if (existedPaths.length > 0) step.existedPaths = existedPaths
-    if (r['shared'] === true) step.shared = true
+    if (r['shared'] === true || r['unsettled'] === true) step.shared = true
     if (r['partial'] === true) step.partial = true
     if (r['partialDirection'] === 'rollback' || r['partialDirection'] === 'redo') step.partialDirection = r['partialDirection']
     if (failed !== undefined) step.failed = failed
@@ -2466,6 +2468,7 @@ export class Checkpoints {
       // One that ended while the other was not known to be a step yet.
       const step = this.allSteps.get(reg.id)
       if (!step || step.shared) continue
+      delete step.unsettled
       step.shared = true
       step.blockedReason ??= SHARED_REASON
       if (!this.saveSteps(step.shadowDir)) this.unsaved.add(step.id)
@@ -2481,7 +2484,12 @@ export class Checkpoints {
     reg.met.clear()
     for (const other of met) {
       other.met.delete(reg)
+      const step = this.allSteps.get(other.id)
       if (answered) this.overlap(reg, other)
+      else if (step?.unsettled && other.met.size === 0) {
+        delete step.unsettled
+        if (!this.saveSteps(step.shadowDir)) this.unsaved.add(step.id)
+      }
     }
   }
 
@@ -2907,7 +2915,7 @@ export class Checkpoints {
       if (open.shared) {
         step.shared = true
         step.blockedReason = SHARED_REASON
-      }
+      } else if (open.met.size > 0) step.unsettled = true
       const names = new Set(all.skipped.map((s) => s.path))
       const leftOutPaths = files.map((f) => f.path).filter((p) => names.has(p))
       if (leftOutPaths.length > 0) step.leftOutPaths = leftOutPaths
