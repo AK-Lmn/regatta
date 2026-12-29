@@ -868,6 +868,26 @@ describe('finding 16: Claude Code steps follow hooks, not status changes', () =>
     expect(calls).toEqual(['start', 'end'])
   })
 
+  it.each([
+    ['StopFailure', {}],
+    ['Interrupt', { prompt_id: 'one' }]
+  ])('%s without ids to compare (%o) ends nothing when the step has two prompts, and blocks its rollback', async (event, payload) => {
+    const { manager, calls, steps } = setup(agent('claude', 'hooks'), () => {})
+    const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'first' })
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'second' })
+    await manager.onHook(id, event, payload)
+    expect(manager.get(id)?.status.state).toBe('working')
+    expect(calls).toEqual(['start'])
+    await manager.onHook(id, 'Stop', {})
+    expect(steps.end.mock.calls[0]).toEqual([id, false, true])
+
+    // The next step has one prompt again, so an end without an id is its own.
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'third' })
+    await manager.onHook(id, event, payload)
+    expect(steps.end.mock.calls[1]).toEqual([id, false, false])
+  })
+
   it('opens the step on Enter before the prompt is delivered, then adopts the hook label', async () => {
     const gate = deferred()
     const { manager, steps } = setup(agent('claude', 'hooks'), () => gate.promise)

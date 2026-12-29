@@ -195,8 +195,11 @@ in one step, including edits made between them.
   the step open until a later end hook or the pane closes.
   A helper's `agent_id` or a different known prompt ID keeps either event from ending the current
   turn. If the late event belongs to an earlier prompt in this open step, the pane keeps working
-  and Regatta refuses rollback of that step. If either prompt ID is missing, Regatta cannot tell
-  the turns apart and accepts the end unless it came from a helper.
+  and Regatta refuses rollback of that step. If either prompt ID is missing, as with older
+  versions, Regatta accepts the end only while the step has one prompt. With several it cannot tell the
+  turns apart, so the pane keeps working and the step cannot be rolled back.
+  A late event that arrives only after the shared step has closed changes nothing, so such a step can
+  still be rolled back with an edit made between its prompts.
   Before hooks start, answering the folder trust question can open a step. When `SessionStart`
   is the first hook it closes that step so edits before the first prompt stay out of it.
 - Other agents: start when the user presses Enter in the pane or answers a question, end when the status leaves `working`.
@@ -340,7 +343,7 @@ Pane menu item "Checkpoints…" opens a slide-over for that pane: steps newest f
 "Whole project" shows every step that is kept for the folder of the pane: of the other panes, of closed ones and from before a
 restart, in one list, since the order matters for a roll back. Each says which agent it was, and its files open on request. A
 pane without steps of its own opens on that list. Quick actions (Cmd+K) has it too, for the project folder, without a pane.
-The list combines saved history, recovered opening notes and steps still in memory. Unsaved steps say so. A lane or another folder
+The list combines saved history, recovered opening notes and finished steps not saved yet. Unsaved steps say so. A lane or another folder
 has its own list. But a step of a folder inside or around this one is listed here as well, with that folder, when it changed the
 same files, or when it is a later one that could not be recorded: a roll back never names a step that is not in the list.
 

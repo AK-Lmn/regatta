@@ -48,8 +48,11 @@ const TURN_ENDS = ['Stop', 'StopFailure', 'Interrupt', 'SessionEnd']
  * Claude Code does not wait for these two hooks. They can come when the next prompt is at work already, or be about a helper
  * agent, while the turn goes on.
  */
+const LATE_ENDS = ['StopFailure', 'Interrupt']
+
+/** Whether this end is known to be about another turn or a helper. */
 function isOfAnotherTurn(event: string, payload: Record<string, unknown>, promptId: unknown): boolean {
-  if (event !== 'Interrupt' && event !== 'StopFailure') return false
+  if (!LATE_ENDS.includes(event)) return false
   return Boolean(payload['agent_id'] || (promptId && payload['prompt_id'] && payload['prompt_id'] !== promptId))
 }
 
@@ -133,6 +136,8 @@ interface Session {
   /** Only an end for an earlier prompt in this same step proves that a boundary was missed. */
   stepPrompts?: Set<unknown>
   missedEnd?: boolean
+  /** Prompts that hooks reported in the open step. */
+  promptsInStep?: number
   /** Input held back until the opening checkpoint exists, in order. */
   inputQueue: QueuedInput[]
   draining: boolean
@@ -628,6 +633,7 @@ export class SessionManager {
     const missedEnd = session.missedEnd === true
     session.stepPrompts = undefined
     session.missedEnd = false
+    session.promptsInStep = 0
     session.stepOpen = false
     session.asked = null
     const steps = this.deps.steps
@@ -923,6 +929,11 @@ export class SessionManager {
       if (!fields['agent_id'] && s.stepPrompts?.has(fields['prompt_id'])) s.missedEnd = true
       return
     }
+    // Older versions give no ids. With several prompts in the step nothing says which of them this ended.
+    if (LATE_ENDS.includes(event) && !(s.promptId && fields['prompt_id']) && s.stepOpen && (s.promptsInStep ?? 0) > 1) {
+      s.missedEnd = true
+      return
+    }
     if (event === 'UserPromptSubmit' && typeof payload === 'object' && payload !== null) {
       s.promptId = fields['prompt_id']
       const prompt = (payload as Record<string, unknown>)['prompt']
@@ -942,6 +953,7 @@ export class SessionManager {
       s.stepUnnamed = false
       const ready = this.startWithCeiling(s, Math.min(this.deps.stepCeilingMs ?? STEP_START_CEILING_MS, HOOK_START_CEILING_MS))
       if (s.promptId) (s.stepPrompts ??= new Set()).add(s.promptId)
+      s.promptsInStep = (s.promptsInStep ?? 0) + 1
       if (wasOpen && s.lastPrompt) this.deps.steps.relabel?.(s.info.id, s.lastPrompt.slice(0, STEP_LABEL))
       return ready
     } else if (TURN_ENDS.includes(event)) return this.endStep(s)

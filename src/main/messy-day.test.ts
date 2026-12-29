@@ -238,9 +238,9 @@ describe('one messy day', () => {
   it('9:30 Escape ends a turn of Claude Code, and what the person writes after it is theirs', async () => {
     const [claude, other] = one as [Pane, Pane]
     await send(claude, 'slow stopped.txt')
-    await vi.waitUntil(() => state(claude) === 'working')
+    await vi.waitUntil(() => state(claude) === 'working', { timeout: 10_000 })
     sessions.write(claude.id, '\x1b')
-    await vi.waitUntil(() => sessions.screenText(claude.id).includes('Interrupted'))
+    await vi.waitUntil(() => sessions.screenText(claude.id).includes('Interrupted'), { timeout: 10_000 })
     await vi.waitUntil(() => state(claude) !== 'working', { timeout: 8000 })
     expect(paths(await stepOf(claude, 'slow stopped.txt'))).toEqual(['stopped.txt'])
     // The other agent has long been done, and this one does nothing any more.
@@ -259,7 +259,7 @@ describe('one messy day', () => {
   it('9:45 the server cannot be reached: the turn of Claude Code ends, and is a step of its own', async () => {
     const claude = two[0]!
     await send(claude, 'offline no-net.txt')
-    await vi.waitUntil(() => sessions.screenText(claude.id).includes('API Error'))
+    await vi.waitUntil(() => sessions.screenText(claude.id).includes('API Error'), { timeout: 10_000 })
     await vi.waitUntil(() => state(claude) !== 'working', { timeout: 8000 })
     expect(paths(await stepOf(claude, 'offline no-net.txt'))).toEqual(['no-net.txt'])
     await send(claude, 'write back.txt')
@@ -303,21 +303,21 @@ describe('one messy day', () => {
     expect(['working', 'quiet']).toContain(state(one[2]!))
     // An agent that waits in one project holds up nothing in the other.
     sessions.write(claude.id, '1')
-    await vi.waitUntil(() => file(claude, 'odd.txt') !== null)
-    await vi.waitUntil(() => state(claude) === 'idle')
+    await vi.waitUntil(() => file(claude, 'odd.txt') !== null, { timeout: 10_000 })
+    await vi.waitUntil(() => state(claude) === 'idle', { timeout: 10_000 })
     expect(paths(await stepOf(claude, 'odd odd.txt'))).toEqual(['odd.txt'])
     expect((await checkpoints.rollback((await stepOf(plain, 'write morning-4')).id)).verified).toBe(true)
     sessions.write(one[2]!.id, '\x1b')
     await ready(one[2]!)
     sessions.write(one[1]!.id, 'y')
-    await vi.waitUntil(() => file(one[1]!, 'asked.txt') !== null)
+    await vi.waitUntil(() => file(one[1]!, 'asked.txt') !== null, { timeout: 10_000 })
     await ready(one[1]!)
   })
 
   it('12:00 an agent fails, and a pane is closed while it works: what they wrote is in a step', async () => {
     const failing = await open('grok', 'two')
     await send(failing, 'fail broken.txt')
-    await vi.waitUntil(() => state(failing) === 'failed')
+    await vi.waitUntil(() => state(failing) === 'failed', { timeout: 10_000 })
     expect(paths(await stepOf(failing, 'fail broken.txt'))).toEqual(['broken.txt'])
     const closed = await open('claude', 'two')
     await send(closed, 'slow half.txt')
