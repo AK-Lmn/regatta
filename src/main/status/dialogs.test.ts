@@ -264,8 +264,10 @@ describe('answers about dialogs', () => {
     ['qwen', '  ⠏ Waiting for user comments'],
     ['opencode', 'Allow once  Always allow  Reject are the three actions.'],
     ['opencode', 'Press enter confirm or esc dismiss in the form.'],
-    // The input box of OpenCode stands below an answer that shows a question, with and without its last row.
+    // The input box of OpenCode stands below an answer that shows a question, with and without its last row, or half drawn.
     ['opencode', `${OPENCODE_CAPTURED}\n${OPENCODE_INPUT}`],
+    ['opencode', `${OPENCODE_CAPTURED}\n  ┃`],
+    ['opencode', `${OPENCODE_CAPTURED}\n  ┃\n  ┃\n  ┃`],
     ['opencode', `${OPENCODE_CAPTURED}\n${OPENCODE_INPUT}\n  /src/app:main      ctrl+p commands`],
     ['codex', 'Use tab to add notes | enter to submit answer'],
     ['aider', '- Create new file? (Y)es/(N)o [Yes]: '],
@@ -289,6 +291,8 @@ describe('one dialog after another', () => {
     ['gemini', GEMINI_SHELL, GEMINI_MCP],
     ['opencode', OPENCODE_WIDE, OPENCODE_WIDE.replace('a.ts', 'b.ts')],
     ['opencode', OPENCODE_WIDE, OPENCODE_ALWAYS],
+    ['opencode', OPENCODE_CAPTURED, OPENCODE_CAPTURED.replace('rg parser', 'rg lexer')],
+    ['opencode', beside(OPENCODE_WIDE), beside(OPENCODE_FORM)],
     ['aider', AIDER_CREATE, `${AIDER_CREATE}y\nsrc/b.py\nCreate new file? (Y)es/(N)o [Yes]: `]
   ] as Array<[AgentKind, string, string]>)('%s: an answered one is over, the next one waits (%#)', (agent, first, second) => {
     const s = tracker(agent)
@@ -317,6 +321,18 @@ describe('one dialog after another', () => {
     expect(s.get().state).toBe('working')
     s.onScreen(screen)
     expect(s.get().state).toBe('waiting')
+  })
+
+  it('an answered question of OpenCode stays answered while its last row comes or goes', () => {
+    const s = tracker('opencode')
+    s.onInput('do the task\r')
+    s.onScreen(OPENCODE_CAPTURED)
+    expect(s.get().state).toBe('waiting')
+    s.onInput('\r')
+    s.onScreen(OPENCODE_CAPTURED.replace(/\n {2}┃\n$/, ''))
+    expect(s.get().state).toBe('working')
+    s.onScreen(OPENCODE_CAPTURED)
+    expect(s.get().state).toBe('working')
   })
 
   it('moving the pointer does not make an answered dialog a new one', () => {
