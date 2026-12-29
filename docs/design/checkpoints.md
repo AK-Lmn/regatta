@@ -143,11 +143,12 @@ Rules in the project's `.git/info/exclude` are not read, so what only they ignor
 a linked worktree is in `skipped` as `inner/ (a git repository of its own)`, and marked when the step changed a file in it
 or its commit. Regatta lists its files with `git ls-files` and looks at their size and time; it never writes to its index,
 refs or stash, and never opens a file. A repository inside that one counts as part of it. Files that the inner repository
-ignores are not looked at. A prompt waits for this, so all of them together get 2 seconds, counted from when Regatta begins
-with them, and those that the folder ignores 2 more. In 2 seconds a Mac gets through about 150,000 files, fewer when it is
-busy. One that there was no time for is `unseen`: the step says that Regatta had no time to look for changes in it, and only
-a new commit there still counts. One that took more than half of the time and was not through is not tried again for 10
-minutes. A turn that worked only in an `unseen` repository leaves no step. One that git cannot read, such as a worktree
+ignores are not looked at. A prompt waits for this, so those with a commit get 2 seconds together, counted from when
+Regatta begins with them, those without one 2 of their own, and those that the folder ignores 2 more. In 2 seconds a Mac
+gets through about 150,000 files, fewer when it is busy. One that there was no time for is `unseen`: the step says that
+Regatta had no time to look for changes in it, and only a new commit there still counts, and in one that the folder
+ignores not even that. One that took more than half of the time and was not through is not tried again for 10 minutes.
+A turn that only changed files there, without a commit, leaves no step. One that git cannot read, such as a worktree
 whose repository is gone, counts as changed only when the entry of its folder did: a new file at its top does that, an edit
 does not. If the folder ignores the whole inner repository, it counts when it was there as the step began. One further down
 in an ignored folder, in `node_modules` or in a build folder is not looked for, and neither is an ignored one that was made
