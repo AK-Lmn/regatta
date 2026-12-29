@@ -1,12 +1,16 @@
 // Runs schedules while the app is open.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { uptime } from 'node:os'
 import { join } from 'node:path'
 import type { NewSchedule, Schedule, ScheduleEvery } from '../shared/schedules'
 import { nextRunAfter } from '../shared/schedules'
 
 const TICK_MS = 30_000
 const MAX_RUNS = 20
+/** The system corrects the clock by less without anybody noticing. */
+const CLOCK_SLACK_MS = 2 * 60_000
+const HOUR_MS = 3_600_000
 
 export interface ScheduleEngineDeps {
   /** App data folder: <dataDir>/schedules.json. */
@@ -17,12 +21,16 @@ export interface ScheduleEngineDeps {
   runFlow: (flowId: string) => Promise<{ flowRunId: string }>
   emit: (schedules: Schedule[]) => void
   now?: () => number
+  /** Milliseconds since the computer started, also while it slept. Changing the clock does not change it. */
+  uptime?: () => number
 }
 
 export class ScheduleEngine {
   private schedules: Schedule[] = []
   private timer: NodeJS.Timeout | null = null
   private readonly running = new Set<string>()
+  /** When the last planned run of each schedule was, by the clock of that time and by the uptime. */
+  private readonly last = new Map<string, { at: number; up: number }>()
 
   constructor(private readonly deps: ScheduleEngineDeps) {
     this.schedules = loadFromDisk(deps.dataDir)
@@ -133,19 +141,16 @@ export class ScheduleEngine {
     }
   }
 
-  /**
-   * A next run further away than the one after the next was planned while the clock was ahead, and would leave the schedule
-   * silent until then. Nearer ones stay: planned again after a small step back, a run from a minute ago would come twice.
-   */
+  /** Sets the next run anew where the clock was changed. */
   private planAgain(now: number): void {
     let changed = false
     const planned = this.schedules.map((s) => {
       if (!s.enabled || s.nextRunAt == null || this.running.has(s.id)) return s
       try {
-        const next = nextRunAfter(s.every, now)
-        if (s.nextRunAt <= nextRunAfter(s.every, next)) return s
+        const nextRunAt = this.nextRun(s, s.nextRunAt, now)
+        if (nextRunAt === s.nextRunAt) return s
         changed = true
-        return { ...s, nextRunAt: next }
+        return { ...s, nextRunAt }
       } catch {
         return s
       }
@@ -158,6 +163,41 @@ export class ScheduleEngine {
       // The next start plans it again.
     }
     this.deps.emit(this.list())
+  }
+
+  private nextRun(s: Schedule, planned: number, now: number): number {
+    const soon = nextRunAfter(s.every, now)
+    const newest = s.runs.find((run) => run.planned)
+    // From before this start, with a clock that was ahead or one that is behind now. How long ago it was is not known.
+    if (newest && !this.last.has(s.id) && newest.at > now + CLOCK_SLACK_MS) this.last.set(s.id, { at: newest.at, up: this.uptime() })
+    const last = this.last.get(s.id)
+    let next = planned
+    // Planned while the clock was ahead, so the schedule would be silent until then. Without a run that tells, only a time
+    // after the one that follows is surely such a one.
+    if (last && last.at > now + CLOCK_SLACK_MS ? next > soon : next > nextRunAfter(s.every, soon)) next = soon
+    return next <= now ? (this.hasRun(s, now) ?? next) : next
+  }
+
+  /**
+   * The time after this one, if the schedule has run for this one already. A clock that went back brings a time that is over
+   * once more, and one that goes forward again makes the times planned in between look missed.
+   */
+  private hasRun(s: Schedule, now: number): number | null {
+    const last = this.last.get(s.id)
+    if (!last) {
+      const run = s.runs.find((r) => r.planned && r.at <= now && nextRunAfter(s.every, r.at) > now)
+      return run ? nextRunAfter(s.every, run.at) : null
+    }
+    // When that run was, by the clock as it is now.
+    const ago = this.uptime() - last.up
+    const same = Math.abs(now - ago - last.at) <= CLOCK_SLACK_MS
+    if (same || s.every.kind === 'hours') {
+      const next = nextRunAfter(s.every, same ? last.at : now - ago)
+      return next > now ? next : null
+    }
+    // The clock was changed since, so the days do not count, but the hours that went by. A day can have 23.
+    const period = (s.every.kind === 'daily' ? 24 : 7 * 24) * HOUR_MS - HOUR_MS
+    return ago < period ? nextRunAfter(s.every, now) : null
   }
 
   private async execute(schedule: Schedule, trigger: 'manual' | 'catchup' | 'scheduled'): Promise<void> {
@@ -202,6 +242,7 @@ export class ScheduleEngine {
 
   private record(started: Schedule, advance: boolean, run: Schedule['runs'][number]): void {
     const now = this.clock()
+    const mark = { at: now, up: this.uptime() }
     this.schedules = this.schedules.map((s) => {
       if (s.id !== started.id) return s
       let nextRunAt: number | null
@@ -209,6 +250,10 @@ export class ScheduleEngine {
         // Only consume the due time that started this run, not one saved during startup.
         // Run now also consumes a time that has already passed, or the next check would start it again.
         const consumed = s.nextRunAt === started.nextRunAt && (advance || (s.nextRunAt != null && s.nextRunAt <= now))
+        if (consumed) {
+          run.planned = true
+          this.last.set(s.id, mark)
+        }
         nextRunAt = s.enabled && consumed ? nextRunAfter(s.every, now) : s.nextRunAt
       } catch {
         nextRunAt = s.nextRunAt
@@ -235,6 +280,11 @@ export class ScheduleEngine {
 
   private clock(): number {
     return this.deps.now ? this.deps.now() : Date.now()
+  }
+
+  private uptime(): number {
+    if (this.deps.uptime) return this.deps.uptime()
+    return this.deps.now ? this.deps.now() : uptime() * 1000
   }
 }
 
