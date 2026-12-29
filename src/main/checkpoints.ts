@@ -131,6 +131,9 @@ const SKIP_FOLDERS = ['node_modules', 'dist', 'build', '.next', 'target']
 /** The id git gives a tree without files. */
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const MAX_SKIPPED_RECORDED = 100
+const OWN_REPOSITORY = 'a git repository of its own'
+/** How `git ls-files -s` begins the line of such a repository. */
+const GITLINK = '160000 '
 const SKIPPED_KINDS: unknown[] = ['size', 'unreadable', 'repository', 'folder']
 /** Shadow repository attributes: store raw bytes whatever the project's .gitattributes asks for. */
 const RAW_ATTRIBUTES = '* -text -eol -filter -ident -working-tree-encoding\n'
@@ -1783,7 +1786,28 @@ export class Checkpoints {
     )
   }
 
-  /** The files of a repository without a commit, as one value that changes when one of them does. */
+  /**
+   * Of a repository inside the folder git records which commit it is at, and none of its files. So it counts as left out,
+   * with that commit and the state of its files, which tell later whether a step changed something in it.
+   */
+  private async innerRepositories(ctx: Ctx): Promise<LeftOut[]> {
+    const index = await this.git(ctx, ['ls-files', '-s', '-z'])
+    const found: { path: string; commit: string }[] = []
+    for (let at = index.indexOf(GITLINK); at >= 0; at = index.indexOf(GITLINK, at + 1)) {
+      if (at > 0 && index[at - 1] !== 0) continue
+      const [info, path] = index.toString('utf8', at + GITLINK.length, index.indexOf(0, at)).split(/\t(.*)/s) as [string, string]
+      found.push({ path: `${path}/`, commit: info })
+    }
+    const states = await this.repositoryStates(ctx, found.map((f) => f.path))
+    return found.map(({ path, commit }, i) => ({ path, reason: OWN_REPOSITORY, kind: 'repository', state: `${commit} ${states[i]}` }))
+  }
+
+  private repositoryStates(ctx: Ctx, dirs: string[]): Promise<string[]> {
+    const slots = new Slots(STORE_JOBS)
+    return Promise.all(dirs.map((dir) => slots.run(() => false, () => this.repositoryState(ctx, dir))))
+  }
+
+  /** The files of a repository inside the folder, as one value that changes when one of them does. */
   private async repositoryState(ctx: Ctx, dir: string): Promise<string> {
     const at = join(ctx.root, dir)
     const env = { ...ctx.env }
@@ -1801,7 +1825,15 @@ export class Checkpoints {
     for (const name of listing.split('\0')) {
       if (!name) continue
       if (++n % 2000 === 0) await new Promise((resolve) => setImmediate(resolve))
-      hash.update(`${name}\0${this.fileState(join(at, name))}\0`)
+      let st: Stats | undefined
+      try {
+        st = lstatSync(join(at, name))
+      } catch {
+        // gone, or in a folder that cannot be opened
+      }
+      // A repository inside this one, for example a submodule of a submodule.
+      const inner = st?.isDirectory() && existsSync(join(at, name, '.git'))
+      hash.update(`${name}\0${inner ? await this.repositoryState(ctx, join(dir, name)) : st ? stateOf(st) : 'gone'}\0`)
     }
     return hash.digest('hex')
   }
@@ -1999,7 +2031,15 @@ export class Checkpoints {
       if (rules) rmSync(rules, { force: true })
     }
     if (stored) this.markTouched(ctx, since)
-    const done = many ? await this.writeManyTrees(ctx) : await this.writeTree(ctx, join(ctx.shadowDir, 'index'), [])
+    // Side by side, since a prompt waits for both. Neither is left running when the other fails.
+    const [tree, inner] = await Promise.allSettled([
+      many ? this.writeManyTrees(ctx) : this.writeTree(ctx, join(ctx.shadowDir, 'index'), []),
+      this.innerRepositories(ctx)
+    ])
+    if (tree.status === 'rejected') throw tree.reason
+    if (inner.status === 'rejected') throw inner.reason
+    const done = tree.value
+    skipped.push(...inner.value)
     // Rolling back to a snapshot that lost its files would delete them from the project. A file or two can go while
     // this runs, so only a tree that holds less than half of what is there counts as damaged.
     if (done.files * 2 < atLeast) {
@@ -2018,7 +2058,12 @@ export class Checkpoints {
       if (opening) {
         // Use the same index for ignored names, so rollback never deletes a file that was already there.
         const listing = await this.gitText(locked, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'])
-        opening.unrecorded = new Set([...listing.split('\0').filter(Boolean), ...skipped.map((s) => s.path)])
+        const ignored = listing.split('\0').filter(Boolean)
+        opening.unrecorded = new Set([...ignored, ...skipped.map((s) => s.path)])
+        // A folder of several repositories often ignores each of them. Work in one counts all the same.
+        const own = ignored.filter((path) => path.endsWith('/') && existsSync(join(ctx.root, path, '.git')))
+        const states = await this.repositoryStates(ctx, own)
+        skipped.push(...own.map((path, i) => ({ path, reason: OWN_REPOSITORY, kind: 'repository' as const, state: states[i]! })))
       }
       return { sha, files, skipped }
     })

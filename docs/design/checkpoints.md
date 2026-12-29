@@ -125,12 +125,19 @@ and these are never deleted or replaced by a roll back; the other files of the s
 
 **What a step says about them.** `skipped` names what was left out, `changed` marks what the step made, changed or
 removed, and `skippedChanged` counts those, also past the hundred names that are kept. Changed means that device, inode,
-mode, size or time of the last change differ between the two snapshots; for a repository without a commit the same over its
+mode, size or time of the last change differ between the two snapshots; for a repository inside the folder the same over its
 files. The panel names only those: a large video that is there at every turn says nothing. A turn that changed nothing else
 is recorded as not protected, since otherwise it would leave no step at all. If git says it could not open a folder at
 either end of the step, its contents stay out of the file list. A change in access is reported under the folder's name.
-Changes inside a nested repository that has a commit go unnoticed (git records the commit only). Top-level dependency
-and build folders (`node_modules`, `dist`, ...) are never recorded and never marked as changed.
+Top-level dependency and build folders (`node_modules`, `dist`, ...) are never recorded and never marked as changed.
+
+**A git repository inside the folder.** Git records which commit it is at and none of its files. So a submodule, a clone or
+a linked worktree is in `skipped` as `inner/ (a git repository of its own)`, and marked when the step changed a file in it or
+its commit. Regatta lists its files with `git ls-files` and looks at their size and time; it never writes to its index, refs
+or stash, and never opens a file. A repository inside that one counts as part of it. Files that the
+inner repository ignores are not looked at. If the folder ignores the whole inner repository, it counts when it was there as the step began. One further down in
+an ignored folder is not looked for. A roll back leaves all of it as it is, and the panel says so on the step, in the question
+before the roll back and on the result.
 
 **Before the first step.** When a pane with an agent opens in a folder that has no record yet, `prepare` stores its files
 in the background, one folder at a time. It makes no step and no ref: the first step still takes its own snapshot of what

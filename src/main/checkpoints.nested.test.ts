@@ -1,0 +1,181 @@
+// A git repository inside the folder of an agent. Checkpoints never record its files, so a step that changed them says so.
+
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, describe, expect, it, vi } from 'vitest'
+import { leftOutFiles, type CheckpointStep } from '../shared/checkpoints'
+import { Checkpoints } from './checkpoints'
+
+vi.setConfig({ testTimeout: 60_000 })
+
+const cleanup: string[] = []
+function temp(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-nested-')))
+  cleanup.push(dir)
+  return dir
+}
+afterAll(() => {
+  for (const dir of cleanup) rmSync(dir, { recursive: true, force: true })
+})
+
+const git = (cwd: string, ...args: string[]): string =>
+  execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@localhost', '-c', 'commit.gpgsign=false', '-c', 'protocol.file.allow=always', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+
+/** A repository with one commit that holds `src/a.txt`, and one file git does not know yet. */
+function repository(dir: string): string {
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  git(dir, 'init', '-q')
+  writeFileSync(join(dir, 'src', 'a.txt'), 'committed\n')
+  git(dir, 'add', '.')
+  git(dir, 'commit', '-q', '-m', 'one')
+  writeFileSync(join(dir, 'draft.txt'), 'only copy\n')
+  return dir
+}
+
+/** A folder with `page.txt`, and the repository `inner` in it. */
+function project(): { cwd: string; inner: string } {
+  const cwd = temp()
+  writeFileSync(join(cwd, 'page.txt'), 'before\n')
+  return { cwd, inner: repository(join(cwd, 'inner')) }
+}
+
+function make(base = temp()) {
+  return new Checkpoints({ baseDir: () => base, emitChanged: () => {}, log: () => {}, retryDelayMs: 1 })
+}
+
+let turns = 0
+/** One turn. The step it left, if there is one. */
+async function turn(c: Checkpoints, cwd: string, work: () => void): Promise<CheckpointStep | undefined> {
+  const label = `turn ${++turns}`
+  await c.stepStart('s1', 'fake', cwd, label)
+  work()
+  await c.stepEnd('s1')
+  return c.list('s1').find((s) => s.label === label)
+}
+
+/** Every file below a folder with its content and the time it was changed. */
+function contents(dir: string): Record<string, string> {
+  const all: Record<string, string> = {}
+  for (const entry of readdirSync(dir, { withFileTypes: true, recursive: true })) {
+    if (!entry.isFile()) continue
+    const file = join(entry.parentPath, entry.name)
+    all[file.slice(dir.length + 1)] = `${lstatSync(file).mtimeMs} ${readFileSync(file).toString('base64')}`
+  }
+  return all
+}
+
+const INNER = { text: 'inner/ (a git repository of its own)', count: 1 }
+
+describe('a git repository in the folder', () => {
+  it.each<[string, (inner: string) => void]>([
+    ['a file it has committed', (inner) => writeFileSync(join(inner, 'src', 'a.txt'), 'agent\n')],
+    ['a file git does not know there', (inner) => writeFileSync(join(inner, 'draft.txt'), 'agent\n')],
+    ['a new file', (inner) => writeFileSync(join(inner, 'new.txt'), 'agent\n')],
+    ['a removed file', (inner) => rmSync(join(inner, 'draft.txt'))],
+    ['a commit of what was there', (inner) => { git(inner, 'add', '.'); git(inner, 'commit', '-q', '-m', 'two') }],
+    ['the whole repository, removed', (inner) => rmSync(inner, { recursive: true })]
+  ])('is named when the step changed something in it: %s', async (_, change) => {
+    const { cwd, inner } = project()
+    const base = temp()
+    const c = make(base)
+    const step = await turn(c, cwd, () => {
+      writeFileSync(join(cwd, 'page.txt'), 'agent\n')
+      change(inner)
+    })
+    expect(leftOutFiles(step!)).toEqual(INNER)
+    // Still there after a restart.
+    expect(leftOutFiles(make(base).list('s1')[0]!)).toEqual(INNER)
+    const after = existsSync(inner) ? contents(inner) : null
+    expect((await c.rollback(step!.id)).verified).toBe(true)
+    expect(readFileSync(join(cwd, 'page.txt'), 'utf8')).toBe('before\n')
+    expect(existsSync(inner) ? contents(inner) : null).toEqual(after)
+  })
+
+  it('does not pass for a turn that changed nothing when all the work was in it', async () => {
+    const { cwd, inner } = project()
+    const c = make()
+    const step = await turn(c, cwd, () => writeFileSync(join(inner, 'src', 'a.txt'), 'agent\n'))
+    expect(step).toMatchObject({
+      files: [],
+      skippedChanged: 1,
+      blockedReason: 'This turn is not protected: it changed only files that checkpoints leave out, inner/ (a git repository of its own)'
+    })
+    expect((await c.rollback(step!.id)).refused).toContain('This turn is not protected')
+    expect(readFileSync(join(inner, 'src', 'a.txt'), 'utf8')).toBe('agent\n')
+  })
+
+  it('says nothing when nothing in it changed, also when git only looked at it', async () => {
+    const { cwd, inner } = project()
+    const c = make()
+    expect(await turn(c, cwd, () => void git(inner, 'status'))).toBeUndefined()
+    const step = await turn(c, cwd, () => writeFileSync(join(cwd, 'page.txt'), 'agent\n'))
+    expect(leftOutFiles(step!)).toBeNull()
+  })
+
+  it('is found again in every turn, not only in the first', async () => {
+    const { cwd, inner } = project()
+    const c = make()
+    for (const text of ['one', 'two', 'three']) {
+      const step = await turn(c, cwd, () => {
+        writeFileSync(join(cwd, 'page.txt'), text)
+        writeFileSync(join(inner, 'draft.txt'), text)
+      })
+      expect(leftOutFiles(step!)).toEqual(INNER)
+    }
+  })
+
+  it('counts as well as a submodule, one inside another, a linked worktree, a new clone and an ignored folder', async () => {
+    const lib = repository(temp())
+    const mid = repository(temp())
+    git(mid, 'submodule', 'add', '-q', lib, 'lib')
+    git(mid, 'commit', '-q', '-m', 'lib')
+    const cwd = repository(temp())
+    git(cwd, 'submodule', 'add', '-q', mid, 'mid')
+    git(cwd, 'submodule', 'update', '-q', '--init', '--recursive')
+    writeFileSync(join(cwd, '.gitignore'), '/hidden/\n')
+    repository(join(cwd, 'hidden'))
+    git(cwd, 'worktree', 'add', '-q', 'tree')
+    const c = make()
+    const named = async (work: () => void): Promise<string | undefined> => leftOutFiles((await turn(c, cwd, work)) ?? {})?.text
+    expect(await named(() => {})).toBeUndefined()
+    expect(await named(() => writeFileSync(join(cwd, 'mid', 'src', 'a.txt'), 'agent\n'))).toBe('mid/ (a git repository of its own)')
+    expect(await named(() => writeFileSync(join(cwd, 'mid', 'lib', 'src', 'a.txt'), 'agent\n'))).toBe('mid/ (a git repository of its own)')
+    expect(await named(() => writeFileSync(join(cwd, 'tree', 'src', 'a.txt'), 'agent\n'))).toBe('tree/ (a git repository of its own)')
+    expect(await named(() => writeFileSync(join(cwd, 'hidden', 'src', 'a.txt'), 'agent\n'))).toBe('hidden/ (a git repository of its own)')
+    expect(await named(() => git(cwd, 'clone', '-q', lib, 'fresh'))).toBe('fresh/ (a git repository of its own)')
+    expect(await named(() => {})).toBeUndefined()
+  })
+
+  it('has the same index, refs, stash and files after a step, its roll back and its redo', async () => {
+    const { cwd, inner } = project()
+    writeFileSync(join(inner, 'src', 'a.txt'), 'stashed\n')
+    git(inner, 'stash')
+    // Staged, and changed again: a git that refreshes the index would write it.
+    appendFileSync(join(inner, 'src', 'a.txt'), 'staged\n')
+    git(inner, 'add', 'src/a.txt')
+    appendFileSync(join(inner, 'src', 'a.txt'), 'not staged\n')
+    const before = contents(inner)
+    const c = make()
+    const step = await turn(c, cwd, () => writeFileSync(join(cwd, 'page.txt'), 'agent\n'))
+    await c.rollback(step!.id)
+    await c.redo(step!.id)
+    expect(contents(inner)).toEqual(before)
+  })
+
+  it('keeps its files when the step made it a plain folder and is rolled back', async () => {
+    const { cwd, inner } = project()
+    const c = make()
+    const step = await turn(c, cwd, () => {
+      writeFileSync(join(cwd, 'page.txt'), 'agent\n')
+      renameSync(join(inner, '.git'), join(temp(), 'moved.git'))
+    })
+    const before = contents(inner)
+    await c.rollback(step!.id)
+    expect(readFileSync(join(cwd, 'page.txt'), 'utf8')).toBe('before\n')
+    // They were there before the step, and no checkpoint holds what they were.
+    expect(contents(inner)).toEqual(before)
+    expect(leftOutFiles(step!)).toEqual(INNER)
+  })
+})

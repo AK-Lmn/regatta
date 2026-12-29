@@ -1,7 +1,7 @@
 // Checkpoints: roll back an agent step from the pane menu, then redo.
 
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { launch } from './lib.mjs'
@@ -190,6 +190,40 @@ export default async function checkpoints() {
       t.check('both steps are saved', ['locked.txt', 'open.txt'].every((file) => readFileSync(list, 'utf8').includes(file)))
     })
 
+    await t.step('work in a repository inside the project', async () => {
+      await win.keyboard.press('Escape')
+      await win.waitForSelector('[data-testid=checkpoints-panel]', { state: 'detached', timeout: 5000 })
+      const inner = join(repo, 'inner')
+      renameSync(makeRepo(), inner)
+      const notes = () => [join(repo, 'one.txt'), join(inner, 'notes.txt')].map((file) => readFileSync(file, 'utf8'))
+      writeFileSync(join(repo, 'one.txt'), 'one')
+      await t.typeInto(0, 'change both')
+      await t.waitForState(0, 'working', 6000)
+      await win.waitForTimeout(1200)
+      writeFileSync(join(repo, 'one.txt'), 'two')
+      writeFileSync(join(inner, 'notes.txt'), 'two')
+      await t.waitForState(0, 'idle', 12000)
+      await win.locator('[data-testid=pane] button[aria-label="Pane actions"]').first().click()
+      await win.locator('[data-testid=pane] button', { hasText: 'Checkpoints' }).first().click()
+      const step = win.locator('[data-testid=checkpoint-step]', { hasText: 'change both' })
+      await step.waitFor({ timeout: 8000 })
+      const words = 'Not recorded: inner/ (a git repository of its own). A roll back leaves it as it is.'
+      const said = (id) => win.locator(`[data-testid=${id}]`).allInnerTexts()
+      t.check('the step says that it is not recorded', (await step.innerText()).includes(words), await step.innerText())
+      await win.waitForTimeout(600)
+      await t.shot('08-inner')
+      await step.locator('[data-testid=checkpoint-rollback]').click()
+      await win.waitForSelector('[data-testid=checkpoint-confirm]:enabled', { timeout: 8000 })
+      t.check('the question before the roll back says it too', (await said('checkpoint-plan-left-out')).join('|') === words, (await said('checkpoint-plan-left-out')).join('|'))
+      await t.shot('09-inner-question')
+      await win.locator('[data-testid=checkpoint-confirm]').click()
+      await win.waitForSelector('[data-testid=checkpoint-result]', { timeout: 8000 })
+      t.check('and so does the result', (await said('checkpoint-result-left-out')).join('|') === words, (await said('checkpoint-result-left-out')).join('|'))
+      t.check('the project is rolled back and the inner repository is as the agent left it', notes().join() === 'one,two', notes().join())
+      await t.shot('10-inner-result')
+      rmSync(inner, { recursive: true, force: true })
+    })
+
     await t.step('a prompt that waits for its undo point', async () => {
       await win.keyboard.press('Escape')
       await win.waitForSelector('[data-testid=checkpoints-panel]', { state: 'detached', timeout: 5000 })
@@ -205,7 +239,7 @@ export default async function checkpoints() {
       t.check('the pane says what it waits for', text.replace(/\s+/g, ' ') === 'Making an undo point before Test Agent starts.', text)
       // The line fades in.
       await win.waitForTimeout(600)
-      await t.shot('08-waits')
+      await t.shot('11-waits')
       rmSync(slow)
       await line.waitFor({ state: 'detached', timeout: 12000 })
       await t.waitForState(0, 'working', 12000)
