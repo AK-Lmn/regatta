@@ -739,6 +739,25 @@ function isRunning(pid: number): boolean {
   }
 }
 
+/** A PID can belong to somebody else after a restart. A failed lookup must never take a live turn away. */
+function processStart(pid: number): string | undefined {
+  try {
+    if (process.platform === 'linux') {
+      // Field 22 counts ticks from boot. The command in parentheses can contain spaces and parentheses.
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]
+      return ticks ? `${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}:${ticks}` : undefined
+    }
+    return execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+      encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC' }, timeout: 1000, stdio: ['ignore', 'pipe', 'ignore']
+    }).trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+let ownStart: string | undefined
+
 /** The git blob id of some bytes, computed here (the shadow repository always uses SHA-1 objects). */
 function blobOid(content: Buffer): string {
   return createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex')
@@ -1212,7 +1231,9 @@ export class Checkpoints {
   private hadStorage = false
   /** Stores with an operation record of this run. Only that of an earlier run tells of a crash. */
   private readonly ownJournals = new Set<string>()
-  /** Steps that this run noted as open. Their notes say nothing about a run before it. */
+  /** Stores whose recovered steps still need a save. Retry at the next look, even if the list has not changed. */
+  private readonly retryRecovery = new Set<string>()
+  /** Notes this run wrote or validated for recovery. Never remove an unreadable note on a later save. */
   private readonly noted = new Set<string>()
 
   private readonly maxSteps: number
@@ -2441,7 +2462,10 @@ export class Checkpoints {
     }
     this.hadStorage = true
     for (const path of this.unread.keys()) if (!this.stores.has(path)) this.unread.delete(path)
-    for (const shadowDir of this.stores) this.readStore(shadowDir)
+    for (const shadowDir of this.stores) {
+      if (this.retryRecovery.has(shadowDir)) this.saveSteps(shadowDir)
+      else this.readStore(shadowDir)
+    }
   }
 
   /** Reads the list of one store if this run does not know what is there. False when it cannot be read: then nothing may replace it. */
@@ -2554,11 +2578,12 @@ export class Checkpoints {
       const mark = markOf(tmp)
       renameSync(tmp, stepsFile)
       this.read.set(shadowDir, mark)
+      this.retryRecovery.delete(shadowDir)
       for (const [id, from] of this.dropped) if (from === shadowDir) this.dropped.delete(id)
       if (this.finishedOps.delete(shadowDir)) this.clearJournal(shadowDir)
       for (const step of this.allSteps.values()) {
         if (step.shadowDir !== shadowDir || !this.unsaved.delete(step.id)) continue
-        this.dropNote(this.openNote(shadowDir, step.id))
+        if (this.noted.delete(step.id)) this.dropNote(this.openNote(shadowDir, step.id))
         this.deps.emitChanged(step.sessionId)
       }
       fsyncDir(shadowDir)
@@ -2747,47 +2772,57 @@ export class Checkpoints {
 
   private noteOpen(reg: Registration): void {
     const { id, sessionId, agent, label, startedAt, start, root, rootId, rootMade } = reg
-    this.noted.add(id)
+    const owner = ownStart ??= processStart(process.pid)
     try {
-      writeShared(this.openNote(reg.shadowDir, id), JSON.stringify({ pid: process.pid, id, sessionId, agent, label, startedAt, start, cwd: root, rootId, rootMade }))
+      writeShared(this.openNote(reg.shadowDir, id), JSON.stringify({ pid: process.pid, owner, id, sessionId, agent, label, startedAt, start, cwd: root, rootId, rootMade }))
+      this.noted.add(id)
     } catch (err) {
       this.log(`Could not note that a step is open in ${reg.shadowDir}`, err)
     }
   }
 
-  /**
-   * Turns that were cut off with Regatta itself: a crash, or no power. Also ones whose end could not be saved until then. What the agent changed until then is in no step, and
-   * a snapshot now could hold work of the user, so each is listed as failed. Without that nothing would tell of it, neither
-   * in the list nor at the roll back of a step before it.
-   */
+  /** A snapshot after a crash could include the person's own work. Keep a warning instead. */
   private listCutOff(shadowDir: string): void {
-    let found: string[] = []
-    const notes: string[] = []
-    const cutOff: StoredStep[] = []
+    let found: string[]
     try {
       found = readdirSync(shadowDir).filter((name) => /^open-.+\.json$/.test(name) && !this.noted.has(name.slice(5, -5)))
     } catch (err) {
       this.log(`Could not look for open steps in ${shadowDir}`, err)
+      return
     }
+    const cutOff: StoredStep[] = []
     for (const name of found) {
+      const file = join(shadowDir, name)
       try {
-        const raw = JSON.parse(readFileSync(join(shadowDir, name), 'utf8')) as Partial<OpenStep> & { pid?: number }
-        // That Regatta records the end itself.
-        if (raw.pid && raw.pid !== process.pid && isRunning(raw.pid)) continue
-        notes.push(name)
+        const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<OpenStep> & { pid?: number; owner?: string }
+        const { pid, owner } = raw
         const text = 'Regatta ended before this turn was saved'
         const failed = `Checkpoint end failed: ${text}`
         const checked = this.validateStep({ ...raw, end: '', files: [], endedAt: raw.startedAt, failed, blockedReason: brokenReason(text) }, shadowDir, '')
-        // Its end was saved after all, or it was listed as not protected already.
-        if ('step' in checked && !this.allSteps.has(checked.step.id)) cutOff.push(checked.step)
+        if ('reason' in checked || !checked.step.start || file !== this.openNote(shadowDir, checked.step.id) ||
+            (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 0)) ||
+            (owner !== undefined && (!pid || typeof owner !== 'string' || !owner))) {
+          this.log(`Left an invalid open step in ${file}`)
+          continue
+        }
+        if (pid && pid !== process.pid && isRunning(pid)) {
+          const current = owner && processStart(pid)
+          if (!current || current === owner) continue
+        }
+        const known = this.allSteps.get(checked.step.id)
+        if (!known) cutOff.push(checked.step)
+        else if (known.shadowDir === shadowDir && !this.unsaved.has(known.id)) this.dropNote(file)
       } catch (err) {
-        this.log(`Could not read ${name} in ${shadowDir}`, err)
-        notes.push(name)
+        this.log(`Could not read ${file}`, err)
       }
     }
-    if (notes.length === 0) return
-    for (const step of cutOff.sort((x, y) => x.startedAt - y.startedAt)) this.allSteps.set(step.id, { ...step, order: this.nextOrder() })
-    if (this.saveSteps(shadowDir)) for (const name of notes) this.dropNote(join(shadowDir, name))
+    if (!cutOff.length) return
+    for (const step of cutOff.sort((x, y) => x.startedAt - y.startedAt)) {
+      this.allSteps.set(step.id, { ...step, order: this.nextOrder() })
+      this.noted.add(step.id)
+      this.unsaved.add(step.id)
+    }
+    if (!this.saveSteps(shadowDir)) this.retryRecovery.add(shadowDir)
   }
 
   /** Records a step that can never be restored, so the panel can say why. Replaces any earlier record with the same id. */
@@ -3211,7 +3246,7 @@ export class Checkpoints {
       this.deps.emitChanged(open.sessionId)
     }).finally(() => {
       // Without its record the note stays: if that never gets saved, the next start knows of this turn.
-      if (!this.unsaved.has(open.id)) this.dropNote(this.openNote(open.shadowDir, open.id))
+      if (!this.unsaved.has(open.id) && this.noted.delete(open.id)) this.dropNote(this.openNote(open.shadowDir, open.id))
     })
   }
 

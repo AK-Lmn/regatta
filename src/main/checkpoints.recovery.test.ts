@@ -273,9 +273,8 @@ describe('a turn that Regatta did not see the end of', () => {
     await first.c.stepStart('s1', 'fake', cwd, 'at work')
     const dir = shadowDirOf(first.base)
     const note = join(dir, readdirSync(dir).find((name) => name.startsWith('open-'))!)
-    const setPid = (pid: number): void => writeFileSync(note, JSON.stringify({ ...JSON.parse(readFileSync(note, 'utf8')), pid }))
-    // The process that started this one runs as long as the test does.
-    setPid(process.ppid)
+    // An older note has just the PID. When it still runs, leave it alone.
+    writeFileSync(note, JSON.stringify({ ...JSON.parse(readFileSync(note, 'utf8')), pid: process.ppid, owner: undefined }))
     expect(make({}, first.base).c.project(cwd)).toEqual([])
     expect(existsSync(note)).toBe(true)
 
@@ -286,6 +285,59 @@ describe('a turn that Regatta did not see the end of', () => {
     await first.c.stepEnd('s1')
     await turn(second.c, 's2', cwd, 'next', () => writeFileSync(join(cwd, 'c.txt'), 'c agent\n'))
     expect(make({}, first.base).c.project(cwd).map((s) => [s.label, s.failed]).sort()).toEqual([['at work', undefined], ['next', undefined]])
+  })
+
+  it('recovers a note when another process has its old number', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    await c.stepStart('s1', 'fake', cwd, 'previous boot')
+    const dir = shadowDirOf(base)
+    const note = join(dir, readdirSync(dir).find((name) => name.startsWith('open-'))!)
+    const saved = JSON.parse(readFileSync(note, 'utf8'))
+    expect(saved.owner).toBeTruthy()
+    writeFileSync(note, JSON.stringify({ ...saved, pid: process.ppid, owner: 'previous boot' }))
+    expect(make({}, base).c.project(cwd)[0]?.failed).toContain('before this turn was saved')
+    expect(existsSync(note)).toBe(false)
+  })
+
+  it('leaves unreadable, incomplete and mismatched notes alone beside one that it can recover', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    await c.stepStart('s1', 'fake', cwd, 'recover')
+    const dir = shadowDirOf(base)
+    const note = join(dir, readdirSync(dir).find((name) => name.startsWith('open-'))!)
+    const saved = readFileSync(note, 'utf8')
+    const missing = join(dir, 'open-missing.json')
+    symlinkSync(join(dir, 'gone'), missing)
+    const damaged = join(dir, 'open-damaged.json')
+    writeFileSync(damaged, '{')
+    const invalid = join(dir, 'open-invalid.json')
+    writeFileSync(invalid, '{}')
+    const mismatch = join(dir, 'open-mismatch.json')
+    writeFileSync(mismatch, saved)
+    const again = make({}, base).c
+    expect(again.project(cwd).map((s) => s.label)).toEqual(['recover'])
+    await turn(again, 's2', cwd, 'another save', () => writeFileSync(join(cwd, 'a.txt'), 'new'))
+    expect(lstatSync(missing).isSymbolicLink()).toBe(true)
+    expect([damaged, invalid, mismatch].map((path) => readFileSync(path, 'utf8'))).toEqual(['{', '{}', saved])
+    expect(existsSync(note)).toBe(false)
+  })
+
+  it('retries saving a recovered entry on the next look and only then removes its note', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    await c.stepStart('s1', 'fake', cwd, 'lost')
+    const dir = shadowDirOf(base)
+    const note = join(dir, readdirSync(dir).find((name) => name.startsWith('open-'))!)
+    const blocked = join(dir, `steps.json.${process.pid}.tmp`)
+    mkdirSync(blocked)
+    const again = make({}, base).c
+    expect(again.project(cwd)[0]).toMatchObject({ label: 'lost', unsaved: true })
+    expect(existsSync(note)).toBe(true)
+    rmSync(blocked, { recursive: true })
+    expect(again.project(cwd)[0]?.unsaved).toBeUndefined()
+    expect(existsSync(note)).toBe(false)
+    expect(make({}, base).c.project(cwd).map((s) => s.label)).toEqual(['lost'])
   })
 
   it('is not forgotten when its end could not be saved before Regatta ended', async () => {
