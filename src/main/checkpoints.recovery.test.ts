@@ -443,6 +443,30 @@ describe('finding 1: the workspace root keeps its identity', () => {
     expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('a agent\n')
   })
 
+  it('knows the folder again when its disk came back under another number, but not another folder', async () => {
+    const cwd = workspace()
+    const { c, base } = make()
+    const step = await turn(c, 's1', cwd, 'edit', () => writeFileSync(join(cwd, 'a.txt'), 'a edited\n'))
+    const stepsFile = join(shadowDirOf(base), 'steps.json')
+    const saved = JSON.parse(readFileSync(stepsFile, 'utf8')) as [Record<string, unknown>]
+    const { dev, ino, birthtimeMs } = statSync(cwd)
+    // A disk without that time gets no second way to know its folders.
+    if (birthtimeMs === 0) return
+    /** What a new start finds in the list. */
+    const after = (change: Record<string, unknown>): Checkpoints => {
+      writeFileSync(stepsFile, JSON.stringify([{ ...saved[0], ...change }]))
+      return make({}, base).c
+    }
+    for (const other of [{ rootId: `${dev + 1}:${ino + 1}` }, { rootId: `${dev + 1}:${ino}`, rootMade: birthtimeMs - 5 }, { rootId: `${dev + 1}:${ino}`, rootMade: undefined }]) {
+      expect((await after(other).rollback(step.id)).refused).toContain('not the one this step was recorded in')
+    }
+    expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('a edited\n')
+    const back = after({ rootId: `${dev + 1}:${ino}` })
+    expect((await back.rollback(step.id)).verified).toBe(true)
+    expect(readFileSync(join(cwd, 'a.txt'), 'utf8')).toBe('a original\n')
+    expect((await back.redo(step.id)).verified).toBe(true)
+  })
+
   it('refuses when the folder became a symlink to another folder', async () => {
     const parent = temp('regatta-parent3-')
     const cwd = join(parent, 'ws')

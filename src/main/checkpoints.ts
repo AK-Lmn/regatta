@@ -179,8 +179,9 @@ interface OpenStep {
   skipped: LeftOut[]
   /** What was on disk but left out of the start snapshot (ignored files, `dir/` for ignored folders). */
   unrecorded?: Set<string>
-  /** Device and inode of the workspace folder when the step registered. */
+  /** Device and inode of the workspace folder when the step registered, and when it was made. */
   rootId: string
+  rootMade?: number
   /** Set when the opening snapshot failed or was too slow: the step is recorded but never restorable. */
   unprotected: string | null
   /** The turn is over: its end is being recorded, or the next step has begun. */
@@ -218,6 +219,8 @@ interface StoredStep extends CheckpointStep {
   laterPaths?: string[]
   /** Device and inode of the workspace folder when the step was recorded. */
   rootId?: string
+  /** When that folder was made. With the inode it says that this is the folder, whatever number its disk has now. */
+  rootMade?: number
 }
 
 class ShadowQueue {
@@ -935,6 +938,17 @@ class ChangedWhileReading extends Error {}
 function rootIdOf(root: string): string {
   const st = statSync(root)
   return `${st.dev}:${st.ino}`
+}
+
+/**
+ * The id of the folder if it is the one this step was recorded in, or null. The system gives a disk another number when it is
+ * connected again and others were there first, so with another number the inode and the time the folder was made decide.
+ */
+function sameRoot(step: StoredStep, root: string): string | null {
+  const st = statSync(root)
+  const id = `${st.dev}:${st.ino}`
+  const back = step.rootMade !== undefined && st.birthtimeMs === step.rootMade && step.rootId?.split(':')[1] === String(st.ino)
+  return id === step.rootId || back ? id : null
 }
 
 interface Journal {
@@ -2144,6 +2158,7 @@ export class Checkpoints {
     if (failed !== undefined) step.failed = failed
     if (unprotected !== undefined) step.unprotected = unprotected
     if (typeof r['rootId'] === 'string' && /^\d+:\d+$/.test(r['rootId'])) step.rootId = r['rootId']
+    if (typeof r['rootMade'] === 'number' && r['rootMade'] > 0) step.rootMade = r['rootMade']
     if (typeof r['blockedReason'] === 'string') step.blockedReason = r['blockedReason']
     else if (step.shared) step.blockedReason = SHARED_REASON
     if (skipped.length > 0) step.skipped = skipped
@@ -2382,6 +2397,7 @@ export class Checkpoints {
 
   /** Synchronous: registers a step before any await so overlapping steps always see each other. Never throws. */
   private register(sessionId: string, agent: AgentKind, cwd: string, label: string): Registration {
+    let made: number | undefined
     const make = (root: string, shadowDir: string, rootId: string, refusal?: CheckpointError): Registration => ({
       id: randomUUID(),
       sessionId,
@@ -2394,6 +2410,7 @@ export class Checkpoints {
       shared: false,
       skipped: [],
       rootId,
+      ...(made ? { rootMade: made } : {}),
       unprotected: refusal ? refusal.message : null,
       refusal
     })
@@ -2440,6 +2457,8 @@ export class Checkpoints {
     let rootId: string
     try {
       rootId = rootIdOf(root)
+      // 0 where the disk does not keep that time.
+      made = statSync(root).birthtimeMs
     } catch (err) {
       return track(make(root, '', '', new CheckpointError(`Checkpoints are off: the folder ${root} cannot be read (${errText(err)})`)))
     }
@@ -2481,6 +2500,7 @@ export class Checkpoints {
       cwd: open.root,
       shadowDir: open.shadowDir,
       rootId: open.rootId,
+      ...(open.rootMade ? { rootMade: open.rootMade } : {}),
       blockedReason:
         kind === 'failed'
           ? `Regatta could not record the end of this step (${text}), so it cannot be rolled back.`
@@ -2824,6 +2844,7 @@ export class Checkpoints {
         cwd: open.root,
         shadowDir: open.shadowDir,
         rootId: open.rootId,
+        ...(open.rootMade ? { rootMade: open.rootMade } : {}),
         ...leftOut
       }
       if (open.shared) {
@@ -3465,7 +3486,7 @@ export class Checkpoints {
     try {
       const root = realpathSync(step.cwd)
       const base = this.realBase()
-      if (!step.rootId || root !== step.cwd || rootIdOf(root) !== step.rootId) return
+      if (!step.rootId || root !== step.cwd || !sameRoot(step, root)) return
       for (const dir of new Set(paths.map((path) => path.slice(0, path.lastIndexOf('/') + 1)))) {
         if (dir) {
           const folder = this.gate(root, base, dir.slice(0, -1))
@@ -3610,11 +3631,13 @@ export class Checkpoints {
     let root: string
     let folder: string
     let base: string
+    let rootId: string | null
     try {
       root = realpathSync(step.cwd)
       folder = onDisk(root)
       base = this.realBase()
-      if (step.rootId && (root !== step.cwd || rootIdOf(root) !== step.rootId)) {
+      rootId = sameRoot(step, root)
+      if (root !== step.cwd || !rootId) {
         return refuse('Nothing was changed: the project folder is not the one this step was recorded in (it was moved, replaced or is now a link).')
       }
     } catch (err) {
@@ -3625,7 +3648,7 @@ export class Checkpoints {
     if (this.anyActive(folder)) return refuse(ACTIVE_REASON)
 
     const ctx = this.ctxFor(root, step.shadowDir, base)
-    ctx.rootId = step.rootId
+    ctx.rootId = rootId
     const fromSha = dir === 'rollback' ? step.end : step.start
     const toSha = dir === 'rollback' ? step.start : step.end
     const outcome = new Map<string, RollbackFile>()

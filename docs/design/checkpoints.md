@@ -178,6 +178,10 @@ A step is one turn of one session.
 
 ## Roll back
 
+Only in the folder the step was recorded in: `rootId` is its device and inode, `rootMade` the time it was made. A disk that
+is connected again can get another device number, so with another one the inode and that time have to be the same. A step from
+before `rootMade` was saved (up to 0.1.9) needs the number as it was.
+
 For each file in the step:
 
 | Current content | Action |
