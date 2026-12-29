@@ -197,6 +197,48 @@ describe('importable', () => {
     expect(byName['Single']).toBe('Reads a change.')
   })
 
+  it('folds indented plain front matter with an inline start or an empty first line', async () => {
+    const { store, home } = setup()
+    const file = writeSkillFile(
+      home,
+      'folded-plain',
+      '---\nname: Release\n  helper\ndescription:\n  Reads a change\n  and checks links.\n\n  Writes the notes.\nmetadata:\n  author: someone\n---\nBody.\n'
+    )
+    const found = await store.importable()
+    expect(found[0]).toMatchObject({
+      name: 'Release helper',
+      description: 'Reads a change and checks links.\nWrites the notes.'
+    })
+    const imported = await store.import(file)
+    expect(imported[0]).toMatchObject({
+      name: 'Release helper',
+      description: 'Reads a change and checks links.\nWrites the notes.',
+      instructions: 'Body.'
+    })
+  })
+
+  it('strips comments from continued plain values without adding paragraph breaks', async () => {
+    const { store, home } = setup()
+    writeSkillFile(
+      home,
+      'comments',
+      '---\nname: Example\ndescription: Reads a change # opening comment\n  and checks C# links # continuation comment\n  # comment-only line\n  before writing.\n\n  Then summarizes.\n---\nBody.\n'
+    )
+    const found = await store.importable()
+    expect(found[0]?.description).toBe('Reads a change and checks C# links before writing.\nThen summarizes.')
+  })
+
+  it('keeps nested mappings and sequences out of empty plain front matter values', async () => {
+    const { store, home } = setup()
+    writeSkillFile(
+      home,
+      'nested',
+      '---\nname:\n  - ignored\ndescription:\n  text: ignored\n---\nBody.\n'
+    )
+    const found = await store.importable()
+    expect(found[0]).toMatchObject({ name: 'nested', description: '' })
+  })
+
   it('decodes escaped quotes in single and double quoted front matter', async () => {
     const { store, home } = setup()
     const file = writeSkillFile(
