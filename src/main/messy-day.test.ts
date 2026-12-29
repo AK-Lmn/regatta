@@ -158,8 +158,9 @@ describe('one messy day', () => {
       steps: {
         prepare: (id, cwd) => void mine.prepare(id, cwd),
         release: (id) => mine.release(id),
-        start: (id, kind, cwd, label) => mine.stepStart(id, kind, cwd, label).catch(() => undefined),
-        end: (id) => (runs ? mine.stepEnd(id).catch(() => undefined) : undefined),
+        start: (id, kind, cwd, label, maybe) => mine.stepStart(id, kind, cwd, label, maybe).catch(() => undefined),
+        answered: (id) => mine.stepAnswered(id),
+        end: (id, unanswered, missedEnd) => (runs ? mine.stepEnd(id, unanswered, missedEnd).catch(() => undefined) : undefined),
         relabel: (id, label) => mine.relabelStep(id, label),
         unprotected: (id, reason) => mine.markUnprotected(id, reason)
       }
@@ -263,6 +264,21 @@ describe('one messy day', () => {
     expect(paths(await stepOf(claude, 'offline no-net.txt'))).toEqual(['no-net.txt'])
     await send(claude, 'write back.txt')
     expect(paths(await stepOf(claude, 'write back.txt'))).toEqual(['back.txt'])
+  })
+
+  it.each(['Interrupt', 'StopFailure'])('a late %s keeps the new prompt working and protects edits between prompts', async (event) => {
+    const pane = one[0]!
+    const name = `mine-${event}.txt`
+    await sessions.onHook(pane.id, 'UserPromptSubmit', { prompt: 'first', prompt_id: 'a' })
+    appendFileSync(join(pane.cwd, name), 'by hand')
+    await sessions.onHook(pane.id, 'UserPromptSubmit', { prompt: 'second', prompt_id: 'b' })
+    await sessions.onHook(pane.id, event, { prompt_id: 'a' })
+    expect(state(pane)).toBe('working')
+    await sessions.onHook(pane.id, 'Stop', { prompt_id: 'b' })
+    const step = steps(pane)[0]!
+    expect((await checkpoints.rollback(step.id)).refused).toContain('two prompts shared this step')
+    expect(file(pane, name)).toBe('by hand')
+    expect(openCheckpoints().list(pane.id)[0]?.blockedReason).toContain('two prompts shared this step')
   })
 
   it('10:00 the network is gone: the turn ends and is a step', async () => {

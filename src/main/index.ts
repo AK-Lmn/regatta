@@ -329,7 +329,7 @@ else if (!isFirst) {
       start: (id, agent, cwd, label, maybe) =>
         checkpoints.stepStart(id, agent, cwd, label, maybe).catch((err) => console.error('[checkpoints] step start failed:', err)),
       answered: (id) => checkpoints.stepAnswered(id),
-      end: (id, unanswered) => checkpoints.stepEnd(id, unanswered).catch((err) => console.error('[checkpoints] step end failed:', err)),
+      end: (id, unanswered, missedEnd) => checkpoints.stepEnd(id, unanswered, missedEnd).catch((err) => console.error('[checkpoints] step end failed:', err)),
       relabel: (id, label) => checkpoints.relabelStep(id, label),
       unprotected: (id, reason) => checkpoints.markUnprotected(id, reason)
     }

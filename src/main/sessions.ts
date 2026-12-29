@@ -120,6 +120,9 @@ interface Session {
   hookSeen: boolean
   /** The id Claude Code gave the last prompt. Older versions give none. */
   promptId?: unknown
+  /** Only an end for an earlier prompt in this same step proves that a boundary was missed. */
+  stepPrompts?: Set<unknown>
+  missedEnd?: boolean
   /** Input held back until the opening checkpoint exists, in order. */
   inputQueue: QueuedInput[]
   draining: boolean
@@ -190,7 +193,7 @@ export interface SessionDeps {
     /** The key was the answer. */
     answered?: (sessionId: string) => void
     /** `unanswered`: the key was no answer. */
-    end: (sessionId: string, unanswered: boolean) => Promise<void> | void
+    end: (sessionId: string, unanswered: boolean, missedEnd: boolean) => Promise<void> | void
     /** The agent was let run before the opening snapshot finished: record the step as unprotected. */
     unprotected?: (sessionId: string, reason: string) => void
     /** Gives the open step its real label (the prompt a hook reported). */
@@ -600,6 +603,9 @@ export class SessionManager {
 
   private endStep(session: Session, unanswered = this.isUnanswered(session)): Promise<void> {
     if (!session.stepOpen) return Promise.resolve()
+    const missedEnd = session.missedEnd === true
+    session.stepPrompts = undefined
+    session.missedEnd = false
     session.stepOpen = false
     session.asked = null
     const steps = this.deps.steps
@@ -608,7 +614,7 @@ export class SessionManager {
     if (session.stepFor) steps.relabel?.(session.info.id, BETWEEN)
     session.stepFor = null
     return Promise.resolve()
-      .then(() => steps.end(session.info.id, unanswered))
+      .then(() => steps.end(session.info.id, unanswered, missedEnd))
       .catch(() => undefined)
   }
 
@@ -889,7 +895,10 @@ export class SessionManager {
       if (typeof transcript === 'string' && transcript) s.info.transcriptPath = transcript
     }
     const fields = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>
-    if (isOfAnotherTurn(event, fields, s.promptId)) return
+    if (isOfAnotherTurn(event, fields, s.promptId)) {
+      if (!fields['agent_id'] && s.stepPrompts?.has(fields['prompt_id'])) s.missedEnd = true
+      return
+    }
     if (event === 'UserPromptSubmit' && typeof payload === 'object' && payload !== null) {
       s.promptId = fields['prompt_id']
       const prompt = (payload as Record<string, unknown>)['prompt']
@@ -908,6 +917,7 @@ export class SessionManager {
       const wasOpen = s.stepOpen
       s.stepUnnamed = false
       const ready = this.startWithCeiling(s, Math.min(this.deps.stepCeilingMs ?? STEP_START_CEILING_MS, HOOK_START_CEILING_MS))
+      if (s.promptId) (s.stepPrompts ??= new Set()).add(s.promptId)
       if (wasOpen && s.lastPrompt) this.deps.steps.relabel?.(s.info.id, s.lastPrompt.slice(0, STEP_LABEL))
       return ready
     } else if (TURN_ENDS.includes(event)) return this.endStep(s)

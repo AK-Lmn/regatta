@@ -115,7 +115,7 @@ async function two(kind: 'gemini' | 'opencode' = 'gemini') {
     steps: {
       start: (id, kind, folder, label, maybe) => c.stepStart(id, kind, folder, label, maybe).catch(() => undefined),
       answered: (id) => c.stepAnswered(id),
-      end: (id, unanswered) => c.stepEnd(id, unanswered).catch(() => undefined),
+      end: (id, unanswered, missedEnd) => c.stepEnd(id, unanswered, missedEnd).catch(() => undefined),
       relabel: (id, label) => c.relabelStep(id, label),
       unprotected: (id, reason) => c.markUnprotected(id, reason)
     }

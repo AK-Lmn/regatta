@@ -3032,12 +3032,13 @@ export class Checkpoints {
    * The session's current step ended. `unanswered`: the key it was opened for was no answer, so it leaves nothing. If that is
    * not known, it was a step when any file changed meanwhile, whoever did that: rather one roll back too few than work lost.
    */
-  async stepEnd(sessionId: string, unanswered = false): Promise<void> {
+  async stepEnd(sessionId: string, unanswered = false, missedEnd = false): Promise<void> {
     if (unanswered) for (const reg of this.stepsOf(sessionId)) if (!reg.over) reg.unanswered = reg.maybe
     this.turnIsOver(sessionId)
     return this.sessionOp(sessionId, async () => {
       const open = this.openSteps.get(sessionId)
       if (!open) return
+      if (missedEnd) open.unprotected ??= 'two prompts shared this step, so rolling it back could remove your edits between them'
       await this.finishOpen(open)
     })
   }

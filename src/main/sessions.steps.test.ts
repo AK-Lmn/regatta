@@ -664,12 +664,14 @@ describe('finding 16: Claude Code steps follow hooks, not status changes', () =>
   })
 
   it.each([
+    ['Interrupt', { prompt_id: 'older' }],
+    ['Interrupt', { prompt_id: 'one', agent_id: 'helper' }],
     ['Interrupt', { prompt_id: 'one' }],
     ['StopFailure', { prompt_id: 'one', error: 'server_error' }],
     ['Interrupt', { prompt_id: 'two', agent_id: 'helper' }],
     ['StopFailure', { prompt_id: 'two', agent_id: 'helper', error: 'server_error' }]
   ])('%s of another turn or of a helper agent (%o) ends nothing', async (event, payload) => {
-    const { manager, calls } = setup(agent('claude', 'hooks'), () => {})
+    const { manager, calls, steps } = setup(agent('claude', 'hooks'), () => {})
     const { id } = await manager.create({ agent: 'claude', cols: 80, rows: 24 })
     manager.onHook(id, 'UserPromptSubmit', { prompt: 'first', prompt_id: 'one' })
     await flush()
@@ -682,6 +684,11 @@ describe('finding 16: Claude Code steps follow hooks, not status changes', () =>
     manager.onHook(id, event, { ...payload, prompt_id: 'two', agent_id: undefined })
     await flush()
     expect(calls).toEqual(['start', 'end'])
+    expect(steps.end.mock.calls[0]).toEqual([id, false, payload.prompt_id === 'one' && !('agent_id' in payload)])
+    await manager.onHook(id, 'UserPromptSubmit', { prompt: 'third', prompt_id: 'three' })
+    await manager.onHook(id, event, { prompt_id: 'one' })
+    await manager.onHook(id, 'Stop', {})
+    expect(steps.end.mock.calls[1]).toEqual([id, false, false])
   })
 
   it.each([
@@ -1148,7 +1155,7 @@ describe('an answer without Enter to a question of the agent', () => {
     expect(steps.start.mock.calls.map((call) => call[4])).toEqual([false, true])
     pty.data(`\x1b[2J\x1b[H${after}`)
     await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
-    expect(steps.end.mock.calls[1]).toEqual([id, sure])
+    expect(steps.end.mock.calls[1]).toEqual([id, sure, false])
     expect(steps.answered).not.toHaveBeenCalled()
   })
 
@@ -1168,7 +1175,7 @@ describe('an answer without Enter to a question of the agent', () => {
     second.manager.remove(second.id)
     second.gate.resolve()
     await vi.waitUntil(() => second.steps.end.mock.calls.length === 2)
-    expect(second.steps.end.mock.calls[1]).toEqual([second.id, true])
+    expect(second.steps.end.mock.calls[1]).toEqual([second.id, true, false])
 
     ptys.length = 0
     const third = await asked()
@@ -1177,7 +1184,7 @@ describe('an answer without Enter to a question of the agent', () => {
     third.gate.resolve()
     await vi.waitUntil(() => third.steps.end.mock.calls.length === 2)
     // Ctrl-C goes in at once, and the agent can go on after that.
-    expect(third.steps.end.mock.calls[1]).toEqual([third.id, false])
+    expect(third.steps.end.mock.calls[1]).toEqual([third.id, false, false])
   })
 
   it('is not taken back when more dialogs follow, whatever they show, and later ones get a step too', async () => {
@@ -1194,7 +1201,7 @@ describe('an answer without Enter to a question of the agent', () => {
     expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([2, 1])
     // The pane is silent now. The two edits stay in a step.
     await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
-    expect(steps.end.mock.calls[1]).toEqual([id, false])
+    expect(steps.end.mock.calls[1]).toEqual([id, false, false])
     manager.write(id, '1')
     await flush()
     expect([steps.start.mock.calls.length, written().join('')]).toEqual([3, '111'])
