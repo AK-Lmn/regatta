@@ -12,7 +12,7 @@ import type { HookServer } from './hooks'
 import { detectLimit, formatResetTime } from './relay'
 import { readRows } from './status/rows'
 import { StatusTracker } from './status/tracker'
-import { canAnswer, editsLine, enterDelay, heldGap, isTerminalReport, isText, typedText, type HeldKey } from './typed-text'
+import { canAnswer, editsLine, enterDelay, heldGap, isTerminalReport, typedText, type HeldKey } from './typed-text'
 
 const execFile = promisify(execFileCb)
 
@@ -91,8 +91,6 @@ interface Session {
   stepUnnamed: boolean
   /** The step opened for a key that may be the answer to a question, and the question is still there. */
   asked: Asked | null
-  /** The question has a field, and what the user types stands in it. So another letter is no answer. */
-  inField: boolean
   /** The waiting prompt that the open step was opened for and named after, until it is delivered. */
   stepFor: QueuedInput | null
   /** The agent was let run before the snapshot of this step was there, so no other Enter waits for it either. */
@@ -275,7 +273,6 @@ export class SessionManager {
       stepOpen: false,
       stepUnnamed: false,
       asked: null,
-      inField: false,
       stepFor: null,
       stepLate: false,
       state: 'starting',
@@ -367,13 +364,6 @@ export class SessionManager {
     // Whatever was typed is gone, for example a key that ended a program.
     this.noteDraft(session, session.tracker.atBarePrompt())
     this.checkLimit(session, screen)
-    // The first letter was no answer when it stands there with the next ones, in a dialog that is known.
-    const { asked } = session
-    const text = session.typed.trim()
-    if (asked && asked.dialog !== null && !session.draining && session.tracker.dialog() !== null && text.length > 1 && screen.includes(text) && !asked.screen.includes(text)) {
-      session.inField = true
-      void this.endStep(session, true)
-    }
   }
 
   /**
@@ -465,7 +455,6 @@ export class SessionManager {
     if (!status) return
     const { info, tracker, state: before, onlyAnswersKeys: answered } = session
     session.state = status.state
-    if (status.state !== 'waiting') session.inField = false
     session.onlyAnswersKeys = tracker.onlyAnswersKeys()
     info.status = tracker.shown()
     this.deps.emit('session:status', { id: info.id, status: info.status })
@@ -629,7 +618,7 @@ export class SessionManager {
    * that can answer the question on the screen: the agent goes on the moment it gets it.
    */
   private mustWait(s: Session, job: QueuedInput): boolean {
-    if (!job.submit && !(job.answers && s.state === 'waiting' && !(s.inField && isText(job.data)))) return false
+    if (!job.submit && !(job.answers && s.state === 'waiting')) return false
     return this.needsStep(s) || (s.stepOpen && s.opening !== null && !s.stepLate && !this.usesHooks(s))
   }
 
@@ -728,7 +717,6 @@ export class SessionManager {
       }
       if (s.typed === '') s.drafted = false
     }
-    if (s.typed === '') s.inField = false
     const submit = typed.includes('\r')
     const edited = s.edited || (!isTerminalReport(data) && editsLine(data.slice(interruptAt + 1)))
     s.edited = edited && !submit

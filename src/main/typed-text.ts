@@ -40,9 +40,10 @@ export function enterDelay(text: string): number {
  * paste: it does not see the Enter, or reads Escape and a letter as an Alt key. Never longer than there was between them.
  */
 export function heldGap(before: string, next: string, apart: number): number {
+  if (before === '\x1b') return Math.min(apart, 80)
   // The mouse reports every move, and nobody takes that for a paste.
   if (isTerminalReport(next)) return 0
-  return Math.min(apart, /^[\r\n]$/.test(next) ? enterDelay(before) : before === '\x1b' ? 80 : 10)
+  return Math.min(apart, /^[\r\n]$/.test(next) ? enterDelay(before) : 10)
 }
 
 /**
@@ -128,9 +129,4 @@ const CLICK = /^(?:\x1b\[<0;\d{1,5};\d{1,5}[Mm])+$/
 /** Can this be the answer to a question on the screen, without Enter? Many dialogs take "1", "y", Escape or Shift+Tab at once. */
 export function canAnswer(data: string, agent: AgentKind): boolean {
   return (agent === 'opencode' && CLICK.test(data)) || (data !== '' && !isTerminalReport(data) && !MOVES.test(data))
-}
-
-/** Text only, no key such as Tab or Escape. */
-export function isText(data: string): boolean {
-  return /^[^\x00-\x1f\x7f]+$/.test(data)
 }

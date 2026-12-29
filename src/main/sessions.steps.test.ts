@@ -1127,28 +1127,24 @@ describe('an answer without Enter to a question of the agent', () => {
     expect(third.steps.end.mock.calls[1]).toEqual([third.id, false])
   })
 
-  it('typed into a field waits for one snapshot at most, also after a pause, and Escape there for one of its own', async () => {
-    const field = (text: string): string => `\x1b[2J\x1b[HWhich port?\r\n> ${text}\r\nEnter to submit · Esc to cancel`
-    const { manager, steps, id, pty, gate, written } = await asked(undefined, 1, 'gemini', field('').slice(7))
+  it('is not taken back when more dialogs follow, whatever they show, and later ones get a step too', async () => {
+    const dialog = (text: string): string => `\x1b[2J\x1b[H${text}\r\n\r\n${CHOICE}`
+    const { manager, steps, id, pty, gate, written } = await asked(undefined, 1, 'gemini', dialog('page.ts\r\n 3 + one').slice(7))
     gate.resolve()
-    let text = ''
-    for (const key of '80') {
-      manager.write(id, key)
+    for (const next of ['page.ts\r\n 7 + two', 'page.ts\r\n11 + three']) {
+      manager.write(id, '1')
       await flush()
-      pty.data(field((text += key)))
+      pty.data(dialog(next))
+      await vi.waitUntil(() => manager.screenText(id).includes(next.slice(-5)))
+      await new Promise((r) => setTimeout(r, 100))
     }
-    // It was no answer, so its step is over at once.
-    await vi.waitUntil(() => steps.end.mock.calls.length === 2)
-    expect(steps.end.mock.calls[1]).toEqual([id, true])
-    await new Promise((r) => setTimeout(r, 2200))
-    manager.write(id, '8')
-    expect(written().join('')).toBe('808')
+    expect([steps.start.mock.calls.length, steps.end.mock.calls.length]).toEqual([2, 1])
+    // The pane is silent now. The two edits stay in a step.
+    await vi.waitUntil(() => steps.end.mock.calls.length === 2, { timeout: 4000 })
+    expect(steps.end.mock.calls[1]).toEqual([id, false])
+    manager.write(id, '1')
     await flush()
-    expect(steps.start).toHaveBeenCalledTimes(2)
-    manager.write(id, '\x1b')
-    expect(written().join('')).toBe('808')
-    await flush()
-    expect([written().join(''), steps.start.mock.calls.length]).toEqual(['808\x1b', 3])
+    expect([steps.start.mock.calls.length, written().join('')]).toEqual([3, '111'])
   })
 
   it('ends its step also when the agent never seemed to work', async () => {

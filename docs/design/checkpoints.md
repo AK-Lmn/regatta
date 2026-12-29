@@ -163,7 +163,7 @@ A step is one turn of one session.
 - A key without Enter can be the whole answer to a question of the agent ("1", "y", Escape, Shift+Tab, a click in OpenCode). While
   the pane is waiting it starts a step like Enter and waits for the snapshot in the same way: Regatta passes it on once, also when the
   snapshot fails or takes too long, and the step is then not protected. Keys that only move about (arrows, Backspace) and what the
-  terminal reports by itself go through at once. So does more text once the first letters stand in the field of a known dialog.
+  terminal reports by itself go through at once.
   If the question is still there after the pane was silent for as long as makes it quiet, the key is taken for no answer, and
   the step closes. The next key that can be one gets a new step.
 - Such a step is a guess until the question is gone, so it does not make the step of another agent in the folder a shared one
@@ -173,6 +173,7 @@ A step is one turn of one session.
     (`dialogs.ts`). These go when they have their answer, so the key was none, and the step leaves nothing behind.
   - Otherwise the agent may be at work behind a question that stays on the screen. If any file changed since the key, whoever
     did that, it counts as a step and both are shared: rather one roll back too few than work lost. If none did, it leaves nothing.
+    Text typed into the field of a dialog is such a case, and so is a second dialog that follows the first.
 - Every Enter that starts or joins a step waits until the opening snapshot of its step is there, however it arrives: a key, a paste, a broadcast, a
   hand-over. What comes after it waits behind it, in order. An agent that writes at once would otherwise change files that are
   in no step.

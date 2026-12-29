@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { editsLine, isTerminalReport, typedText, type HeldKey } from './typed-text'
+import { editsLine, heldGap, isTerminalReport, typedText, type HeldKey } from './typed-text'
 
 /** Reads the writes, `gap` milliseconds apart. */
 function read(writes: string[], gap = 0): string {
@@ -127,5 +127,19 @@ describe('editsLine', () => {
 
   it.each(['abc', '\r', '\n', '\x7f', '\b', '\x1b[200~one\r\ttwo\x1b[201~', 'é 日本'])('knows that %j is followed', (data) => {
     expect(editsLine(data)).toBe(false)
+  })
+})
+
+describe('heldGap', () => {
+  it.each([
+    ['Escape and a letter', '\x1b', 'a', 80],
+    ['Escape and a report of the terminal', '\x1b', '\x1b[I', 80],
+    ['Escape and a move of the mouse', '\x1b', '\x1b[<35;10;10M', 80],
+    ['a letter and a move of the mouse', 'a', '\x1b[<35;10;10M', 0],
+    ['two letters', 'a', 'b', 10],
+    ['a text and Enter', 'text', '\r', 80]
+  ])('keeps %s apart', (_, before, next, gap) => {
+    expect(heldGap(before, next, 1000)).toBe(gap)
+    expect(heldGap(before, next, 5)).toBe(Math.min(gap, 5))
   })
 })
