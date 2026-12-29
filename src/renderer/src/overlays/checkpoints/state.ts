@@ -114,15 +114,27 @@ export function stepTime(ms: number, now: number): string {
   return `${date}, ${time}`
 }
 
-/** What the confirmation says about the plan the engine made: how many files change and how many stay. */
+/** The files a roll back would leave, each with the reason it stays: up to three names, then a count. */
+function keptNames(kept: RollbackFile[]): string {
+  const names = kept.slice(0, 3).map((f) => (f.note ? `${f.path} (${f.note})` : f.path))
+  if (kept.length > 3) names.push(`${kept.length - 3} more`)
+  const last = names.pop()!
+  return names.length === 0 ? last : `${names.join(', ')} and ${last}`
+}
+
+/** What the confirmation says about the plan the engine made: how many files change, and which stay and why. */
 export function planText(files: RollbackFile[]): { text: string; changes: string[] } {
   const changes = files.filter((f) => f.action !== 'kept').map((f) => f.path)
-  const stay = files.length - changes.length
-  if (changes.length === 0) return { text: stay === 1 ? 'The file stays as it is.' : `All ${stay} files stay as they are.`, changes }
+  const kept = files.filter((f) => f.action === 'kept')
+  if (changes.length === 0) {
+    if (kept.length === 0) return { text: 'No files would change.', changes }
+    const start = kept.length === 1 ? 'The file stays' : `All ${kept.length} files stay`
+    return { text: `${start}: ${keptNames(kept)}.`, changes }
+  }
   const go = changes.length === 1 ? '1 file goes back to how it was before it.' : `${changes.length} files go back to how they were before it.`
   const deleted = files.filter((f) => f.action !== 'kept' && f.note === 'will be deleted').length
   const gone = deleted === 0 ? '' : deleted < changes.length ? ` ${deleted} of them will be deleted.` : deleted === 1 ? ' It will be deleted.' : ' All of them will be deleted.'
-  const rest = stay === 0 ? '' : stay === 1 ? ' 1 file stays as it is.' : ` ${stay} files stay as they are.`
+  const rest = kept.length === 0 ? '' : ` ${kept.length === 1 ? '1 file stays' : `${kept.length} files stay`}: ${keptNames(kept)}.`
   return { text: `Roll back this step? ${go}${gone}${rest}`, changes }
 }
 

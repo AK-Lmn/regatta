@@ -5,6 +5,7 @@ import { DICTATION_MAX_MS } from '@shared/dictation'
 import { useSessions } from '../store/sessions'
 import { useUi } from '../store/ui'
 import { bridge } from '../lib/bridge'
+import { cleanError } from '../lib/format'
 import { recordAudio, type ActiveRecording } from './recorder'
 import { useDictation } from './store'
 
@@ -239,7 +240,7 @@ function showError(err: unknown): void {
   target = null
   useDictation.getState().set({
     phase: 'error',
-    message: err instanceof Error ? err.message : 'Dictation failed. Try again.',
+    message: cleanError(err) || 'Dictation failed. Try again.',
     keptText: null,
     level: 0,
     retry: false

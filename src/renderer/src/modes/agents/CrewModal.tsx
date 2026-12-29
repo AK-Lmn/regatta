@@ -5,6 +5,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import type { ChatAgent, Teammate } from '@shared/chat'
 import { CHAT_AGENTS } from '@shared/chat'
 import { AGENTS } from '@shared/agents'
+import { cleanError } from '../../lib/format'
 import { useSessions } from '../../store/sessions'
 import { useSkills } from '../../store/skills'
 import { Modal } from '../../components/overlay'
@@ -81,7 +82,7 @@ export function CrewModal({ initialTeammate, onClose, onSave }: CrewModalProps):
       })
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     } finally {
       setSaving(false)
     }

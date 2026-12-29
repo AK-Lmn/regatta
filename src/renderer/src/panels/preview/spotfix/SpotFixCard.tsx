@@ -7,6 +7,7 @@ import { leftOutSentence } from '@shared/checkpoints'
 import type { CheckSpec } from '@shared/heats'
 import type { SpotFix } from '@shared/spotfix'
 import { bridge } from '../../../lib/bridge'
+import { cleanError } from '../../../lib/format'
 import { Button, IconButton, cx } from '../../../components/ui'
 import {
   canStopSpotFix,
@@ -113,7 +114,7 @@ export function SpotFixCard({ fix, error, onKeep, onUndo, onRefine, onStop, onRe
       await bridge.invoke('spotfix:runChecks', fix.id)
       setCheckError('')
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err)
+      const message = cleanError(err)
       setCheckError(`Could not run the checks: ${message}`)
     }
   }

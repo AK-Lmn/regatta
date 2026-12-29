@@ -1,6 +1,6 @@
 // Backend for the Find panel.
 
-import { execFile } from 'node:child_process'
+import { execFile, type ChildProcess } from 'node:child_process'
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { withoutRepoRouting } from './env'
@@ -13,6 +13,23 @@ const DEFAULT_LIMIT = 500
 /** How long a search without a search tool works before everything else gets a turn. */
 const SLICE_MS = 10
 const SKIP_DIRS = new Set(['.git', 'node_modules'])
+
+/** Search tools still running. A tool that outlives the app keeps the folder busy, so they are stopped at exit. */
+const running = new Set<ChildProcess>()
+
+/** Stops every search tool still running. Called when the app quits, so no git or rg outlives it. */
+export function stopRunningSearches(): void {
+  for (const child of running) {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // The process is already gone.
+    }
+  }
+  running.clear()
+}
+
+process.on('exit', stopRunningSearches)
 
 type RgRecord = {
   type?: string
@@ -41,11 +58,13 @@ function runTool(cmd: string, args: string[], root: string, env: Record<string, 
       args,
       { cwd: root, env, timeout: TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024 },
       (err, stdout) => {
+        running.delete(child)
         if (enough) return resolve(enough)
         if (err && (err as ToolError).code !== 1) return reject(err)
         resolve(read(stdout))
       }
     )
+    running.add(child)
     let enough: SearchMatch[] | null = null
     let out = ''
     let lines = 0

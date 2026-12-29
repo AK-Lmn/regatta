@@ -3,6 +3,7 @@
 import { useRef, useState } from 'react'
 import { Copy, Loader2, Mic } from 'lucide-react'
 import { bridge } from '../../lib/bridge'
+import { cleanError } from '../../lib/format'
 import { recordAudio, type ActiveRecording } from '../../dictation/recorder'
 import { MIC_DENIED_MESSAGE } from '../../dictation/controller'
 import { Button, Kbd } from '../../components/ui'
@@ -87,7 +88,7 @@ function TryIt({ ready }: { ready: boolean }): React.JSX.Element {
           setState('done')
         })
         .catch((err: unknown) => {
-          setError(err instanceof Error ? err.message : 'Dictation failed. Try again.')
+          setError(cleanError(err) || 'Dictation failed. Try again.')
           setState('idle')
         })
       return
@@ -111,7 +112,7 @@ function TryIt({ ready }: { ready: boolean }): React.JSX.Element {
         setState('recording')
       })
       .catch((err: unknown) => {
-        setError(err instanceof Error ? err.message : 'Dictation failed. Try again.')
+        setError(cleanError(err) || 'Dictation failed. Try again.')
         setState('error')
       })
   }

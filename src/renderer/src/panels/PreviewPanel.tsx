@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight, Crosshair, ExternalLink, Monitor, RotateCw, ServerOff, Smartphone, Tablet } from 'lucide-react'
 import { bridge } from '../lib/bridge'
+import { cleanError } from '../lib/format'
 import { Button, IconButton } from '../components/ui'
 import { PreviewStage, type PreviewApi, type PreviewFailure } from './preview/PreviewStage'
 import { DEVICES, deviceWidthLabel, isWebUrl, normalizeUrl, readStoredUrl, storeUrl, type DeviceId } from './preview/devices'
@@ -31,7 +32,7 @@ interface Pending {
 
 /** Main's reason for refusing a call, as one line for the card or the note box. */
 function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  return cleanError(err)
 }
 
 export function PreviewPanel(): React.JSX.Element {

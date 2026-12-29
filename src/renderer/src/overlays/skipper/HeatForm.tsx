@@ -6,6 +6,7 @@ import type { CheckSpec } from '@shared/heats'
 import type { AgentKind } from '@shared/types'
 import { AGENTS } from '@shared/agents'
 import { bridge } from '../../lib/bridge'
+import { cleanError } from '../../lib/format'
 import { useSessions } from '../../store/sessions'
 import { useHeats } from '../../store/heats'
 import { AgentBadge } from '../../components/marks'
@@ -98,7 +99,7 @@ function RaceForm(): React.JSX.Element {
       useHeats.getState().upsert(heat)
       useHeats.getState().select(heat.id)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanError(err))
     } finally {
       setStarting(false)
     }
