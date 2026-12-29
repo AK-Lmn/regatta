@@ -81,6 +81,17 @@ export class StatusTracker {
     return this.echo ? { ...this.status, state: 'quiet', reason: 'answers what you type' } : this.status
   }
 
+  /** The rows of the question that stands on the screen, if it is one of those in dialogs.ts. */
+  dialog(): string | null {
+    return this.liveDialog
+  }
+
+  /** It still asks, and neither a key nor output came for so long that the last key is taken for no answer. */
+  stillAsks(): boolean {
+    const t = this.now()
+    return this.status.state === 'waiting' && t - Math.max(this.touchedAt, this.lastOutputAt, this.status.since) >= this.quietAfterMs
+  }
+
   /** The screen, as last read, ends with a prompt and nothing behind it. */
   atBarePrompt(): boolean {
     return this.bare

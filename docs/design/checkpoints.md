@@ -177,8 +177,24 @@ Git is asked to stop (SIGTERM) so it can remove its own `index.lock`. If it stil
 A step is one turn of one session.
 
 - Agents with hooks (Claude Code): start on `UserPromptSubmit` (the payload's prompt becomes the step
-  label), end on `Stop`.
-- Other agents: start when the user presses Enter in the pane, end when the status leaves `working`.
+  label), end on `Stop`. No hook runs before the user has answered whether to trust the folder. That answer starts a step like one
+  to any other agent, and the first `SessionStart` ends it, so what the user changes before the first prompt is not in that turn.
+- Other agents: start when the user presses Enter in the pane or answers a question, end when the status leaves `working`.
+- A key without Enter can be the whole answer to a question of the agent ("1", "y", Escape, Shift+Tab, a click in OpenCode). While
+  the pane is waiting it starts a step like Enter and waits for the snapshot in the same way: Regatta passes it on once, also when the
+  snapshot fails or takes too long, and the step is then not protected. Keys that only move about (arrows, Backspace) and what the
+  terminal reports by itself go through at once.
+  If the question is still there after the pane was silent for as long as makes it quiet, the key is taken for no answer, and
+  the step closes. The next key that can be one gets a new step.
+- Such a step is a guess until the question is gone, so it does not make the step of another agent in the folder a shared one
+  before that, and is not made one itself. Nothing is rolled back there meanwhile. When the question goes, both are shared, also
+  when the other step is over and saved by then. If Regatta ends before it is known, a step that was saved by then counts as
+  shared after the restart. When the question stays, there are two cases:
+  - All of the screen is as it was before the key, but for the pointer, and the question is a dialog that is known row by row
+    (`dialogs.ts`). These go when they have their answer, so the key was none, and the step leaves nothing behind.
+  - Otherwise the agent may be at work behind a question that stays on the screen. If any file changed since the key, whoever
+    did that, it counts as a step and both are shared: rather one roll back too few than work lost. If none did, it leaves nothing.
+    Text typed into the field of a dialog is such a case, and so is a second dialog that follows the first.
 - Every Enter that starts or joins a step waits until the opening snapshot of its step is there, however it arrives: a key, a paste, a broadcast, a
   hand-over. What comes after it waits behind it, in order. An agent that writes at once would otherwise change files that are
   in no step.

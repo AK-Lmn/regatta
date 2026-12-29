@@ -24,6 +24,31 @@ const changed = (before, after) => [...new Set([...Object.keys(before), ...Objec
 const CHROMIUM =
   /^\/(Local State|Preferences|DIPS|declarative_performance_observer|SharedStorage|Trust Tokens|Network Persistent State|TransportSecurity|Cookies|[^/]*Cache[^/]*|Local Storage|Session Storage|Shared Dictionary|Network|blob_storage|Partitions|Library|\.config|\.cache|\.pki|\.local)/
 
+/**
+ * Ends a copy that was started as the leader of its process group, and the helpers in that group with it. Without the copy
+ * they go on for a moment and still write into its app data.
+ */
+async function end(child) {
+  const signal = (name) => {
+    try {
+      return process.kill(-child.pid, name)
+    } catch {
+      return false // nobody is left
+    }
+  }
+  signal('SIGKILL')
+  for (let i = 0; i < 50 && signal(0); i++) await sleep(100)
+}
+
+/** Removes the folder of a copy that has ended. If a last write comes in between, it stays in the temp folder: no fault of the app. */
+function clear(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  } catch (err) {
+    console.log(`  left behind: ${dir} (${err.code})`)
+  }
+}
+
 export default async function secondStart() {
   const t = await launch('second-start')
   const project = realpathSync(mkdtempSync(join(tmpdir(), 'regatta-e2e-second-')))
@@ -33,14 +58,14 @@ export default async function secondStart() {
   /** Starts the app once more, as its own process, and returns how it ended. */
   const start = async (extra = {}) => {
     const started = Date.now()
-    const child = spawn(electron, ['.'], { cwd: repo, env: { ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(electron, ['.'], { cwd: repo, env: { ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'], detached: true })
     let out = ''
     child.stdout.on('data', (chunk) => (out += chunk))
     child.stderr.on('data', () => undefined)
     const code = await new Promise((resolve) => {
       const late = setTimeout(() => {
-        child.kill('SIGKILL')
         resolve('still running')
+        void end(child)
       }, 60000)
       child.once('exit', (status, signal) => {
         clearTimeout(late)
@@ -142,7 +167,7 @@ export default async function secondStart() {
       t.check('a start while the app is ending opens it once more after that, with its project', done.join() === `open again with ${project}`, done.join())
     })
   } finally {
-    rmSync(project, { recursive: true, force: true })
+    clear(project)
   }
   const results = await t.close()
 
@@ -152,19 +177,16 @@ export default async function secondStart() {
   for (let round = 0; round < 6; round++) {
     const data = mkdtempSync(join(tmpdir(), 'regatta-e2e-together-'))
     if (round % 2) symlinkSync(`${hostname()}-999999`, join(data, 'SingletonLock'))
-    const starts = Array.from({ length: 5 }, () => spawn(electron, ['.'], { cwd: repo, env: { ...env, REGATTA_USER_DATA: data, REGATTA_CWD: '' }, stdio: 'ignore' }))
+    const starts = Array.from({ length: 5 }, () => spawn(electron, ['.'], { cwd: repo, env: { ...env, REGATTA_USER_DATA: data, REGATTA_CWD: '' }, stdio: 'ignore', detached: true }))
     try {
       for (let i = 0; i < 300 && starts.filter(alive).length > 1; i++) await sleep(100)
       // The last one may only be late to end.
       await sleep(1000)
       rounds.push(starts.filter(alive).length)
     } finally {
-      for (const child of starts.filter(alive)) {
-        const ended = new Promise((resolve) => child.once('exit', resolve))
-        child.kill('SIGKILL')
-        await ended
-      }
-      rmSync(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+      // Those that ended by themselves can have a helper left too.
+      await Promise.all(starts.map(end))
+      clear(data)
     }
   }
 
@@ -175,7 +197,7 @@ export default async function secondStart() {
   after.check('of five starts at the same moment exactly one stays open', rounds.every((open) => open === 1), `open copies: ${rounds.join(' ')}`)
   after.check('a lock left by a crash does not keep the app from starting', (await after.app.windows()).length === 1)
   const last = await after.close()
-  rmSync(profile, { recursive: true, force: true })
+  clear(profile)
 
   // Where no lock can be made there is no other copy either, so the app opens as it did before there was a lock.
   const locked = mkdtempSync(join(tmpdir(), 'regatta-e2e-read-only-'))
@@ -190,7 +212,7 @@ export default async function secondStart() {
     last.push(...(await alone.close()))
   } finally {
     chmodSync(locked, 0o755)
-    rmSync(locked, { recursive: true, force: true })
+    clear(locked)
   }
   return [...results, ...last]
 }
