@@ -7,7 +7,7 @@
 //
 // The rows are those of the released sources:
 //   Codex 0.180.0        codex-rs/tui/src/bottom_pane (approval_overlay.rs, request_user_input)
-//   Gemini CLI 0.74.1    packages/cli/src/ui/components/messages/ToolConfirmationMessage.tsx
+//   Gemini CLI 0.74.1    packages/cli/src/ui/components/messages/ToolConfirmationMessage.tsx, AskUserDialog.tsx
 //   Qwen Code 0.32.0     the same file, and components/LoadingIndicator.tsx
 //   OpenCode 2.6.7       packages/tui/src/routes/session/permission.tsx and form.tsx
 //   Aider 0.86.2         aider/io.py, confirm_ask
@@ -53,6 +53,19 @@ function confirmation(rows: string[]): boolean {
     if (n === 1) break
   }
   return count > 1 && pointers === 1
+}
+
+/**
+ * Gemini ends its other questions (AskUserDialog.tsx, the plan approval) with one row of key hints:
+ * the first part is "Enter to select" or "Enter to submit", the last "Esc to cancel", joined by " · "
+ * (shared/DialogFooter.tsx). Neither matches the numbered confirmations above, so they need their own row.
+ */
+const GEMINI_QUESTION = /^Enter to (?:select|submit)(?: · [^·]+)* · Esc to cancel\s*$/
+
+function geminiQuestion(rows: string[]): boolean {
+  let i = rows.length - 1
+  while (i >= 0 && FRAME.test(rows[i]!)) i--
+  return i >= 0 && GEMINI_QUESTION.test(unframed(rows[i]!).trim())
 }
 
 /** Qwen shows this frame of its spinner, standing still, while it waits. A narrow pane cuts the words. */
@@ -126,6 +139,7 @@ export function openDialog(agent: AgentKind, rows: string[]): Dialog | null {
       break
     case 'gemini':
       if (confirmation(rows)) label = PERMISSION
+      else if (geminiQuestion(rows)) label = QUESTION
       break
     case 'qwen':
       if (qwenWaits(last) || confirmation(rows)) label = PERMISSION

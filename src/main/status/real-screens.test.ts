@@ -5,6 +5,8 @@
 //   - a ready pane of Gemini CLI or Qwen Code (and Codex, and Claude Code with a hint) never went idle,
 //     because only a bare "> " row counted as ready although input-box.ts knows their input boxes
 //   - OpenCode writes "esc interrupt" without the "to", so a turn read as quiet, never as working
+//   - the questions Gemini CLI asks with its AskUser tool or its plan approval are no numbered
+//     confirmation, so the pane read as working or quiet while the agent stood still
 
 import { describe, expect, it } from 'vitest'
 import type { AgentKind, SignalSource } from '../../shared/types'
@@ -175,5 +177,80 @@ describe('opencode working rows', () => {
     at += 30_000
     s.tick()
     expect(s.get().state).toBe('quiet')
+  })
+})
+
+// Gemini CLI 0.74.1, packages/cli/src/ui/components/__snapshots__/ToolConfirmationQueue.test.tsx.snap
+// ("provides more height for ask_user"): the question of the AskUser tool, in its frame, row for row.
+const GEMINI_ASK_USER = `╭──────────────────────────────────────────────────────────────────────────────╮
+│ Answer Questions                                                             │
+│                                                                              │
+│ Which authentication method should we use?                                   │
+│                                                                              │
+│ ● 1.  OAuth 2.0                                                              │
+│       Industry standard, supports SSO                                        │
+│   2.  JWT tokens                                                             │
+│   3.  Enter a custom value                                                   │
+│                                                                              │
+│ Enter to select · ↑/↓ to navigate · Esc to cancel                            │
+╰──────────────────────────────────────────────────────────────────────────────╯`
+
+// The same file ("renders AskUser tool confirmation with Success color"): the review page of the questions.
+const GEMINI_REVIEW = `╭──────────────────────────────────────────────────────────────────────────────╮
+│ Answer Questions                                                             │
+│                                                                              │
+│ Review your answers:                                                         │
+│                                                                              │
+│                                                                              │
+│ Enter to submit · Tab/Shift+Tab to edit answers · Esc to cancel              │
+╰──────────────────────────────────────────────────────────────────────────────╯`
+
+// The same file ("renders ExitPlanMode tool confirmation with Success color"): the plan approval.
+const GEMINI_PLAN = `╭──────────────────────────────────────────────────────────────────────────────╮
+│ Ready to start implementation?                                               │
+│                                                                              │
+│ Plan content goes here                                                       │
+│                                                                              │
+│ ● 1.  Yes, automatically accept edits                                        │
+│       Approves plan and allows tools to run automatically                    │
+│   2.  Yes, manually accept edits                                             │
+│   3.  Type your feedback...                                                  │
+│                                                                              │
+│ Enter to select · ↑/↓ to navigate · Ctrl+G to edit plan · Esc to cancel      │
+╰──────────────────────────────────────────────────────────────────────────────╯`
+
+describe('the questions gemini asks without a numbered yes or no', () => {
+  it.each([
+    ['a question of the AskUser tool', GEMINI_ASK_USER],
+    ['the review page of the questions', GEMINI_REVIEW],
+    ['the approval of a plan', GEMINI_PLAN]
+  ] as Array<[string, string]>)('gemini waits: %s', (_name, screen) => {
+    const s = tracker('gemini')
+    s.onScreen(screen)
+    expect(s.get().state).toBe('waiting')
+    expect(s.get().reason).toBe('asked a question')
+  })
+
+  it('the same words away from the bottom of the screen do not count', () => {
+    // The row must be the end of the screen, bar the frame: here the input box stands under it, so
+    // no question is open. ("Esc to cancel" still reads as a working row wherever it stands, an older rule.)
+    const answer = `Enter to select · ↑/↓ to navigate · Esc to cancel
+
+${'─'.repeat(80)}
+ >   Type your message or @path/to/file
+${'─'.repeat(80)}`
+    const s = tracker('gemini')
+    s.onScreen(answer)
+    expect(s.get().state).not.toBe('waiting')
+  })
+
+  it('an answered question leaves waiting once the frame is gone', () => {
+    const s = tracker('gemini')
+    s.onInput('whatever you think\r')
+    s.onScreen(GEMINI_ASK_USER)
+    expect(s.get().state).toBe('waiting')
+    s.onInput('1\r')
+    s.onScreen(GEMINI_WORKING)
+    expect(s.get().state).toBe('working')
   })
 })
