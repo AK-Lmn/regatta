@@ -177,7 +177,8 @@ function readSkillFile(file: string): FrontMatter | null {
         const idx = line.indexOf(':')
         if (idx === -1) continue
         const key = line.slice(0, idx).trim()
-        let value = line.slice(idx + 1).trim()
+        const rawValue = line.slice(idx + 1)
+        let value = rawValue.trim()
         const blockMatch = /^([>|])(?:[-+]?[1-9]?|[1-9]?[-+]?)$/.exec(value)
         if (blockMatch) {
           const style = blockMatch[1]
@@ -206,6 +207,8 @@ function readSkillFile(file: string): FrontMatter | null {
               value = value.slice(1, -1)
             }
           }
+        } else if (!value.startsWith('"') && !value.startsWith("'")) {
+          value = rawValue.replace(/[ \t]#.*$/, '').trim()
         }
         if (key === 'name' || key === 'description') meta[key] = value
       }

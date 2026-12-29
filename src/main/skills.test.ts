@@ -158,6 +158,21 @@ describe('importable', () => {
     expect(found[0]!.path).toBe(join(home, '.claude', 'skills', 'alpha-skill', 'SKILL.md'))
   })
 
+  it('strips plain front matter comments and preserves quoted hashes', async () => {
+    const { store, home } = setup()
+    writeSkillFile(home, 'plain', '---\nname: Helper   # displayed name\ndescription: Keep#tag\t# comment\n---\nBody.\n')
+    writeSkillFile(home, 'quoted', '---\nname: "Keep # this"\ndescription: \'Keep # that\'\n---\nBody.\n')
+    writeSkillFile(home, 'literal', '---\nname: Literal\ndescription: |\n  Keep # block text\n---\nBody.\n')
+    writeSkillFile(home, 'empty', '---\nname: Empty\ndescription: # comment only\n---\nBody.\n')
+    const found = await store.importable()
+    expect(Object.fromEntries(found.map(({ name, description }) => [name, description]))).toEqual({
+      Helper: 'Keep#tag',
+      'Keep # this': 'Keep # that',
+      Literal: 'Keep # block text',
+      Empty: '',
+    })
+  })
+
   it('reads folded, literal and single-line front matter descriptions', async () => {
     const { store, home } = setup()
     writeSkillFile(
