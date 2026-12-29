@@ -414,7 +414,7 @@ const FRAME_START = /^\s*╭─+╮\s*$/u
 /**
  * The rows a limit message is looked for in: the last ones, or the whole dialog when one in a frame ends the screen.
  * The usage limit choice of Gemini CLI 0.74.1 (components/ProQuotaDialog.tsx) is taller than the tail, and its message
- * stands at the top. Rows above the dialog are not read, so an older message does not count again.
+ * stands at the top. In a frame of 12 rows and more, rows above the dialog are not read, so an older message does not count again. A shorter one is read with the last 12 rows as before.
  */
 function limitRows(screen: string): string[] {
   const filled = screen.split('\n').filter((line) => line.trim().length > 0)
