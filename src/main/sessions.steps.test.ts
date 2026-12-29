@@ -1,7 +1,7 @@
 // Tests for how SessionManager drives checkpoint steps: the opening snapshot comes before submitted input
 // reaches the agent (finding 8), and Claude Code steps follow hook events, not status changes (finding 16).
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { DetectedAgent } from '../shared/types'
 
 interface FakePty {
@@ -72,6 +72,7 @@ const managers: InstanceType<typeof SessionManager>[] = []
 function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | void, stepCeilingMs?: number, quietAfterSec = 60) {
   const calls: string[] = []
   const drafts: boolean[] = []
+  const output: unknown[] = []
   const steps = {
     prepare: vi.fn(),
     release: vi.fn(),
@@ -92,6 +93,7 @@ function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | 
     hooks: { claudeSettings: () => '{}', codexArgs: () => [] } as never,
     workspaceRoot: () => '/tmp',
     emit: (channel, payload) => {
+      if (channel === 'session:data') output.push(payload)
       if (channel === 'session:draft') drafts.push((payload as { draft: boolean }).draft)
     },
     quietAfterSec: () => quietAfterSec,
@@ -102,7 +104,7 @@ function setup(a: DetectedAgent, start: (...args: unknown[]) => Promise<void> | 
     ...(stepCeilingMs ? { stepCeilingMs } : {})
   })
   managers.push(manager)
-  return { manager, steps, calls, drafts }
+  return { manager, steps, calls, drafts, output }
 }
 
 afterEach(() => {
@@ -209,6 +211,168 @@ describe('multiline paste', () => {
     expect(manager.lastPrompt(id)).toBe('prefix one\ntwo\nthree!')
     expect(steps.start).toHaveBeenCalledTimes(1)
     expect(ptys[0]!.write).toHaveBeenCalledWith(data)
+  })
+})
+
+describe('output for the window', () => {
+  beforeEach(() => void vi.useFakeTimers())
+  afterEach(() => void vi.useRealTimers())
+
+  async function pane(manager: ReturnType<typeof setup>['manager']) {
+    const { id } = await manager.create({ agent: 'gemini', cols: 80, rows: 24 })
+    return { id, pty: ptys.at(-1)! }
+  }
+
+  it('sends what follows a key as soon as it pauses, with the output before it, and then collects again', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    pty.data('log\r\n')
+    manager.write(id, 'a')
+    pty.data('a')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([{ id, data: 'log\r\na', end: 6 }])
+    pty.data('b')
+    await vi.advanceTimersByTimeAsync(7)
+    pty.data('c')
+    expect(output).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output.slice(1)).toEqual([{ id, data: 'bc', end: 8 }])
+    expect(manager.snapshot(id)).toEqual({ data: 'log\r\nabc', end: 8 })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(output).toHaveLength(2)
+  })
+
+  it('still sends the echo early when older output went out after the key', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    pty.data('log')
+    await vi.advanceTimersByTimeAsync(7)
+    manager.write(id, 'a')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([{ id, data: 'log', end: 3 }])
+    pty.data('a')
+    await vi.advanceTimersByTimeAsync(2)
+    expect(output.slice(1)).toEqual([{ id, data: 'a', end: 4 }])
+  })
+
+  it('keeps a screen in one piece that a program writes in several parts after a key', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    pty.data('\x1b[2J')
+    await vi.advanceTimersByTimeAsync(1)
+    pty.data('text')
+    await vi.advanceTimersByTimeAsync(1)
+    pty.data('> a')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([{ id, data: '\x1b[2Jtext> a', end: 11 }])
+  })
+
+  it('waits no longer than the timer for output that does not pause after a key', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    for (let i = 0; i < 8; i++) {
+      pty.data('x')
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    expect(output).toEqual([{ id, data: 'x'.repeat(8), end: 8 }])
+  })
+
+  it('keeps a long redraw after a key in one piece, also when its reads come slowly', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    // Reads of 1024 bytes, the first without the start of a character that was split.
+    pty.data('─'.repeat(341))
+    await vi.advanceTimersByTimeAsync(3)
+    pty.data('─'.repeat(341) + 'xx')
+    await vi.advanceTimersByTimeAsync(2)
+    pty.data('> a')
+    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(2)
+    expect(output).toEqual([{ id, data: '─'.repeat(682) + 'xx> a', end: 687 }])
+    await vi.advanceTimersByTimeAsync(50)
+    expect(output).toHaveLength(1)
+  })
+
+  it.each([[1020, 2], [1021, 8]])('sends a read of %i bytes after a key in %i ms', async (bytes, ms) => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    // Bytes count, not characters.
+    const data = '─'.repeat(300) + 'x'.repeat(bytes - 900)
+    pty.data(data)
+    await vi.advanceTimersByTimeAsync(ms - 1)
+    expect(output).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output).toEqual([{ id, data, end: data.length }])
+  })
+
+  it('keeps to the timer after input that no person typed', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    for (const send of [() => manager.write(id, 'x', false), () => manager.write(id, '\x1b[1;1R')]) {
+      output.length = 0
+      send()
+      pty.data('y')
+      await vi.advanceTimersByTimeAsync(7)
+      expect(output).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
+      expect(output).toHaveLength(1)
+    }
+  })
+
+  it('leaves the timer of other panes alone', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const a = await pane(manager)
+    const b = await pane(manager)
+    b.pty.data('b')
+    await vi.advanceTimersByTimeAsync(5)
+    manager.write(a.id, 'x')
+    b.pty.data('b')
+    a.pty.data('x')
+    await vi.advanceTimersByTimeAsync(2)
+    expect(output).toEqual([{ id: a.id, data: 'x', end: 1 }])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output.slice(1)).toEqual([{ id: b.id, data: 'bb', end: 2 }])
+  })
+
+  it('sends the last output once, before the exit', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'q')
+    pty.data('bye')
+    pty.exit()
+    expect(output).toEqual([{ id, data: 'bye', end: 3 }])
+    await vi.advanceTimersByTimeAsync(50)
+    expect(output).toHaveLength(1)
+  })
+
+  it('sees the question that an answered key brings up', async () => {
+    const { manager } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'a')
+    pty.data('Apply patch? [y/N]')
+    await vi.advanceTimersByTimeAsync(121)
+    expect(manager.list()[0]!.status.state).toBe('waiting')
+  })
+
+  it('sends nothing of a pane that was closed', async () => {
+    const { manager, output } = setup(agent('gemini', 'output'), () => undefined)
+    const { id, pty } = await pane(manager)
+    manager.write(id, 'q')
+    pty.data('held')
+    manager.remove(id)
+    // The agent still says goodbye after the hangup.
+    pty.data('bye')
+    await vi.advanceTimersByTimeAsync(50)
+    pty.exit()
+    expect(output).toEqual([])
   })
 })
 
